@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingLeft="10dp"
+    android:paddingTop="1dp"
+    android:paddingRight="6dp"
+    android:paddingBottom="1dp">
+
+    <TextView
+        android:id="@+id/rowTitleText"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:ellipsize="marquee"
+        android:paddingTop="3dp"
+        android:paddingBottom="3dp"
+        android:singleLine="true"
+        android:textColor="#FFFFFF"
+        android:textSize="13sp" />
+
+    <Button
+        android:id="@+id/rowActionBtn"
+        android:layout_width="wrap_content"
+        android:layout_height="26dp"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:minHeight="24dp"
+        android:paddingLeft="6dp"
+        android:paddingTop="1dp"
+        android:paddingRight="6dp"
+        android:paddingBottom="1dp"
+        android:text="Action Menu"
+        android:textAllCaps="false"
+        android:textSize="11sp"
+        android:visibility="gone" />
+</LinearLayout>

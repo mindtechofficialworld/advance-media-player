@@ -1,0 +1,34 @@
+# Advance Media Player AI Assistant Commands
+delete_refuse|delete,delete kar,delete kro,delete karo,delete gar,erase,remove file,remove folder,permanently remove,wipe file,डिलीट,डिलिट,मिटा,मिटाओ,मिटा दो,फाइल हटा,फोल्डर हटा,हटा दो फाइल,फाइल को हटा,फोल्डर को हटा,हमेशा के लिए हटा,मेटाउ,मेटाउनुस्,ڈیلیٹ,مٹا,حذف
+end_live|live end,end live,stop live,stop live mode,live mode stop,live mode off,turn off live mode,close live,close live mode,exit live,live off,live band,live mode band,लाइव बंद,लाइव बन्द,लाइव स्टॉप,लाइव एंड,लाइव खत्म,लाइव रोक,लाइव ऑफ,लाइव मोड बंद,लाइव मोड स्टॉप,लाइव मोड ऑफ,लाइव मोड खत्म,लाइव मोड रोक,लाइफ मोड बंद,लाइफ मोड स्टॉप,लाइफ मोद स्टॉप,लाइव मूड बंद,लाइव मूड स्टॉप,लाइव समाप्त,लाइभ बन्द
+click_focused|click this,click button,click karo,click kar,click,tap karo,tap kar,tap this,tap on,select this,select kar,focused button,ok kar,ok karo,क्लिक,दबा दो,दबाओ,बटन दबा,ओके कर,ओके करो,सेलेक्ट कर,सेलेक्ट करो,टैप कर,टैप करो,इस पर टैप,इसे दबाओ,क्लिक गर,थिच्नुस्,क्लिक करें
+ab_loop|loop,a b loop,ab loop,लूप,लॉक लगा,ए बी लूप,लूप लगाओ,लूप चालू,लूप बंद,लूप ऑन,लूप ऑफ
+sleep_timer|sleep timer,sleeptimer,sleep time,sleep,timer,स्लीप टाइमर,स्लीप,स्लिप टाइमर,स्लिप,स्वीप टाइमर,स्वीप,स्वीट टाइमर,स्वीट,सलीप टाइमर,स्लीपटाइमर,टाइमर,नींद का टाइमर,सुत्ने टाइमर,سلیپ ٹائمر,ٹائمر
+bg_play|background play,background,bg play,back ground play,backgroundplay,बैकग्राउंड प्ले,बैकग्राउंड,बैक ग्राउंड प्ले,ब्याकग्राउन्ड,ब्याकग्राउन्ड प्ले,بیک گراؤنڈ
+auto_play|auto play,autoplay,auto pla,ऑटो प्ले,ऑटोप्ले,ओटो प्ले,आटो प्ले,अटो प्ले,फोटो प्ले,ऑटो अपने,auto apne,ऑटो प्लेय,اوٹو پلے
+ducking|ducking,audio ducking,डकिंग,ऑडियो डकिंग,ऑडियो टॉकिंग,डकिन,डाकिंग
+fade|fade,fade in,fade out,फेड,फेड इन,फेड आउट,फेडिंग
+headphone|headphone,headphones,bluetooth,हेडफोन,ब्लूटूथ,ब्लूटुथ,हेडसेट,इयरफोन,earphone
+gesture|gesture,gestures,जेस्चर,जेस्टर,चेस्टर,इशारा
+double_back|double back,डबल बैक,दो बार बैक
+keep_screen|keep screen,screen on,screen awake,कीप स्क्रीन,स्क्रीन ऑन,स्क्रीन चालू रखो,स्क्रीन जलती रखो
+mute_video|mute video,video mute,mute on start,म्यूट वीडियो,वीडियो म्यूट,वीडियो शुरू में म्यूट
+equalizer|equalizer,equaliser,इक्वलाइज़र,इक्वलाइजर,इक्विलाइजर,इक्वालाइजर,इक्वेलाइजर,इक्वीलाइजर,इक्वलाईजर
+speed|speed,स्पीड,स्पिड,गति,रफ्तार
+pitch|pitch,पिच,पीच
+repeat|repeat,रिपीट,रिपिट,रीपीट,दोहराओ,दोहराना,बार बार चलाओ
+shuffle|shuffle,शफल,शफ़ल,शफ्फल,random play,रैंडम प्ले
+favorite|favorite,favorites,favourite,फेवरेट,फेवरिट,फैवरेट,पसंदीदा
+orientation|orientation,landscape,portrait,rotate,ओरिएंटेशन,रोटेट,लैंडस्केप,पोर्ट्रेट,स्क्रीन घुमा
+next|next,next track,next song,next video,play next,नेक्स्ट,अगला,अगली,अगला गाना,अगला वीडियो,अगला ट्रैक,agla,अर्को
+previous|previous,prev,previous track,previous song,play previous,प्रीवियस,पिछला,पिछली,पिछला गाना,पिछला वीडियो,पिछला ट्रैक,पहले वाला गाना,pichla,अघिल्लो
+rewind|rewind,rewinds,seek back,skip back,skip backward,backward,रिवाइंड,रिमाइंड,रीवाइंड,रिवाईंड,रिवाइन्ड,बैकवर्ड,पीछे करो,पीछे कर दो,पीछे जाओ,पीछे चलो,पीछे ले जाओ,पीछे ले चलो,पछाडि,पछाडि सार
+forward|forward,fast forward,skip forward,skip ahead,फॉरवर्ड,फुलवार,फारवर्ड,फॉर्वर्ड,फास्ट फॉरवर्ड,आगे बढ़ा,आगे बढा,आगे बढ़ो,आगे करो,आगे कर दो,आगे जाओ,आगे चलो,आगे ले जाओ,अगाडि,अगाडि बढाउ
+pause|pause,stop,पॉज़,पॉज,पोस्ट,पोस्ट करो,रोको,रोक दो,पॉज़ करो,पॉज करो,रुको,रुक जाओ,ठहरो,गाना बंद,वीडियो बंद,ruko,roko,रोक्नुस्,روکو
+play|play,resume,प्ले,चलाओ,चला दो,चलाइए,प्ले करो,शुरू करो,फिर से चलाओ,जारी रखो,बजाओ,बजा दो,सुनाओ,सुना दो,chalao,chala do,bajao,चलाउनुस्,बजाउनुस्,پلے,چلاؤ,بجاؤ
+open_settings|open settings,settings kholo,सेटिंग खोलो,सेटिंग ओपन करो,सेटिंग्स खोलो,सेटिंग में जाओ,playback settings,gesture settings,library settings,navigation settings,equalizer settings
+open_folder|open folder,folder kholo,फोल्डर खोलो,फोल्डर ओपन करो,फोल्डर चलाओ
+rename_file|rename file,rename,नाम बदलो,फाइल का नाम बदलो,नाम चेंज करो,rename karo,naam badlo
+create_playlist|create playlist,new playlist,make playlist,प्लेलिस्ट बनाओ,प्लेलिस्ट बना,प्लेलिस्ट क्रिएट करो,नया प्लेलिस्ट,नई प्लेलिस्ट
+file_info|file info,file details,फाइल इन्फो,फ़ाइल इन्फो,पूरा डिटेल,फाइल डिटेल,डिटेल बताओ
+reset_equalizer|reset equalizer,equalizer reset,इक्वलाइज़र रीसेट,इक्वलाइजर रीसेट,इक्विलाइजर रीसेट
