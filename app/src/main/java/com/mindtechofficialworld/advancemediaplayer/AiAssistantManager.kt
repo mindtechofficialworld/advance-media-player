@@ -440,7 +440,7 @@ class AiAssistantManager(
         // Rewind / Forward
         if (matches("rewind")) {
             if (isSettingsTarget && sec > 0) {
-                val mins = max(1, sec / 60)
+                val mins = maxOf(1, sec / 60)
                 if (sec >= 60) config.saveRewindConfig(mins, "minutes") else config.saveRewindConfig(sec, "seconds")
                 player.updateSeekButtonsLabels()
                 return "Settings rewind interval updated."
@@ -454,7 +454,7 @@ class AiAssistantManager(
         }
         if (matches("forward")) {
             if (isSettingsTarget && sec > 0) {
-                val mins = max(1, sec / 60)
+                val mins = maxOf(1, sec / 60)
                 if (sec >= 60) config.saveForwardConfig(mins, "minutes") else config.saveForwardConfig(sec, "seconds")
                 player.updateSeekButtonsLabels()
                 return "Settings forward interval updated."
@@ -1367,7 +1367,7 @@ class AiAssistantManager(
                     }
                 }
                 override fun onResults(results: Bundle?) {
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                    val text = results?.getStringArrayList("results_recognition")?.firstOrNull()?.trim() ?: ""
                     if (text.isEmpty()) {
                         if (isLiveModeActive && gen == liveGen && !liveMicMuted) {
                             handler.postDelayed({ startLiveListeningCycle(gen) }, 220L)
@@ -1436,7 +1436,7 @@ class AiAssistantManager(
             var ns: NoiseSuppressor? = null
             try {
                 rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
-                if (rec.state != AudioRecord.STATE_INITIALIZED) return
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return@Thread
                 if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
                 if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
                 rec.startRecording()
@@ -1493,7 +1493,7 @@ class AiAssistantManager(
             override fun onEvent(eventType: Int, params: Bundle?) {}
             override fun onError(error: Int) { runCatching { sr.destroy() } }
             override fun onResults(results: Bundle?) {
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                val spoken = results?.getStringArrayList("results_recognition")?.firstOrNull()?.trim() ?: ""
                 runCatching { sr.destroy() }
                 if (spoken.isEmpty()) return
                 tryExecuteLocalPersonalCommand(spoken, true)?.let {
