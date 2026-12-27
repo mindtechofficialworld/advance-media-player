@@ -7,54 +7,93 @@
     android:background="#000000"
     android:orientation="vertical">
 
-    <!-- Top Bar: Exit/Navigate up | Title | Search | Sort By -->
+    <!-- 1. Top Bar -->
     <LinearLayout
         android:id="@+id/layout_topBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:padding="8dp">
+        android:paddingLeft="4dp"
+        android:paddingTop="4dp"
+        android:paddingRight="4dp"
+        android:paddingBottom="4dp">
 
         <Button
             android:id="@+id/btn_goBack"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="32dp"
+            android:minWidth="0dp"
+            android:minHeight="30dp"
+            android:paddingLeft="5dp"
+            android:paddingTop="1dp"
+            android:paddingRight="5dp"
+            android:paddingBottom="1dp"
+            android:singleLine="true"
             android:text="Exit"
-            android:textAllCaps="false" />
+            android:textAllCaps="false"
+            android:textSize="10sp" />
 
         <TextView
             android:id="@+id/app_title_heading"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginLeft="8dp"
-            android:layout_marginRight="6dp"
+            android:layout_marginLeft="5dp"
+            android:layout_marginRight="4dp"
             android:layout_weight="1"
             android:ellipsize="marquee"
             android:singleLine="true"
             android:text="Advance Media Player"
             android:textColor="#FFFFFF"
-            android:textSize="17sp" />
+            android:textSize="14sp" />
 
         <EditText
             android:id="@+id/searchEditText"
-            android:layout_width="85dp"
-            android:layout_height="wrap_content"
-            android:hint="search..."
+            android:layout_width="64dp"
+            android:layout_height="32dp"
+            android:hint="search"
+            android:paddingLeft="4dp"
+            android:paddingTop="1dp"
+            android:paddingRight="4dp"
+            android:paddingBottom="1dp"
             android:singleLine="true"
             android:textColor="#FFFFFF"
             android:textColorHint="#90A4AE"
-            android:textSize="15sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/btn_sortBy"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="Sort By"
-            android:textAllCaps="false" />
+            android:layout_height="32dp"
+            android:minWidth="0dp"
+            android:minHeight="30dp"
+            android:paddingLeft="5dp"
+            android:paddingTop="1dp"
+            android:paddingRight="5dp"
+            android:paddingBottom="1dp"
+            android:singleLine="true"
+            android:text="Sort"
+            android:textAllCaps="false"
+            android:textSize="10sp" />
+
+        <Button
+            android:id="@+id/btn_topMoreOptions"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:minWidth="0dp"
+            android:minHeight="30dp"
+            android:paddingLeft="5dp"
+            android:paddingTop="1dp"
+            android:paddingRight="5dp"
+            android:paddingBottom="1dp"
+            android:singleLine="true"
+            android:text="More Options"
+            android:textAllCaps="false"
+            android:textSize="10sp"
+            android:visibility="gone" />
     </LinearLayout>
 
-    <!-- Selection Top Bar -->
+    <!-- 2. Selection Top Bar -->
     <LinearLayout
         android:id="@+id/layout_selectionTopBar"
         android:layout_width="match_parent"
@@ -90,7 +129,7 @@
             android:textAllCaps="false" />
     </LinearLayout>
 
-    <!-- Folder Picker Bar -->
+    <!-- 3. Folder Picker Bar -->
     <LinearLayout
         android:id="@+id/layout_folderPickerBar"
         android:layout_width="match_parent"
@@ -107,7 +146,7 @@
             android:textAllCaps="false" />
     </LinearLayout>
 
-    <!-- Home Quick Buttons Grid (2 columns: Favorites, Playlists, Editor, AI, Online Stream) -->
+    <!-- 4. Home Quick Buttons Grid -->
     <GridView
         android:id="@+id/homeQuickButtonsGrid"
         android:layout_width="match_parent"
@@ -121,6 +160,7 @@
         android:verticalSpacing="2dp"
         android:visibility="visible" />
 
+    <!-- 5. Pinned Divider Top -->
     <View
         android:id="@+id/pinnedDividerTop"
         android:layout_width="match_parent"
@@ -128,6 +168,7 @@
         android:background="#555555"
         android:visibility="visible" />
 
+    <!-- 6. Pinned Heading -->
     <TextView
         android:id="@+id/layout_pinnedHeading"
         android:layout_width="match_parent"
@@ -140,6 +181,7 @@
         android:textSize="15sp"
         android:visibility="visible" />
 
+    <!-- 7. Pinned GridView -->
     <GridView
         android:id="@+id/pinnedGridView"
         android:layout_width="match_parent"
@@ -152,6 +194,7 @@
         android:verticalSpacing="4dp"
         android:visibility="gone" />
 
+    <!-- 8. Pinned Divider Bottom -->
     <View
         android:id="@+id/pinnedDividerBottom"
         android:layout_width="match_parent"
@@ -159,6 +202,7 @@
         android:background="#555555"
         android:visibility="visible" />
 
+    <!-- 9. SubHeading -->
     <TextView
         android:id="@+id/layout_subHeading"
         android:layout_width="match_parent"
@@ -170,6 +214,7 @@
         android:textSize="17sp"
         android:visibility="visible" />
 
+    <!-- 10. No Results Heading -->
     <TextView
         android:id="@+id/layout_noResultsHeading"
         android:layout_width="match_parent"
@@ -183,7 +228,7 @@
         android:textSize="16sp"
         android:visibility="gone" />
 
-    <!-- Playlist Picker Top Controls -->
+    <!-- 11. Picker Top Controls -->
     <LinearLayout
         android:id="@+id/layout_pickerTopControls"
         android:layout_width="match_parent"
@@ -238,7 +283,7 @@
             android:textAllCaps="false" />
     </LinearLayout>
 
-    <!-- Playlist View Bar -->
+    <!-- 12. Playlist View Bar -->
     <LinearLayout
         android:id="@+id/layout_playlistViewBar"
         android:layout_width="match_parent"
@@ -300,7 +345,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Main Browser List Container -->
+    <!-- 13. Browser View -->
     <androidx.cardview.widget.CardView
         android:id="@+id/layout_browserView"
         android:layout_width="match_parent"
@@ -317,7 +362,7 @@
             android:fastScrollEnabled="false" />
     </androidx.cardview.widget.CardView>
 
-    <!-- Selection Bottom Bar -->
+    <!-- 14. Selection Bottom Bar -->
     <LinearLayout
         android:id="@+id/layout_selectionBottomBar"
         android:layout_width="match_parent"
@@ -360,7 +405,7 @@
             android:textAllCaps="false" />
     </LinearLayout>
 
-    <!-- Home Mini Player -->
+    <!-- 15. Home Mini Player -->
     <LinearLayout
         android:id="@+id/layout_homeMiniPlayer"
         android:layout_width="match_parent"
@@ -413,7 +458,7 @@
             android:orientation="horizontal">
 
             <Button
-                android:id="@+id/id_miniPrevBtn"
+                android:id="@+id/btn_miniPrev"
                 android:layout_width="0dp"
                 android:layout_height="26dp"
                 android:layout_weight="1"
@@ -469,7 +514,7 @@
                 android:textSize="11sp" />
 
             <Button
-                android:id="@+id/id_miniNextBtn"
+                android:id="@+id/btn_miniNext"
                 android:layout_width="0dp"
                 android:layout_height="26dp"
                 android:layout_weight="1"
@@ -484,7 +529,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Play Last Track Bar -->
+    <!-- 16. Play Last Bar -->
     <LinearLayout
         android:id="@+id/layout_playLastBar"
         android:layout_width="match_parent"
@@ -497,17 +542,17 @@
             android:id="@+id/btn_playLast"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Play Last Played Track"
+            android:text="Play Last"
             android:textAllCaps="false"
             android:textSize="16sp" />
     </LinearLayout>
 
-    <!-- Playlists Bar -->
+    <!-- 17. Playlists Bar -->
     <LinearLayout
         android:id="@+id/layout_playlistsBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:gravity="end"
+        android:gravity="right"
         android:orientation="horizontal"
         android:padding="8dp"
         android:visibility="gone">
@@ -521,7 +566,7 @@
             android:textSize="16sp" />
     </LinearLayout>
 
-    <!-- Playlist Picker Done Bar -->
+    <!-- 18. Picker Bottom Bar -->
     <LinearLayout
         android:id="@+id/layout_pickerBottomBar"
         android:layout_width="match_parent"
@@ -539,7 +584,7 @@
             android:textSize="16sp" />
     </LinearLayout>
 
-    <!-- Dedicated Player Screen (Exact 1:1 button positions from views.lua) -->
+    <!-- 19. Dedicated Player View -->
     <RelativeLayout
         android:id="@+id/layout_playerView"
         android:layout_width="match_parent"
@@ -570,16 +615,14 @@
                 <Button
                     android:id="@+id/btn_closePlayer"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:minHeight="34dp"
+                    android:layout_height="wrap_content"
                     android:paddingLeft="6dp"
-                    android:paddingTop="2dp"
+                    android:paddingTop="4dp"
                     android:paddingRight="6dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingBottom="4dp"
                     android:text="Navigate up"
                     android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textSize="12sp" />
 
                 <TextView
                     android:id="@+id/id_songName"
@@ -599,36 +642,32 @@
                 <Button
                     android:id="@+id/btn_playerMoreOptions"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:minHeight="34dp"
+                    android:layout_height="wrap_content"
                     android:paddingLeft="6dp"
-                    android:paddingTop="2dp"
+                    android:paddingTop="4dp"
                     android:paddingRight="6dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingBottom="4dp"
                     android:text="More Options"
                     android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textSize="12sp" />
             </LinearLayout>
 
-            <!-- Row 2: Speed/Pitch | Favorite | Equalizer | Loop | Background Play | Ask AI | Voice Command | Change Orientation -->
+            <!-- Row 2a: Speed/Pitch | Favorite | Equalizer | Loop | Bookmark -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="4dp"
+                android:layout_marginBottom="3dp"
                 android:orientation="horizontal">
 
                 <Button
                     android:id="@+id/speedToggleButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="normal speed"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
@@ -636,14 +675,12 @@
                 <Button
                     android:id="@+id/favToggleButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Add to favorites"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
@@ -651,14 +688,12 @@
                 <Button
                     android:id="@+id/btn_openEqualizer"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Equalizer"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
@@ -666,29 +701,45 @@
                 <Button
                     android:id="@+id/loopToggleButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Loop: Off"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
 
                 <Button
+                    android:id="@+id/btn_playerBookmark"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
+                    android:text="Bookmark"
+                    android:textAllCaps="false"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Row 2b: Background Play | AI | Voice Command | Change Orientation -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
                     android:id="@+id/btn_playerBgPlay"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Background Play: OFF"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
@@ -696,31 +747,25 @@
                 <Button
                     android:id="@+id/btn_playerAi"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:contentDescription="Ask AI"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
-                    android:text="Ask AI"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
+                    android:text="AI"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
 
                 <Button
                     android:id="@+id/btn_playerVoiceCmd"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:contentDescription="Voice Command"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Voice Command"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
@@ -728,14 +773,12 @@
                 <Button
                     android:id="@+id/btn_changeOrientation"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
+                    android:paddingLeft="3dp"
+                    android:paddingTop="3dp"
+                    android:paddingRight="3dp"
+                    android:paddingBottom="3dp"
                     android:text="Change Orientation"
                     android:textAllCaps="false"
                     android:textSize="11sp"
@@ -758,8 +801,6 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
-                android:layout_marginBottom="8dp"
                 android:orientation="horizontal">
 
                 <TextView
@@ -775,7 +816,7 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:gravity="end"
+                    android:gravity="right"
                     android:text="00:00"
                     android:textColor="#FFFFFF" />
             </LinearLayout>
@@ -788,93 +829,51 @@
                 <Button
                     android:id="@+id/id_previousButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="Previous"
-                    android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/id_rewindButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="Rewind 10s"
-                    android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/playPauseButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="play"
-                    android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/id_replayButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="Replay"
                     android:textAllCaps="false"
-                    android:textSize="11sp"
                     android:visibility="gone" />
 
                 <Button
                     android:id="@+id/id_forwardButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="Forward 10s"
-                    android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textAllCaps="false" />
 
                 <Button
                     android:id="@+id/id_nextButton"
                     android:layout_width="0dp"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:minHeight="34dp"
-                    android:paddingLeft="4dp"
-                    android:paddingTop="2dp"
-                    android:paddingRight="4dp"
-                    android:paddingBottom="2dp"
-                    android:singleLine="true"
                     android:text="Next"
-                    android:textAllCaps="false"
-                    android:textSize="11sp" />
+                    android:textAllCaps="false" />
             </LinearLayout>
         </LinearLayout>
 
@@ -907,7 +906,7 @@
             android:text="" />
     </RelativeLayout>
 
-    <!-- Undo Delete Banner -->
+    <!-- 20. Undo Delete Bar -->
     <LinearLayout
         android:id="@+id/layout_undoDeleteBar"
         android:layout_width="match_parent"
@@ -936,16 +935,14 @@
             android:textSize="16sp" />
     </LinearLayout>
 
-    <!-- Bottom Tab Bar: Home | Audio | Video | Settings -->
+    <!-- 21. Bottom Tab Bar -->
     <LinearLayout
         android:id="@+id/layout_bottomBar"
         android:layout_width="match_parent"
         android:layout_height="30dp"
         android:background="#1A1A1A"
         android:gravity="center_vertical"
-        android:orientation="horizontal"
-        android:paddingLeft="2dp"
-        android:paddingRight="2dp">
+        android:orientation="horizontal">
 
         <Button
             android:id="@+id/tab_home"
@@ -954,8 +951,9 @@
             android:layout_weight="1"
             android:minHeight="24dp"
             android:paddingLeft="2dp"
+            android:paddingTop="1dp"
             android:paddingRight="2dp"
-            android:singleLine="true"
+            android:paddingBottom="1dp"
             android:text="Home tab selected"
             android:textAllCaps="false"
             android:textSize="11sp" />
@@ -967,8 +965,9 @@
             android:layout_weight="1"
             android:minHeight="24dp"
             android:paddingLeft="2dp"
+            android:paddingTop="1dp"
             android:paddingRight="2dp"
-            android:singleLine="true"
+            android:paddingBottom="1dp"
             android:text="Audio tab"
             android:textAllCaps="false"
             android:textSize="11sp" />
@@ -980,8 +979,9 @@
             android:layout_weight="1"
             android:minHeight="24dp"
             android:paddingLeft="2dp"
+            android:paddingTop="1dp"
             android:paddingRight="2dp"
-            android:singleLine="true"
+            android:paddingBottom="1dp"
             android:text="Video tab"
             android:textAllCaps="false"
             android:textSize="11sp" />
@@ -993,10 +993,12 @@
             android:layout_weight="1"
             android:minHeight="24dp"
             android:paddingLeft="2dp"
+            android:paddingTop="1dp"
             android:paddingRight="2dp"
-            android:singleLine="true"
+            android:paddingBottom="1dp"
             android:text="Settings tab"
             android:textAllCaps="false"
             android:textSize="11sp" />
     </LinearLayout>
+
 </LinearLayout>

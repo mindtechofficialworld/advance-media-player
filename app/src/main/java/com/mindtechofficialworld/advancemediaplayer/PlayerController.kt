@@ -1,0 +1,1540 @@
+package com.mindtechofficialworld.advancemediaplayer
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ActivityInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
+import android.media.PlaybackParams
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.provider.MediaStore
+import android.telephony.TelephonyManager
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.RelativeLayout
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
+import androidx.core.content.FileProvider
+import java.io.File
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+import kotlin.random.Random
+
+data class TrackQueueItem(
+    val displayName: String,
+    val filePath: String,
+    val contextMode: String = "folder"
+)
+
+class PlayerController(
+    private val activity: Activity,
+    val config: ConfigManager,
+    val dsp: EqualizerDspEngine
+) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    var mediaPlayer: MediaPlayer? = null
+        private set
+    var isPrepared = false
+    var isPlaying = false
+    var currentSoundFilePath: String? = null
+    var currentSoundIndex: Int = -1
+    var currentPosition: Int = 0
+    var totalDuration: Int = 0
+
+    var playbackSpeed: Float = 1.0f
+    var playbackPitch: Float = 1.0f
+    var isRepeatActivated = false
+    var isShuffleActivated = false
+    var isCurrentTrackVideo = false
+    var pausedByScreenLock = false
+    var pausedByPhoneCall = false
+    var pausedByToolBackground = false
+    var globalIsPlayerActive = false
+
+    // Queue state
+    val playbackQueueItems = mutableListOf<TrackQueueItem>()
+    val queueIndexByPath = mutableMapOf<String, Int>()
+    var cachedQueueFolderPath: String = ""
+    val shufflePlayedHistory = mutableSetOf<String>()
+    var isNavigatingQueue = false
+    var isPlayingFromPinned = false
+    var isPlayingFromFolder = false
+    var activeFolderPlaybackPath: String = ""
+
+    // Session flags
+    var tempSessionBgPlay: Boolean? = null
+    var tempSessionAutoPlay: Boolean? = null
+
+    // Video display state
+    var currentVideoWidth = 0
+    var currentVideoHeight = 0
+    var manualVideoOrientation: String? = null
+    var orientationChangingUntilMs = 0L
+    var playbackStartGraceUntilMs = 0L
+    var videoUnmutedManually = false
+    private var controlsHidden = false
+    private var surfaceHolderReady = false
+
+    // A-B Loop
+    var loopState: String = "off" // "off" | "a_set" | "active"
+    var loopStartMs: Int = 0
+    var loopEndMs: Int = 0
+
+    // Sleep Timers
+    var currentTrackSleepMinutes = 0
+    private var trackSleepRunnable: Runnable? = null
+    private var trackSleepTargetFile: String? = null
+    private var globalSleepRunnable: Runnable? = null
+
+    // Ducking
+    private var duckingMultiplier = 1.0f
+    private var speechDuckUntilMs = 0L
+
+    // Bookmark recording
+    var isBookmarkRecording = false
+    var isBookmarkPaused = false
+    private var bmRecordStartMs = 0L
+    private val bmSegments = mutableListOf<Pair<Long, Long>>()
+
+    // UI References (bound by MainActivity)
+    var layoutPlayerView: View? = null
+    var playerTopControlsGroup: View? = null
+    var playerBottomControlsGroup: View? = null
+    var idPlayerVideoContainer: RelativeLayout? = null
+    var idPlayerVideoSurface: SurfaceView? = null
+    var idPlayerEmptyPlayingArea: TextView? = null
+    var idSongName: TextView? = null
+    var idStartTime: TextView? = null
+    var idEndTime: TextView? = null
+    var idProgress: SeekBar? = null
+    var playPauseButton: Button? = null
+    var idReplayButton: Button? = null
+    var idRewindButton: Button? = null
+    var idForwardButton: Button? = null
+    var speedToggleButton: Button? = null
+    var loopToggleButton: Button? = null
+    var btnPlayerBgPlay: Button? = null
+    var btnPlayerBookmark: Button? = null
+    var btnChangeOrientation: Button? = null
+    var favToggleButton: Button? = null
+
+    var layoutHomeMiniPlayer: View? = null
+    var layoutPlayLastBar: View? = null
+    var idMiniPlayerTitle: TextView? = null
+    var miniPlayPauseBtn: Button? = null
+    var idMiniRewindBtn: Button? = null
+    var idMiniForwardBtn: Button? = null
+
+    // Callbacks to MainActivity / Dialogs / AI / OnlineStream
+    var onSpeak: ((String) -> Unit)? = null
+    var onUpdateFavoriteUI: (() -> Unit)? = null
+    var onUpdateGoBackText: (() -> Unit)? = null
+    var onRegisterChildDialog: ((AlertDialog) -> Unit)? = null
+    var isAnyChildDialogShowing: () -> Boolean = { false }
+    var isToolWindowOpen: () -> Boolean = { true }
+    var currentTabProvider: () -> String = { "home" }
+    var isInsideFolderProvider: () -> Boolean = { false }
+    var isSelectionModeProvider: () -> Boolean = { false }
+    var onExecuteGestureAction: ((String) -> Unit)? = null
+    var onShowSpeedDialog: (() -> Unit)? = null
+    var onShowSingleSeekDialog: ((String) -> Unit)? = null
+    var onTriggerOneShotVoice: (() -> Unit)? = null
+    var onOnlineStreamMediaKey: ((Int) -> Boolean)? = null
+    var isOnlineStreamActive: () -> Boolean = { false }
+    var onBookmarkTrimRequested: ((String, String, Long, Long) -> Unit)? = null
+
+    // Receivers & MediaSession
+    private var mediaSession: MediaSession? = null
+    private var mediaButtonReceiver: BroadcastReceiver? = null
+    private var headphoneReceiver: BroadcastReceiver? = null
+    private var screenOffReceiver: BroadcastReceiver? = null
+    private var phoneCallReceiver: BroadcastReceiver? = null
+    private var sensorManager: SensorManager? = null
+    private var shakeListener: SensorEventListener? = null
+    private var lastMediaGestureAtMs = 0L
+
+    // Hold temp speed/pitch state
+    var holdActive = false
+    private var traceStartX = 0f
+    private var traceStartY = 0f
+    private var traceMaxLeg1X = 0f
+    private var traceMaxLeg1Y = 0f
+    private var traceLastTimeMs = 0L
+
+    private val progressRunnable = object : Runnable {
+        private var lastSavedAtMs = 0L
+        override fun run() {
+            val mp = mediaPlayer
+            val playingNow = isActuallyPlayingNow()
+            if (isPhoneCallActiveNow() && playingNow && !pausedByPhoneCall) {
+                pausePlaybackForPhoneCall()
+            }
+            if (playingNow && mp != null) {
+                val pos = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mp.currentPosition }.getOrDefault(0)
+                val dur = runCatching { mp.duration }.getOrDefault(totalDuration)
+                currentPosition = pos
+                if (dur > 0) totalDuration = dur
+                idProgress?.max = max(1, totalDuration)
+                idProgress?.progress = pos.coerceIn(0, max(1, totalDuration))
+                idStartTime?.text = formatTime(pos)
+                idEndTime?.text = formatTime(totalDuration)
+
+                val now = System.currentTimeMillis()
+                if (now - lastSavedAtMs >= 2000L && currentSoundFilePath != null) {
+                    lastSavedAtMs = now
+                    config.saveTrackPosition(currentSoundFilePath, pos)
+                }
+            }
+            handler.postDelayed(this, 500L)
+        }
+    }
+
+    private val abLoopRunnable = object : Runnable {
+        override fun run() {
+            if (loopState == "active" && loopEndMs > loopStartMs + 100) {
+                val pos = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: 0 }.getOrDefault(0)
+                if (pos >= loopEndMs) {
+                    seekToPosition(loopStartMs)
+                }
+                handler.postDelayed(this, 150L)
+            }
+        }
+    }
+
+    private val autoHideRunnable = Runnable {
+        if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+            setPlayerControlsHidden(true)
+        }
+    }
+
+    init {
+        dsp.getBaseSpeed = { playbackSpeed }
+        dsp.getBasePitch = { playbackPitch }
+        dsp.getMediaPlayer = { mediaPlayer }
+        dsp.getCurrentFilePath = { currentSoundFilePath }
+        dsp.isCurrentVideo = { isCurrentTrackVideo }
+        dsp.onVolumeUpdateNeeded = { applyEffectiveMediaVolume() }
+        dsp.onEngineCompleted = { handleMediaTrackCompleted() }
+        dsp.onSpeak = { safeSpeak(it) }
+        dsp.onRegisterChildDialog = { onRegisterChildDialog?.invoke(it) }
+    }
+
+    fun safeSpeak(msg: String) {
+        onSpeak?.invoke(msg)
+    }
+
+    @Suppress("DEPRECATION")
+    fun safeVibrate(ms: Long = 50L) {
+        runCatching {
+            val vib = config.vibrator ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                vib.vibrate(ms)
+            }
+        }
+    }
+
+    fun formatTime(ms: Int): String {
+        val totalSec = max(0, ms / 1000)
+        val hrs = totalSec / 3600
+        val mins = (totalSec % 3600) / 60
+        val secs = totalSec % 60
+        return if (hrs > 0) String.format(Locale.US, "%d:%02d:%02d", hrs, mins, secs)
+        else String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+
+    fun isDedicatedPlayerVisible(): Boolean = layoutPlayerView?.visibility == View.VISIBLE
+
+    fun isActuallyPlayingNow(): Boolean {
+        if (dsp.isEngineMode && !dsp.enginePaused) return true
+        return runCatching { isPrepared && (mediaPlayer?.isPlaying == true) }.getOrDefault(false)
+    }
+
+    fun isBackgroundAllowedNow(): Boolean {
+        tempSessionBgPlay?.let { return it }
+        if (config.sp.contains("temp_session_bg_play")) {
+            return config.sp.getBoolean("temp_session_bg_play", false)
+        }
+        return config.sp.getBoolean("bg_play_enabled", false)
+    }
+
+    fun isAutoPlayAllowedNow(): Boolean {
+        tempSessionAutoPlay?.let { return it }
+        if (config.sp.contains("temp_session_auto_play")) {
+            return config.sp.getBoolean("temp_session_auto_play", true)
+        }
+        return config.isAutoPlayEnabled()
+    }
+
+    fun setSessionAutoPlayEnabled(enabled: Boolean) {
+        tempSessionAutoPlay = enabled
+        config.sp.edit().putBoolean("temp_session_auto_play", enabled).apply()
+    }
+
+    fun toggleSessionAutoPlay(): Boolean {
+        val next = !isAutoPlayAllowedNow()
+        setSessionAutoPlayEnabled(next)
+        return next
+    }
+
+    fun applyGlobalAutoPlaySetting(enabled: Boolean) {
+        tempSessionAutoPlay = null
+        config.sp.edit().remove("temp_session_auto_play").apply()
+        config.setAutoPlayEnabled(enabled)
+    }
+
+    fun togglePlayerBackgroundPlay(): Boolean {
+        val next = !isBackgroundAllowedNow()
+        tempSessionBgPlay = next
+        config.sp.edit().putBoolean("temp_session_bg_play", next).apply()
+        updatePlayerBgPlayButtonUI()
+        safeSpeak(if (next) "Background Play ON" else "Background Play OFF")
+        return next
+    }
+
+    fun updatePlayerBgPlayButtonUI() {
+        val on = isBackgroundAllowedNow()
+        btnPlayerBgPlay?.text = if (on) "Background Play: ON" else "Background Play: OFF"
+    }
+
+    fun resetShuffleHistory() {
+        shufflePlayedHistory.clear()
+    }
+
+    fun rebuildPlaybackQueueCache(folderPath: String = "") {
+        cachedQueueFolderPath = folderPath
+        queueIndexByPath.clear()
+        playbackQueueItems.forEachIndexed { idx, item ->
+            queueIndexByPath[item.filePath] = idx
+            if (item.filePath == currentSoundFilePath) currentSoundIndex = idx
+        }
+    }
+
+    fun ensurePlaybackQueueLoaded() {
+        if (playbackQueueItems.isNotEmpty()) return
+        val curPath = currentSoundFilePath ?: return
+        val (srcType, srcFolder) = config.getPlaybackSource()
+        val list = when (srcType) {
+            "favorites" -> config.loadFavoritesList().map { TrackQueueItem(File(it).name, it, "favorites") }
+            "recent" -> config.loadRecentList().map { TrackQueueItem(File(it).name, it, "recent") }
+            "playlist" -> {
+                val pl = config.loadAllPlaylists().firstOrNull { it.name == srcFolder }
+                pl?.files?.map { TrackQueueItem(File(it).name, it, "playlist_view") } ?: emptyList()
+            }
+            "bookmarks" -> config.loadBookmarksList().mapNotNull {
+                val p = if (it.clipPath.isNotEmpty()) it.clipPath else it.filePath
+                if (p.startsWith("http")) null else TrackQueueItem(it.name, p, "bookmarks")
+            }
+            else -> {
+                val parentDir = if (srcFolder.isNotEmpty()) srcFolder else (File(curPath).parent ?: "")
+                scanFolderMedia(parentDir)
+            }
+        }
+        playbackQueueItems.clear()
+        playbackQueueItems.addAll(list.filter { File(it.filePath).exists() && !config.isPathPendingDelete(it.filePath) })
+        if (playbackQueueItems.none { it.filePath == curPath } && File(curPath).exists()) {
+            playbackQueueItems.add(0, TrackQueueItem(File(curPath).name, curPath, "folder"))
+        }
+        rebuildPlaybackQueueCache(srcFolder)
+    }
+
+    fun scanFolderMedia(folderPath: String): List<TrackQueueItem> {
+        if (folderPath == "__ALL_AUDIO__" || folderPath == "__ALL_VIDEO__" || folderPath == "__ALL_MEDIA__") {
+            val fType = when (folderPath) {
+                "__ALL_AUDIO__" -> "audio"
+                "__ALL_VIDEO__" -> "video"
+                else -> "all"
+            }
+            val hidden = config.loadHiddenFoldersMap()
+            val folders = config.scanAllDeviceMediaFolders(fType, false).filter { !hidden.contains(it.path) }
+            val out = mutableListOf<TrackQueueItem>()
+            for (fld in folders) {
+                File(fld.path).listFiles()?.forEach { f ->
+                    if (f.isFile && !config.isPathPendingDelete(f.absolutePath)) {
+                        val mt = config.getMediaTypeByExt(f.name)
+                        if (mt != null && (fType == "all" || mt == fType)) {
+                            out.add(TrackQueueItem(f.name, f.absolutePath, "folder"))
+                        }
+                    }
+                }
+            }
+            return out
+        }
+        val dir = File(folderPath)
+        if (!dir.exists() || !dir.isDirectory) return emptyList()
+        return dir.listFiles()?.mapNotNull { f ->
+            if (f.isFile && !config.isPathPendingDelete(f.absolutePath) && config.getMediaTypeByExt(f.name) != null) {
+                TrackQueueItem(f.name, f.absolutePath, "folder")
+            } else null
+        } ?: emptyList()
+    }
+
+    // --- Video Surface & Orientation ---
+    fun initVideoSurfaceHolder() {
+        val sv = idPlayerVideoSurface ?: return
+        sv.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                surfaceHolderReady = true
+                runCatching {
+                    if (isCurrentTrackVideo) mediaPlayer?.setDisplay(holder)
+                }
+                updateVideoSurfaceSize()
+            }
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                updateVideoSurfaceSize()
+            }
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                surfaceHolderReady = false
+                runCatching { mediaPlayer?.setDisplay(null) }
+            }
+        })
+    }
+
+    fun probeVideoDimensions(filePath: String) {
+        var w = runCatching { mediaPlayer?.videoWidth ?: 0 }.getOrDefault(0)
+        var h = runCatching { mediaPlayer?.videoHeight ?: 0 }.getOrDefault(0)
+        if (w <= 0 || h <= 0) {
+            runCatching {
+                val mmr = MediaMetadataRetriever()
+                mmr.setDataSource(filePath)
+                val rw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                val rh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                mmr.release()
+                if (rot == 90 || rot == 270) {
+                    w = rh; h = rw
+                } else {
+                    w = rw; h = rh
+                }
+            }
+        }
+        currentVideoWidth = w
+        currentVideoHeight = h
+    }
+
+    fun updateVideoSurfaceSize() {
+        val container = idPlayerVideoContainer ?: return
+        val sv = idPlayerVideoSurface ?: return
+        if (!isCurrentTrackVideo || currentVideoWidth <= 0 || currentVideoHeight <= 0) return
+        container.post {
+            val cw = container.width
+            val ch = container.height
+            if (cw <= 0 || ch <= 0) return@post
+            val videoRatio = currentVideoWidth.toFloat() / currentVideoHeight.toFloat()
+            val containerRatio = cw.toFloat() / ch.toFloat()
+            val lp = sv.layoutParams ?: RelativeLayout.LayoutParams(cw, ch)
+            if (videoRatio > containerRatio) {
+                lp.width = cw
+                lp.height = (cw / videoRatio).toInt()
+            } else {
+                lp.height = ch
+                lp.width = (ch * videoRatio).toInt()
+            }
+            sv.layoutParams = lp
+        }
+    }
+
+    fun setDeviceOrientation(orientKey: String) {
+        orientationChangingUntilMs = System.currentTimeMillis() + 900L
+        val code = when (orientKey) {
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            "auto" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        runCatching { activity.requestedOrientation = code }
+        handler.postDelayed({ updateVideoSurfaceSize() }, 220L)
+    }
+
+    fun resetOrientationToSystem() {
+        manualVideoOrientation = null
+        setDeviceOrientation("portrait")
+    }
+
+    fun applyInitialVideoOrientation(filePath: String) {
+        if (!isCurrentTrackVideo) {
+            setDeviceOrientation("portrait")
+            return
+        }
+        val mode = manualVideoOrientation ?: config.getOrientationMode()
+        when (mode) {
+            "landscape" -> setDeviceOrientation("landscape")
+            "portrait" -> setDeviceOrientation("portrait")
+            "auto" -> {
+                if (currentVideoWidth > 0 && currentVideoHeight > 0) {
+                    setDeviceOrientation(if (currentVideoWidth >= currentVideoHeight) "landscape" else "portrait")
+                } else {
+                    setDeviceOrientation("auto")
+                }
+            }
+            else -> setDeviceOrientation("system")
+        }
+    }
+
+    fun toggleVideoOrientation() {
+        if (!isCurrentTrackVideo) return
+        val next = if (manualVideoOrientation == "landscape") "portrait" else "landscape"
+        manualVideoOrientation = next
+        setDeviceOrientation(next)
+        setPlayerControlsHidden(true)
+        safeSpeak(if (next == "landscape") "Landscape" else "Portrait")
+    }
+
+    fun setPlayerControlsHidden(hide: Boolean) {
+        if (!isCurrentTrackVideo) {
+            controlsHidden = false
+            playerTopControlsGroup?.visibility = View.VISIBLE
+            playerBottomControlsGroup?.visibility = View.VISIBLE
+            return
+        }
+        controlsHidden = hide
+        playerTopControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
+        playerBottomControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
+        if (!hide) scheduleAutoHideControlsTimer()
+    }
+
+    fun scheduleAutoHideControlsTimer(overrideSeconds: Int? = null) {
+        handler.removeCallbacks(autoHideRunnable)
+        if (!isCurrentTrackVideo || !isDedicatedPlayerVisible()) return
+        val sec = overrideSeconds ?: config.getAutoHideControlsSec()
+        val effectiveSec = if (sec == -1) config.getSystemScreenTimeoutSec() else sec
+        if (effectiveSec > 0) {
+            handler.postDelayed(autoHideRunnable, effectiveSec * 1000L)
+        }
+    }
+
+    fun detachVideoDisplay() {
+        runCatching { mediaPlayer?.setDisplay(null) }
+        idPlayerVideoContainer?.visibility = View.GONE
+    }
+
+    fun configureMediaVisualForTrack(filePath: String) {
+        isCurrentTrackVideo = config.getMediaTypeByExt(File(filePath).name) == "video"
+        if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+            idPlayerVideoContainer?.visibility = View.VISIBLE
+            btnChangeOrientation?.visibility = View.VISIBLE
+            if (surfaceHolderReady) {
+                runCatching { idPlayerVideoSurface?.holder?.let { mediaPlayer?.setDisplay(it) } }
+            }
+            runCatching { mediaPlayer?.setScreenOnWhilePlaying(config.isVideoKeepScreenOnEnabled()) }
+            scheduleAutoHideControlsTimer()
+        } else {
+            idPlayerVideoContainer?.visibility = View.GONE
+            btnChangeOrientation?.visibility = View.GONE
+            runCatching { mediaPlayer?.setDisplay(null) }
+            runCatching { mediaPlayer?.setScreenOnWhilePlaying(false) }
+            setPlayerControlsHidden(false)
+        }
+    }
+
+    // --- Effective Volume & Ducking ---
+    fun applyEffectiveMediaVolume() {
+        val muteVideo = isCurrentTrackVideo && config.isVideoMuteOnStartEnabled() && !videoUnmutedManually
+        if (muteVideo) {
+            runCatching { mediaPlayer?.setVolume(0f, 0f) }
+            runCatching { dsp.javaClass }
+            return
+        }
+        val pan = dsp.getEffectivePan()
+        val leftGain = (if (pan > 0f) 1f - pan else 1f) * duckingMultiplier
+        val rightGain = (if (pan < 0f) 1f + pan else 1f) * duckingMultiplier
+        if (dsp.isEngineMode) {
+            runCatching { mediaPlayer?.setVolume(0f, 0f) }
+        } else {
+            runCatching { mediaPlayer?.setVolume(leftGain.coerceIn(0f, 1f), rightGain.coerceIn(0f, 1f)) }
+        }
+    }
+
+    fun notifySpeechDucking(durationMs: Long = 1400L) {
+        speechDuckUntilMs = max(speechDuckUntilMs, System.currentTimeMillis() + durationMs)
+        updateDuckingState()
+    }
+
+    fun updateDuckingState() {
+        if (!config.isAudioDuckingEnabled()) {
+            duckingMultiplier = 1.0f
+            applyEffectiveMediaVolume()
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now < speechDuckUntilMs) {
+            duckingMultiplier = 0.25f
+            applyEffectiveMediaVolume()
+            val rem = speechDuckUntilMs - now + 30L
+            handler.postDelayed({ updateDuckingState() }, rem)
+        } else {
+            duckingMultiplier = 1.0f
+            applyEffectiveMediaVolume()
+        }
+    }
+
+    fun attachTouchDuckingDetector(rootView: View?) {
+        rootView?.setOnTouchListener { _, ev ->
+            if (ev.action == MotionEvent.ACTION_DOWN) notifySpeechDucking(1400L)
+            false
+        }
+    }
+
+    // --- Core Playback ---
+    fun playSound(soundFilePath: String, startAtMs: Int? = null) {
+        val f = File(soundFilePath)
+        if (!f.exists()) {
+            safeSpeak("File not found")
+            return
+        }
+        playbackStartGraceUntilMs = System.currentTimeMillis() + 1800L
+        videoUnmutedManually = false
+        resetLoopMode(true)
+        cancelCurrentTrackSleepTimer()
+
+        currentSoundFilePath = soundFilePath
+        globalIsPlayerActive = true
+        currentSoundIndex = queueIndexByPath[soundFilePath] ?: playbackQueueItems.indexOfFirst { it.filePath == soundFilePath }
+
+        isCurrentTrackVideo = config.getMediaTypeByExt(f.name) == "video"
+        playbackSpeed = config.getSavedTrackSpeed(soundFilePath) ?: config.getDefaultSpeed()
+        playbackPitch = config.getSavedTrackPitch(soundFilePath) ?: config.getDefaultPitch()
+
+        val resumePos = startAtMs ?: if (config.getPlaybackStartMode() == "resume") {
+            config.getSavedTrackPosition(soundFilePath)
+        } else 0
+
+        dsp.stopEngineInternal()
+        runCatching {
+            mediaPlayer?.reset()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = MediaPlayer().apply {
+            setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            setOnVideoSizeChangedListener { _, w, h ->
+                currentVideoWidth = w
+                currentVideoHeight = h
+                updateVideoSurfaceSize()
+            }
+            setOnErrorListener { _, _, _ -> true }
+            setOnCompletionListener { handleMediaTrackCompleted() }
+        }
+        isPrepared = false
+
+        runCatching {
+            mediaPlayer?.setDataSource(soundFilePath)
+            mediaPlayer?.prepare()
+            isPrepared = true
+            totalDuration = mediaPlayer?.duration ?: 0
+            val seekTarget = if (resumePos > 0 && resumePos < totalDuration - 1000) resumePos else 0
+            if (seekTarget > 0) mediaPlayer?.seekTo(seekTarget)
+            currentPosition = seekTarget
+
+            configureMediaVisualForTrack(soundFilePath)
+            if (isCurrentTrackVideo) {
+                probeVideoDimensions(soundFilePath)
+                applyInitialVideoOrientation(soundFilePath)
+                updateVideoSurfaceSize()
+            }
+
+            dsp.applyAudioFxToSession(mediaPlayer?.audioSessionId ?: 0)
+            dsp.applyRateToActiveTarget()
+            applyEffectiveMediaVolume()
+
+            mediaPlayer?.start()
+            isPlaying = true
+
+            val plan = dsp.computeReverbPlan()
+            if (plan != null) {
+                dsp.syncEngineState(soundFilePath, seekTarget.toLong(), true)
+            }
+            dsp.syncBackgroundAmbient(true)
+
+            val srcType = currentTabProvider()
+            config.addRecentTrack(soundFilePath, srcType, activeFolderPlaybackPath)
+
+            startProgressHandler()
+            updatePlayerUIAll()
+            updateHomeMiniPlayerUI()
+            updateMediaSessionPlaybackState(true, true)
+            if (isBackgroundAllowedNow()) {
+                MediaPlaybackService.startOrUpdate(activity, f.name, true)
+            }
+        }.onFailure {
+            isPrepared = false
+            isPlaying = false
+            safeSpeak("Unable to play file")
+        }
+    }
+
+    fun handleMediaTrackCompleted() {
+        if (loopState == "active" && loopEndMs > loopStartMs) {
+            seekToPosition(loopStartMs)
+            return
+        }
+        if (isRepeatActivated) {
+            seekToPosition(0)
+            runCatching {
+                if (dsp.isEngineMode) {
+                    dsp.syncEngineState(currentSoundFilePath, 0L, true)
+                } else {
+                    mediaPlayer?.start()
+                }
+            }
+            isPlaying = true
+            updatePlayerUIAll()
+            return
+        }
+        currentSoundFilePath?.let { config.saveTrackPosition(it, 0) }
+        if (!isAutoPlayAllowedNow()) {
+            isPlaying = false
+            dsp.stopBackgroundAmbient()
+            playPauseButton?.visibility = View.GONE
+            idReplayButton?.visibility = View.VISIBLE
+            updateHomeMiniPlayerUI()
+            updateMediaSessionPlaybackState(true, false)
+            return
+        }
+        playNextTrack(true)
+    }
+
+    fun stopPauseButtonClicked(fromSystemEvent: Boolean = false) {
+        val mp = mediaPlayer ?: return
+        if (!isPrepared) return
+        if (isPlaying) {
+            currentPosition = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mp.currentPosition }.getOrDefault(currentPosition)
+            currentSoundFilePath?.let { config.saveTrackPosition(it, currentPosition) }
+            if (dsp.isEngineMode) dsp.pauseEngine()
+            runCatching { if (mp.isPlaying) mp.pause() }
+            dsp.stopBackgroundAmbient()
+            isPlaying = false
+            if (!fromSystemEvent) safeSpeak("Paused")
+        } else {
+            if (dsp.isEngineMode) {
+                dsp.resumeEngine()
+                if (isCurrentTrackVideo) runCatching { mp.start() }
+            } else {
+                runCatching { mp.start() }
+            }
+            dsp.applyRateToActiveTarget()
+            applyEffectiveMediaVolume()
+            dsp.syncBackgroundAmbient(true)
+            isPlaying = true
+            pausedByPhoneCall = false
+            pausedByScreenLock = false
+            pausedByToolBackground = false
+            if (!fromSystemEvent) safeSpeak("Playing")
+        }
+        updatePlayerUIAll()
+        updateHomeMiniPlayerUI()
+        updateMediaSessionPlaybackState(true, isPlaying)
+        if (isBackgroundAllowedNow()) {
+            currentSoundFilePath?.let { MediaPlaybackService.startOrUpdate(activity, File(it).name, isPlaying) }
+        }
+    }
+
+    fun stopCurrentPlayback() {
+        handler.removeCallbacks(progressRunnable)
+        handler.removeCallbacks(abLoopRunnable)
+        cancelCurrentTrackSleepTimer()
+        resetLoopMode(true)
+        if (currentSoundFilePath != null) {
+            val pos = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: 0 }.getOrDefault(0)
+            config.saveTrackPosition(currentSoundFilePath, pos)
+        }
+        dsp.stopEngineInternal()
+        dsp.stopBackgroundAmbient()
+        dsp.freeAudioFxSafe()
+        runCatching {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
+        isPrepared = false
+        isPlaying = false
+        globalIsPlayerActive = false
+        currentSoundFilePath = null
+        detachVideoDisplay()
+        updateHomeMiniPlayerUI()
+        updateMediaSessionPlaybackState(false, false)
+        MediaPlaybackService.stopService(activity)
+    }
+
+    fun replayCurrentTrack() {
+        val path = currentSoundFilePath ?: return
+        playPauseButton?.visibility = View.VISIBLE
+        idReplayButton?.visibility = View.GONE
+        playSound(path, 0)
+    }
+
+    fun seekToPosition(posMs: Int) {
+        val clamped = posMs.coerceIn(0, max(1, totalDuration))
+        currentPosition = clamped
+        runCatching { mediaPlayer?.seekTo(clamped) }
+        if (dsp.isEngineMode) dsp.seekEngine(clamped.toLong())
+        idProgress?.progress = clamped
+        idStartTime?.text = formatTime(clamped)
+        currentSoundFilePath?.let { config.saveTrackPosition(it, clamped) }
+    }
+
+    fun rewind10Seconds() {
+        val delta = config.getRewindIntervalMs().toInt()
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: currentPosition }.getOrDefault(currentPosition)
+        var target = max(0, cur - delta)
+        if (loopState == "active" && target < loopStartMs) target = loopStartMs
+        seekToPosition(target)
+    }
+
+    fun fastForward10Seconds() {
+        val delta = config.getForwardIntervalMs().toInt()
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: currentPosition }.getOrDefault(currentPosition)
+        var target = min(totalDuration, cur + delta)
+        if (loopState == "active" && target > loopEndMs) target = loopStartMs
+        seekToPosition(target)
+    }
+
+    fun playNextTrack(fromCompletion: Boolean = false) {
+        ensurePlaybackQueueLoaded()
+        if (playbackQueueItems.isEmpty()) return
+        if (isShuffleActivated) {
+            currentSoundFilePath?.let { shufflePlayedHistory.add(it) }
+            val unplayed = playbackQueueItems.filter { !shufflePlayedHistory.contains(it.filePath) }
+            val pool = if (unplayed.isNotEmpty()) unplayed else {
+                shufflePlayedHistory.clear()
+                playbackQueueItems
+            }
+            val nextItem = pool[Random.nextInt(pool.size)]
+            playSound(nextItem.filePath, if (fromCompletion) 0 else null)
+            return
+        }
+        val nextIdx = currentSoundIndex + 1
+        if (nextIdx >= playbackQueueItems.size) {
+            if (fromCompletion && config.getFolderEndBehavior() == "pause") {
+                isPlaying = false
+                dsp.stopBackgroundAmbient()
+                updatePlayerUIAll()
+                updateHomeMiniPlayerUI()
+                return
+            }
+            playSound(playbackQueueItems[0].filePath, if (fromCompletion) 0 else null)
+        } else {
+            playSound(playbackQueueItems[nextIdx].filePath, if (fromCompletion) 0 else null)
+        }
+    }
+
+    fun playPreviousTrack() {
+        ensurePlaybackQueueLoaded()
+        if (playbackQueueItems.isEmpty()) return
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: currentPosition }.getOrDefault(currentPosition)
+        if (cur > 1500) {
+            seekToPosition(0)
+            return
+        }
+        val prevIdx = if (currentSoundIndex - 1 < 0) playbackQueueItems.lastIndex else currentSoundIndex - 1
+        playSound(playbackQueueItems[prevIdx].filePath)
+    }
+
+    // --- Speed, Pitch, Repeat, Shuffle, A-B Loop ---
+    private val speedStepsList = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+
+    fun applyPlaybackSpeed(newSpeed: Float) {
+        playbackSpeed = newSpeed.coerceIn(0.25f, 3.0f)
+        currentSoundFilePath?.let { config.saveTrackSpeed(it, playbackSpeed) }
+        dsp.applyRateToActiveTarget()
+        updateSpeedAndPitchButtonText()
+    }
+
+    fun togglePlaybackSpeed() {
+        val idx = speedStepsList.indexOfFirst { abs(it - playbackSpeed) < 0.05f }
+        val next = if (idx >= 0) speedStepsList[(idx + 1) % speedStepsList.size] else 1.0f
+        applyPlaybackSpeed(next)
+        safeSpeak("Speed ${String.format(Locale.US, "%.2fx", next)}")
+    }
+
+    fun updateSpeedAndPitchButtonText() {
+        val sTxt = if (abs(playbackSpeed - 1.0f) < 0.01f) "normal speed" else String.format(Locale.US, "%.2fx", playbackSpeed)
+        val pTxt = if (abs(playbackPitch - 1.0f) < 0.01f) "" else String.format(Locale.US, " P:%.2fx", playbackPitch)
+        speedToggleButton?.text = "$sTxt$pTxt"
+    }
+
+    fun toggleRepeatMode(): Boolean {
+        isRepeatActivated = !isRepeatActivated
+        safeSpeak(if (isRepeatActivated) "Repeat ON" else "Repeat OFF")
+        return isRepeatActivated
+    }
+
+    fun toggleShuffleMode(): Boolean {
+        isShuffleActivated = !isShuffleActivated
+        if (!isShuffleActivated) resetShuffleHistory()
+        safeSpeak(if (isShuffleActivated) "Shuffle ON" else "Shuffle OFF")
+        return isShuffleActivated
+    }
+
+    fun toggleLoopMode() {
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mediaPlayer?.currentPosition ?: currentPosition }.getOrDefault(currentPosition)
+        when (loopState) {
+            "off" -> {
+                loopStartMs = cur
+                loopState = "a_set"
+                loopToggleButton?.text = "Loop: A"
+                safeSpeak("Loop start A set")
+            }
+            "a_set" -> {
+                loopEndMs = cur
+                if (loopEndMs < loopStartMs) {
+                    val tmp = loopStartMs
+                    loopStartMs = loopEndMs
+                    loopEndMs = tmp
+                }
+                if (loopEndMs - loopStartMs < 500) loopEndMs = min(totalDuration, loopStartMs + 500)
+                loopState = "active"
+                loopToggleButton?.text = "Loop: ON"
+                seekToPosition(loopStartMs)
+                handler.removeCallbacks(abLoopRunnable)
+                handler.post(abLoopRunnable)
+                safeSpeak("A-B Loop active")
+            }
+            else -> {
+                resetLoopMode(false)
+            }
+        }
+    }
+
+    fun resetLoopMode(silent: Boolean) {
+        loopState = "off"
+        loopStartMs = 0
+        loopEndMs = 0
+        handler.removeCallbacks(abLoopRunnable)
+        loopToggleButton?.text = "Loop: Off"
+        if (!silent) safeSpeak("Loop OFF")
+    }
+
+    // --- Sleep Timers ---
+    fun cancelCurrentTrackSleepTimer() {
+        trackSleepRunnable?.let { handler.removeCallbacks(it) }
+        trackSleepRunnable = null
+        currentTrackSleepMinutes = 0
+    }
+
+    fun setCurrentTrackSleepTimer(minutes: Int) {
+        cancelCurrentTrackSleepTimer()
+        if (minutes <= 0) {
+            safeSpeak("Sleep timer off")
+            return
+        }
+        currentTrackSleepMinutes = minutes
+        trackSleepTargetFile = currentSoundFilePath
+        val r = Runnable {
+            if (isPlaying && currentSoundFilePath == trackSleepTargetFile) {
+                stopPauseButtonClicked(true)
+                setPlayerControlsHidden(false)
+                safeSpeak("Sleep timer finished")
+            }
+            currentTrackSleepMinutes = 0
+        }
+        trackSleepRunnable = r
+        handler.postDelayed(r, minutes * 60_000L)
+        safeSpeak("Sleep timer set for $minutes minutes")
+    }
+
+    fun setGlobalSleepTimer(minutes: Int) {
+        globalSleepRunnable?.let { handler.removeCallbacks(it) }
+        globalSleepRunnable = null
+        config.saveGlobalSleepMinutes(minutes)
+        if (minutes <= 0) {
+            safeSpeak("Global sleep timer off")
+            return
+        }
+        val r = Runnable {
+            if (isPlaying) {
+                stopPauseButtonClicked(true)
+                setPlayerControlsHidden(false)
+                safeSpeak("Sleep timer finished")
+            }
+        }
+        globalSleepRunnable = r
+        handler.postDelayed(r, minutes * 60_000L)
+        safeSpeak("Global sleep timer set for $minutes minutes")
+    }
+
+    fun setCustomSleepTimerSeconds(totalSec: Int, isGlobalSettings: Boolean) {
+        val mins = max(0, totalSec / 60)
+        if (isGlobalSettings) {
+            globalSleepRunnable?.let { handler.removeCallbacks(it) }
+            config.saveGlobalSleepMinutes(mins)
+            if (totalSec > 0) {
+                val r = Runnable { if (isPlaying) stopPauseButtonClicked(true) }
+                globalSleepRunnable = r
+                handler.postDelayed(r, totalSec * 1000L)
+            }
+        } else {
+            cancelCurrentTrackSleepTimer()
+            if (totalSec > 0) {
+                currentTrackSleepMinutes = max(1, mins)
+                val r = Runnable { if (isPlaying) stopPauseButtonClicked(true) }
+                trackSleepRunnable = r
+                handler.postDelayed(r, totalSec * 1000L)
+            }
+        }
+    }
+
+    // --- Bookmark Recording ---
+    fun toggleBookmarkRecording() {
+        val path = currentSoundFilePath ?: return
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+        if (!isBookmarkRecording) {
+            isBookmarkRecording = true
+            isBookmarkPaused = false
+            bmRecordStartMs = cur
+            bmSegments.clear()
+            btnPlayerBookmark?.text = "Stop BM"
+            safeSpeak("Bookmark recording started")
+        } else {
+            if (!isBookmarkPaused && cur > bmRecordStartMs + 150L) {
+                bmSegments.add(bmRecordStartMs to cur)
+            }
+            isBookmarkRecording = false
+            isBookmarkPaused = false
+            btnPlayerBookmark?.text = "Bookmark"
+            val startMs = bmSegments.firstOrNull()?.first ?: bmRecordStartMs
+            val endMs = bmSegments.lastOrNull()?.second ?: cur
+            val baseName = File(path).nameWithoutExtension + " BM " + formatTime(startMs.toInt())
+            if (config.getBookmarkMode() == "advance" && endMs > startMs + 150L) {
+                onBookmarkTrimRequested?.invoke(baseName, path, startMs, endMs)
+            } else {
+                config.addBookmark(baseName, path, startMs, endMs, "")
+                safeSpeak("Bookmark saved")
+            }
+        }
+    }
+
+    fun showBookmarkOptionsDialog() {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 24, 36, 24)
+        }
+        val modeSpinner = Spinner(activity)
+        val modes = listOf("Advance Bookmark (Trimmed clip only)", "Simple Bookmark (Full file + marker)")
+        modeSpinner.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, modes)
+        modeSpinner.setSelection(if (config.getBookmarkMode() == "advance") 0 else 1)
+        root.addView(modeSpinner)
+
+        val multiBtn = Button(activity).apply {
+            text = "Allow bookmark on other files: ${if (config.isBookmarkMultiFileEnabled()) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val next = !config.isBookmarkMultiFileEnabled()
+                config.setBookmarkMultiFileEnabled(next)
+                text = "Allow bookmark on other files: ${if (next) "ON" else "OFF"}"
+            }
+        }
+        root.addView(multiBtn)
+
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Bookmark Options")
+            .setView(root)
+            .setPositiveButton("Save") { _, _ ->
+                config.setBookmarkMode(if (modeSpinner.selectedItemPosition == 0) "advance" else "simple")
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        onRegisterChildDialog?.invoke(dlg)
+        dlg.show()
+    }
+
+    // --- UI Updates ---
+    fun startProgressHandler() {
+        handler.removeCallbacks(progressRunnable)
+        handler.postDelayed(progressRunnable, 250L)
+    }
+
+    fun stopProgressHandler() {
+        handler.removeCallbacks(progressRunnable)
+    }
+
+    fun updateSeekButtonsLabels() {
+        val (rwV, rwU) = config.getRewindConfig()
+        val (fwV, fwU) = config.getForwardConfig()
+        val rwTxt = "Rewind $rwV${if (rwU == "minutes") "m" else "s"}"
+        val fwTxt = "Forward $fwV${if (fwU == "minutes") "m" else "s"}"
+        idRewindButton?.text = rwTxt
+        idForwardButton?.text = fwTxt
+        idMiniRewindBtn?.text = rwTxt
+        idMiniForwardBtn?.text = fwTxt
+    }
+
+    fun updatePlayerUIAll() {
+        val path = currentSoundFilePath
+        idSongName?.text = if (path != null) File(path).name else "Now Playing"
+        playPauseButton?.visibility = View.VISIBLE
+        idReplayButton?.visibility = View.GONE
+        playPauseButton?.text = if (isPlaying) "pause" else "play"
+        updateSpeedAndPitchButtonText()
+        updatePlayerBgPlayButtonUI()
+        updateSeekButtonsLabels()
+        onUpdateFavoriteUI?.invoke()
+    }
+
+    fun updateHomeMiniPlayerUI() {
+        val showMini = currentTabProvider() == "home" && !isInsideFolderProvider() &&
+            !isSelectionModeProvider() && !isDedicatedPlayerVisible() &&
+            globalIsPlayerActive && currentSoundFilePath != null
+        if (showMini) {
+            layoutHomeMiniPlayer?.visibility = View.VISIBLE
+            layoutPlayLastBar?.visibility = View.GONE
+            idMiniPlayerTitle?.text = File(currentSoundFilePath!!).name
+            miniPlayPauseBtn?.text = if (isPlaying) "Pause" else "Play"
+        } else {
+            layoutHomeMiniPlayer?.visibility = View.GONE
+            val showPlayLast = currentTabProvider() == "home" && !isInsideFolderProvider() &&
+                !isSelectionModeProvider() && !isDedicatedPlayerVisible()
+            layoutPlayLastBar?.visibility = if (showPlayLast) View.VISIBLE else View.GONE
+        }
+    }
+
+    // --- MediaSession & Hardware Keys ---
+    fun ensureMediaSession() {
+        if (mediaSession != null) return
+        val ms = MediaSession(activity, "AdvanceMediaPlayerSession")
+        ms.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+        ms.setCallback(object : MediaSession.Callback() {
+            override fun onPlay() { if (!isPlaying) stopPauseButtonClicked(true) }
+            override fun onPause() { if (isPlaying) stopPauseButtonClicked(true) }
+            override fun onSkipToNext() { playNextTrack() }
+            override fun onSkipToPrevious() { playPreviousTrack() }
+            override fun onFastForward() { fastForward10Seconds() }
+            override fun onRewind() { rewind10Seconds() }
+            override fun onStop() { stopCurrentPlayback() }
+            override fun onSeekTo(pos: Long) { seekToPosition(pos.toInt()) }
+            override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                val ke = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                }
+                if (ke != null && ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                    return dispatchMediaKeyAction(ke.keyCode)
+                }
+                return super.onMediaButtonEvent(mediaButtonIntent)
+            }
+        })
+        ms.isActive = true
+        mediaSession = ms
+    }
+
+    fun updateMediaSessionPlaybackState(active: Boolean, playing: Boolean) {
+        ensureMediaSession()
+        val ms = mediaSession ?: return
+        ms.isActive = active
+        val stateCode = if (playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val pb = PlaybackState.Builder()
+            .setActions(
+                PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                    PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
+                    PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_FAST_FORWARD or
+                    PlaybackState.ACTION_REWIND or PlaybackState.ACTION_SEEK_TO
+            )
+            .setState(stateCode, currentPosition.toLong(), playbackSpeed)
+            .build()
+        ms.setPlaybackState(pb)
+        currentSoundFilePath?.let { p ->
+            val meta = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, File(p).name)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, totalDuration.toLong())
+                .build()
+            ms.setMetadata(meta)
+        }
+    }
+
+    fun dispatchMediaKeyAction(keyCode: Int): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastMediaGestureAtMs < 200L) return true
+        lastMediaGestureAtMs = now
+        if (isOnlineStreamActive() && onOnlineStreamMediaKey?.invoke(keyCode) == true) return true
+        if (!config.isHeadphoneControlEnabled()) return false
+        return when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
+                stopPauseButtonClicked(true); true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (!isPlaying) stopPauseButtonClicked(true); true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (isPlaying) stopPauseButtonClicked(true); true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                playNextTrack(); true
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                playPreviousTrack(); true
+            }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                fastForward10Seconds(); true
+            }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                rewind10Seconds(); true
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                stopCurrentPlayback(); true
+            }
+            else -> false
+        }
+    }
+
+    // --- Receivers & Shake Sensor ---
+    fun registerReceivers() {
+        if (headphoneReceiver == null) {
+            headphoneReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY &&
+                        config.isHeadphoneControlEnabled() && isPlaying
+                    ) {
+                        stopPauseButtonClicked(true)
+                    }
+                }
+            }
+            activity.registerReceiver(headphoneReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+        }
+        if (screenOffReceiver == null) {
+            screenOffReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            config.runAutoCacheCleanup("on_screen_off")
+                            if (!isBackgroundAllowedNow() && isPlaying) {
+                                pausedByScreenLock = true
+                                stopPauseButtonClicked(true)
+                            }
+                        }
+                        Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
+                            if (pausedByScreenLock && !isPlaying && isToolWindowOpen()) {
+                                pausedByScreenLock = false
+                                stopPauseButtonClicked(true)
+                            }
+                        }
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            activity.registerReceiver(screenOffReceiver, filter)
+        }
+        if (phoneCallReceiver == null) {
+            phoneCallReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    if (intent?.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
+                        val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
+                        if ((state == TelephonyManager.EXTRA_STATE_RINGING || state == TelephonyManager.EXTRA_STATE_OFFHOOK) && isPlaying) {
+                            pausePlaybackForPhoneCall()
+                        }
+                    }
+                }
+            }
+            activity.registerReceiver(phoneCallReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
+        }
+    }
+
+    fun unregisterReceivers() {
+        headphoneReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; headphoneReceiver = null
+        screenOffReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; screenOffReceiver = null
+        phoneCallReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; phoneCallReceiver = null
+        mediaButtonReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; mediaButtonReceiver = null
+        mediaSession?.release(); mediaSession = null
+    }
+
+    fun isPhoneCallActiveNow(): Boolean {
+        val m = audioManager.mode
+        return m == AudioManager.MODE_RINGTONE || m == AudioManager.MODE_IN_CALL
+    }
+
+    fun pausePlaybackForPhoneCall() {
+        if (!isPlaying) return
+        pausedByPhoneCall = true
+        stopPauseButtonClicked(true)
+    }
+
+    fun registerShakeDetector() {
+        if (shakeListener != null) return
+        val sm = activity.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
+        val acc = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: return
+        sensorManager = sm
+        val gravity = FloatArray(3)
+        var peak1At = 0L
+        var lastShakeAt = 0L
+        shakeListener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (!config.isGestureControlsEnabled()) return
+                val alpha = 0.8f
+                gravity[0] = alpha * gravity[0] + (1 - alpha) * event.values[0]
+                gravity[1] = alpha * gravity[1] + (1 - alpha) * event.values[1]
+                gravity[2] = alpha * gravity[2] + (1 - alpha) * event.values[2]
+                val lx = event.values[0] - gravity[0]
+                val ly = event.values[1] - gravity[1]
+                val lz = event.values[2] - gravity[2]
+                val linG = sqrt(lx * lx + ly * ly + lz * lz) / SensorManager.GRAVITY_EARTH
+                val gForce = sqrt(
+                    event.values[0] * event.values[0] +
+                        event.values[1] * event.values[1] +
+                        event.values[2] * event.values[2]
+                ) / SensorManager.GRAVITY_EARTH
+                if (linG > 1.15f || gForce > 2.05f) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastShakeAt < 1400L) return
+                    if (peak1At == 0L || now - peak1At > 650L) {
+                        peak1At = now
+                    } else if (now - peak1At >= 100L) {
+                        peak1At = 0L
+                        lastShakeAt = now
+                        onExecuteGestureAction?.invoke("shake")
+                    }
+                }
+            }
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+        sm.registerListener(shakeListener, acc, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    fun unregisterShakeDetector() {
+        shakeListener?.let { sensorManager?.unregisterListener(it) }
+        shakeListener = null
+    }
+
+    // --- Playing Area & Speed Button Gestures ---
+    fun bindPlayerGestures() {
+        val density = activity.resources.displayMetrics.density
+        val playingArea = idPlayerEmptyPlayingArea
+        if (playingArea != null) {
+            var downX = 0f
+            var downY = 0f
+            var downAt = 0L
+            var lastTapAt = 0L
+            var lastTapX = 0f
+            var scrubActive = false
+            var scrubStartPos = 0
+            var holdRunnable: Runnable? = null
+            var baseSpeedBeforeHold = 1.0f
+            var basePitchBeforeHold = 1.0f
+
+            playingArea.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        downAt = System.currentTimeMillis()
+                        scrubActive = false
+                        holdActive = false
+                        val hr = Runnable {
+                            holdActive = true
+                            baseSpeedBeforeHold = playbackSpeed
+                            basePitchBeforeHold = playbackPitch
+                            val holdSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
+                            playbackSpeed = holdSpd
+                            dsp.applyRateToActiveTarget()
+                            safeVibrate(35L)
+                        }
+                        holdRunnable = hr
+                        handler.postDelayed(hr, 380L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        val distDp = sqrt(dx * dx + dy * dy) / density
+                        if (!holdActive && distDp > 14f) {
+                            holdRunnable?.let { handler.removeCallbacks(it) }
+                            val slideMode = config.getSlideSeekMode()
+                            if (slideMode != "off" && abs(dx) > abs(dy) * 1.3f) {
+                                if (!scrubActive) {
+                                    scrubActive = true
+                                    scrubStartPos = currentPosition
+                                }
+                                if (slideMode == "unlimited") {
+                                    val deltaMs = ((dx / density) * 140f).toInt()
+                                    seekToPosition(scrubStartPos + deltaMs)
+                                }
+                            }
+                        } else if (holdActive) {
+                            if (abs(dx) > abs(dy)) {
+                                val deltaSpd = (dx / density) * 0.008f
+                                playbackSpeed = (2.0f + deltaSpd).coerceIn(0.25f, 3.0f)
+                                config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
+                                dsp.applyRateToActiveTarget()
+                            } else {
+                                val deltaPtc = (-dy / density) * 0.005f
+                                playbackPitch = (1.0f + deltaPtc).coerceIn(0.5f, 2.0f)
+                                dsp.applyRateToActiveTarget()
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        holdRunnable?.let { handler.removeCallbacks(it) }
+                        if (holdActive) {
+                            holdActive = false
+                            playbackSpeed = baseSpeedBeforeHold
+                            playbackPitch = basePitchBeforeHold
+                            dsp.applyRateToActiveTarget()
+                            updateSpeedAndPitchButtonText()
+                            return@setOnTouchListener true
+                        }
+                        if (scrubActive) {
+                            val slideMode = config.getSlideSeekMode()
+                            if (slideMode == "rewind_forward") {
+                                if (ev.x - downX > 0) fastForward10Seconds() else rewind10Seconds()
+                            }
+                            return@setOnTouchListener true
+                        }
+                        val dt = System.currentTimeMillis() - downAt
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        if (dt < 550L && abs(dy) > 40f * density && abs(dy) > abs(dx) * 1.3f) {
+                            onExecuteGestureAction?.invoke(if (dy < 0) "swipe_up" else "swipe_down")
+                            return@setOnTouchListener true
+                        }
+                        if (dt < 550L && abs(dx) > 40f * density && abs(dx) > abs(dy) * 1.3f) {
+                            onExecuteGestureAction?.invoke(if (dx > 0) "swipe_right" else "swipe_left")
+                            return@setOnTouchListener true
+                        }
+                        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                        val isTouchExplore = am?.isTouchExplorationEnabled == true
+                        val now = System.currentTimeMillis()
+                        if (!isTouchExplore && now - lastTapAt < 320L && abs(ev.x - lastTapX) < 60f * density) {
+                            lastTapAt = 0L
+                            val w = max(1, v.width)
+                            if (ev.x < w * 0.33f && config.isDoubleTapSeekEnabled()) {
+                                seekToPosition(currentPosition - 5000)
+                            } else if (ev.x > w * 0.67f && config.isDoubleTapSeekEnabled()) {
+                                seekToPosition(currentPosition + 5000)
+                            } else if (config.isDoubleTapPlayPauseEnabled()) {
+                                stopPauseButtonClicked()
+                            }
+                        } else {
+                            lastTapAt = now
+                            lastTapX = ev.x
+                            if (isCurrentTrackVideo) {
+                                setPlayerControlsHidden(!controlsHidden)
+                            }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
+        // Speed button long-press slide or tap
+        speedToggleButton?.setOnLongClickListener {
+            onShowSpeedDialog?.invoke()
+            true
+        }
+        idRewindButton?.setOnLongClickListener {
+            onShowSingleSeekDialog?.invoke("rewind")
+            true
+        }
+        idForwardButton?.setOnLongClickListener {
+            onShowSingleSeekDialog?.invoke("forward")
+            true
+        }
+        btnPlayerBookmark?.setOnLongClickListener {
+            showBookmarkOptionsDialog()
+            true
+        }
+    }
+
+    fun detectContinuousCompoundGesture(ev: MotionEvent): Boolean {
+        if (!config.isGestureControlsEnabled()) return false
+        val density = activity.resources.displayMetrics.density
+        val minLegPx = 38f * density
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                traceStartX = ev.x
+                traceStartY = ev.y
+                traceMaxLeg1X = 0f
+                traceMaxLeg1Y = 0f
+                traceLastTimeMs = System.currentTimeMillis()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.x - traceStartX
+                val dy = ev.y - traceStartY
+                if (abs(dx) > abs(traceMaxLeg1X)) traceMaxLeg1X = dx
+                if (abs(dy) > abs(traceMaxLeg1Y)) traceMaxLeg1Y = dy
+            }
+            MotionEvent.ACTION_UP -> {
+                val dt = System.currentTimeMillis() - traceLastTimeMs
+                if (dt > 1100L) return false
+                val endDx = ev.x - traceStartX
+                val endDy = ev.y - traceStartY
+                val key: String? = when {
+                    traceMaxLeg1Y < -minLegPx && endDy > traceMaxLeg1Y + minLegPx -> "swipe_up_down"
+                    traceMaxLeg1Y > minLegPx && endDy < traceMaxLeg1Y - minLegPx -> "swipe_down_up"
+                    traceMaxLeg1X > minLegPx && endDx < traceMaxLeg1X - minLegPx -> "swipe_right_left"
+                    traceMaxLeg1X < -minLegPx && endDx > traceMaxLeg1X + minLegPx -> "swipe_left_right"
+                    traceMaxLeg1Y > minLegPx && endDx > minLegPx -> "swipe_down_right"
+                    traceMaxLeg1Y > minLegPx && endDx < -minLegPx -> "swipe_down_left"
+                    traceMaxLeg1Y < -minLegPx && endDx > minLegPx -> "swipe_up_right"
+                    traceMaxLeg1Y < -minLegPx && endDx < -minLegPx -> "swipe_up_left"
+                    traceMaxLeg1X > minLegPx && endDy > minLegPx -> "swipe_right_down"
+                    traceMaxLeg1X < -minLegPx && endDy > minLegPx -> "swipe_left_down"
+                    traceMaxLeg1X > minLegPx && endDy < -minLegPx -> "swipe_right_up"
+                    traceMaxLeg1X < -minLegPx && endDy < -minLegPx -> "swipe_left_up"
+                    else -> null
+                }
+                if (key != null && config.getGestureAction(key) != "none") {
+                    onExecuteGestureAction?.invoke(key)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fun openFileWithExternalApp(filePath: String) {
+        runCatching {
+            val f = File(filePath)
+            val uri: Uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", f)
+            val mime = if (config.getMediaTypeByExt(f.name) == "video") "video/*" else "audio/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Open with"))
+        }
+    }
+}

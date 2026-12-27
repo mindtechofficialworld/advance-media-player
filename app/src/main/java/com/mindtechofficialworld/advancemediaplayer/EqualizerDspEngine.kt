@@ -1,9 +1,8 @@
 package com.mindtechofficialworld.advancemediaplayer
 
-import android.app.Dialog
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -17,1152 +16,1300 @@ import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.Virtualizer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
-import android.view.WindowManager
+import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
-import kotlin.math.floor
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.random.Random
 
-data class EqPreset(val n: String, val eq: DoubleArray)
+data class EqPreset(val name: String, val bands: IntArray)
+
+data class ReverbPlan(
+    val wet: Float = 0f,
+    val room: Float = 0.5f,
+    val damp: Float = 0.4f,
+    val predelayMs: Int = 10,
+    val echoWet: Float = 0f,
+    val echoDelayMs: Int = 0,
+    val echoFb: Float = 0f,
+    val cho: Float = 0f,
+    val cmp: Float = 0f,
+    val exc: Float = 0f
+)
+
 data class VoicePreset(
-    val n: String,
-    val pitch: Double = 1.0,
-    val speed: Double = 1.0,
+    val id: String,
+    val label: String,
+    val pitch: Float = 1.0f,
+    val speed: Float = 1.0f,
+    val eq: IntArray? = null,
     val bass: Int = 0,
     val virt: Int = 0,
     val loud: Int = 0,
-    val eq: DoubleArray? = null
+    val rvp: String? = null
 )
-data class ReverbSpec(
-    var rt: Double = 0.0,
-    var pre: Double = 0.0,
-    var wet: Double = 0.0,
-    var size: Double = 1.0,
-    var ed: Double = 0.0,
-    var ef: Double = 0.0,
-    var ew: Double = 0.0,
-    var cho: Double = 0.0,
-    var cmp: Double = 0.0,
-    var exc: Double = 0.0
-)
+
 data class AudioEffectPreset(
-    val n: String,
-    val rv: String? = null,
-    val pitch: Double = 1.0,
+    val id: String,
+    val label: String,
+    val eq: IntArray? = null,
     val bass: Int = 0,
     val virt: Int = 0,
     val loud: Int = 0,
-    val eq: DoubleArray? = null
+    val rvp: String? = null
 )
-data class BgSoundSpec(
-    val a: Double = 0.1,
-    val g: Double = 1.0,
-    val hp: Boolean = false,
-    val lp2: Double = 0.0,
-    val modP: Double = 0.0,
-    val modD: Double = 0.0,
-    val click: Double = 0.0,
-    val cg: Double = 0.5,
-    val cd: Double = 0.98,
-    val hum: Double = 0.0,
-    val hg: Double = 0.1,
-    val gate: Double = 0.0,
-    val cp: Double = 0.0,
-    val cl: Double = 0.0,
-    val f0: Double = 0.0,
-    val fk: Double = 0.0,
-    val cg2: Double = 0.0
+
+data class BgAmbientPreset(val id: String, val label: String)
+
+data class DspState(
+    var enabled: Boolean = true,
+    var eqPreset: String = "Normal",
+    var bands: IntArray = intArrayOf(0, 0, 0, 0, 0),
+    var voiceId: String = "normal",
+    var effects: MutableSet<String> = mutableSetOf(),
+    var bgIds: MutableSet<String> = mutableSetOf(),
+    var custom: MutableMap<String, Float> = mutableMapOf(
+        "vol" to 0f, "bass" to 0f, "treble" to 0f, "pitch" to 1.0f, "speed" to 1.0f,
+        "echo" to 0f, "delay" to 0f, "feedback" to 0f, "reverb" to 0f, "room" to 50f,
+        "tune" to 0f, "width" to 0f, "pan" to 0f, "bgvol" to 35f
+    )
 )
-data class BgPreset(val n: String, val sp: BgSoundSpec? = null)
 
 class EqualizerDspEngine(
     private val context: Context,
     private val config: ConfigManager
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val density = context.resources.displayMetrics.density
-    private fun dp(n: Int): Int = (n * density + 0.5f).toInt()
-    private fun clamp(x: Double, a: Double, b: Double): Double = max(a, min(b, x))
+    private val cacheDir: File by lazy {
+        File(context.cacheDir, "amp_dsp").apply { mkdirs() }
+    }
 
-    var tab = 1
-    var eqSel = 0
-    var voiceSel = 0
-    val fxSel = mutableSetOf<Int>()
-    val bgSel = mutableSetOf<Int>()
-    val sliderVals = mutableMapOf<String, Int>()
-    var bands = 5
-    val bandNames = mutableListOf<String>()
-    var autoPan = false
-    var panNow = 50.0
-    var hasActiveSessionOverride = false
+    var state = DspState()
+    var sessionOverrideActive = false
 
-    private var eqFx: Equalizer? = null
-    private var bbFx: BassBoost? = null
-    private var vzFx: Virtualizer? = null
-    private var leFx: LoudnessEnhancer? = null
-    private var currentSid: Int = -1
-    private var currentUri: String? = null
-    private var attachedMp: MediaPlayer? = null
-    private var isPlayingNow: Boolean = false
-    private var isCurrentTrackVideo: Boolean = false
-    private var isVideoUnmutedManually: Boolean = false
-    private var baseSpeed: Float = 1.0f
-    private var basePitch: Float = 1.0f
+    // AudioFX handles
+    private var fxEq: Equalizer? = null
+    private var fxBb: BassBoost? = null
+    private var fxVz: Virtualizer? = null
+    private var fxLe: LoudnessEnhancer? = null
+    private var attachedSessionId: Int = 0
 
-    private var isOnlineMode = false
+    // Background Ambient players
+    private val bgPlayers = mutableMapOf<String, MediaPlayer>()
+
+    // PCM DSP Engine
+    @Volatile
+    var isEngineMode = false
+        private set
+    private var engineTrack: AudioTrack? = null
+    @Volatile
+    private var engineGenThread: Thread? = null
+    @Volatile
+    private var engineCancelled = false
+    @Volatile
+    private var engineGenId = 0
+    @Volatile
+    var enginePosMs = 0L
+        private set
+    @Volatile
+    var enginePaused = false
+        private set
+
+    // Auto Pan
+    private var autoPanEnabled = false
+    private var panPhase = 0.0
+    private var currentPan = 0f
+    private val panRunnable = object : Runnable {
+        override fun run() {
+            if (!autoPanEnabled) return
+            panPhase += (2.0 * PI * 0.035) / 6.0
+            currentPan = sin(panPhase).toFloat()
+            onVolumeUpdateNeeded?.invoke()
+            mainHandler.postDelayed(this, 35L)
+        }
+    }
+
+    // Callbacks to PlayerController
+    var getBaseSpeed: () -> Float = { 1.0f }
+    var getBasePitch: () -> Float = { 1.0f }
+    var getMediaPlayer: () -> MediaPlayer? = { null }
+    var getCurrentFilePath: () -> String? = { null }
+    var isCurrentVideo: () -> Boolean = { false }
+    var onVolumeUpdateNeeded: (() -> Unit)? = null
+    var onEngineCompleted: (() -> Unit)? = null
+    var onSpeak: ((String) -> Unit)? = null
+    var onRegisterChildDialog: ((AlertDialog) -> Unit)? = null
+
+    // Online Stream callbacks
+    private var onlineSessionId: Int = 0
+    private var onlineVolumeCb: ((Float, Float) -> Unit)? = null
     private var onlineRateCb: ((Float, Float) -> Unit)? = null
-    private var onlineVolCb: ((Float, Float) -> Unit)? = null
 
-    private val bgPlayers = mutableMapOf<Int, MediaPlayer>()
-    private var autoBtnRef: Button? = null
-
-    private var pcmFile: File? = null
-    private var pcmRate: Int = 44100
-    private var pcmCh: Int = 2
-    private var pcmFrames: Long = 0L
-    private var pcmKey: String? = null
-    private var engTrack: AudioTrack? = null
-    private var engThread: Thread? = null
-    @Volatile private var engRunning = false
-    @Volatile private var engMode = false
-    @Volatile private var engStartFrame = 0L
-    @Volatile private var engKey = "none"
-    var onEngCompleted: (() -> Unit)? = null
-
+    // --- 21 EQ Presets ---
     val eqPresets = listOf(
-        EqPreset("Normal", doubleArrayOf(0.0, 0.0, 0.0, 0.0, 0.0)),
-        EqPreset("Pop", doubleArrayOf(-0.2, 0.4, 0.5, 0.3, -0.3)),
-        EqPreset("Hip Hop", doubleArrayOf(0.7, 0.5, 0.0, 0.2, 0.4)),
-        EqPreset("Gents", doubleArrayOf(0.3, 0.5, 0.3, 0.0, -0.2)),
-        EqPreset("Ladies", doubleArrayOf(-0.3, -0.1, 0.3, 0.5, 0.4)),
-        EqPreset("Classic", doubleArrayOf(0.4, 0.3, -0.1, 0.3, 0.5)),
-        EqPreset("Rock", doubleArrayOf(0.6, 0.3, -0.3, 0.4, 0.7)),
-        EqPreset("Jazz", doubleArrayOf(0.3, 0.1, -0.2, 0.3, 0.4)),
-        EqPreset("Dance", doubleArrayOf(0.7, 0.3, 0.0, 0.4, 0.5)),
-        EqPreset("Electronic", doubleArrayOf(0.6, 0.2, -0.2, 0.3, 0.6)),
-        EqPreset("Bass Boost", doubleArrayOf(0.9, 0.6, 0.0, 0.0, 0.0)),
-        EqPreset("Treble Boost", doubleArrayOf(0.0, 0.0, 0.0, 0.6, 0.9)),
-        EqPreset("Vocal Boost", doubleArrayOf(-0.4, 0.0, 0.6, 0.5, -0.1)),
-        EqPreset("Podcast Speech", doubleArrayOf(-0.6, 0.0, 0.6, 0.4, -0.2)),
-        EqPreset("Latin", doubleArrayOf(0.4, 0.0, 0.0, 0.3, 0.5)),
-        EqPreset("Folk", doubleArrayOf(0.3, 0.0, 0.2, 0.4, 0.2)),
-        EqPreset("Soft", doubleArrayOf(0.2, 0.1, 0.0, -0.2, -0.4)),
-        EqPreset("Live", doubleArrayOf(-0.2, 0.0, 0.3, 0.4, 0.2)),
-        EqPreset("Club", doubleArrayOf(0.0, 0.3, 0.4, 0.4, 0.2)),
-        EqPreset("Loudness", doubleArrayOf(0.7, 0.2, -0.2, 0.2, 0.7)),
-        EqPreset("Headphones", doubleArrayOf(0.3, 0.5, 0.1, -0.2, 0.3))
+        EqPreset("Normal", intArrayOf(0, 0, 0, 0, 0)),
+        EqPreset("Pop", intArrayOf(-150, 250, 450, 200, -100)),
+        EqPreset("Hip Hop", intArrayOf(500, 350, 50, 150, 300)),
+        EqPreset("Gents", intArrayOf(350, 200, 0, -100, -150)),
+        EqPreset("Ladies", intArrayOf(-150, 0, 200, 350, 400)),
+        EqPreset("Classic", intArrayOf(400, 250, -100, 200, 350)),
+        EqPreset("Rock", intArrayOf(450, 250, -150, 300, 450)),
+        EqPreset("Jazz", intArrayOf(300, 150, -150, 200, 350)),
+        EqPreset("Dance", intArrayOf(550, 400, 50, 250, 400)),
+        EqPreset("Electronic", intArrayOf(500, 350, 100, 300, 450)),
+        EqPreset("Bass Boost", intArrayOf(700, 500, 100, 0, 0)),
+        EqPreset("Treble Boost", intArrayOf(0, 0, 100, 450, 700)),
+        EqPreset("Vocal Boost", intArrayOf(-200, -100, 400, 450, 200)),
+        EqPreset("Podcast Speech", intArrayOf(-300, 0, 450, 500, 150)),
+        EqPreset("Latin", intArrayOf(300, 100, -100, 150, 350)),
+        EqPreset("Folk", intArrayOf(250, 150, 50, 200, 150)),
+        EqPreset("Soft", intArrayOf(150, 100, 0, -100, -200)),
+        EqPreset("Live", intArrayOf(-200, 150, 300, 350, 250)),
+        EqPreset("Club", intArrayOf(400, 300, 150, 200, 100)),
+        EqPreset("Loudness", intArrayOf(500, 300, 0, 300, 500)),
+        EqPreset("Headphones", intArrayOf(350, 200, 100, 250, 400))
     )
 
-    private val rvPresets = mapOf(
-        "SmallRoom" to ReverbSpec(rt = 0.6, pre = 6.0, wet = 0.32, size = 0.7),
-        "MediumRoom" to ReverbSpec(rt = 1.1, pre = 10.0, wet = 0.38, size = 0.9),
-        "LargeRoom" to ReverbSpec(rt = 1.9, pre = 15.0, wet = 0.42, size = 1.1),
-        "SmallHall" to ReverbSpec(rt = 3.2, pre = 22.0, wet = 0.50, size = 1.3),
-        "MediumHall" to ReverbSpec(rt = 4.8, pre = 28.0, wet = 0.55, size = 1.6),
-        "LargeHall" to ReverbSpec(rt = 6.8, pre = 35.0, wet = 0.60, size = 1.9),
-        "Palace" to ReverbSpec(rt = 9.0, pre = 45.0, wet = 0.58, size = 2.1),
-        "Cathedral" to ReverbSpec(rt = 11.0, pre = 55.0, wet = 0.60, size = 2.3),
-        "Stadium" to ReverbSpec(rt = 3.5, pre = 60.0, wet = 0.40, size = 2.0, ed = 180.0, ef = 0.35, ew = 0.30),
-        "Cave" to ReverbSpec(rt = 6.0, pre = 45.0, wet = 0.45, size = 1.8, ed = 120.0, ef = 0.30, ew = 0.25),
-        "Canyon" to ReverbSpec(rt = 2.5, pre = 10.0, wet = 0.30, size = 1.3, ed = 380.0, ef = 0.50, ew = 0.45),
-        "Bathroom" to ReverbSpec(rt = 1.2, pre = 3.0, wet = 0.35, size = 0.5),
-        "Studio" to ReverbSpec(rt = 0.3, pre = 3.0, wet = 0.15, size = 0.5),
-        "Plate" to ReverbSpec(rt = 2.2, pre = 5.0, wet = 0.35, size = 1.0),
-        "Echo" to ReverbSpec(ed = 300.0, ef = 0.45, ew = 0.60),
-        "LongEcho" to ReverbSpec(ed = 500.0, ef = 0.55, ew = 0.65),
-        "Singer" to ReverbSpec(rt = 0.9, pre = 8.0, wet = 0.30, size = 0.8, cho = 0.6, cmp = 0.9, exc = 0.6, ed = 90.0, ef = 0.2, ew = 0.18),
-        "VocalTune" to ReverbSpec(rt = 0.7, pre = 6.0, wet = 0.26, size = 0.7, cho = 1.0, cmp = 1.0, exc = 0.8, ed = 60.0, ef = 0.15, ew = 0.12)
+    // --- 18 RVP Plans ---
+    val rvpPlans = mapOf(
+        "studio_mic_singer" to ReverbPlan(wet = 0.25f, room = 0.35f, damp = 0.3f, cmp = 0.65f, exc = 0.45f),
+        "autotune_studio_vocal" to ReverbPlan(wet = 0.28f, room = 0.4f, damp = 0.25f, cho = 0.3f, cmp = 0.7f, exc = 0.55f),
+        "autotune" to ReverbPlan(wet = 0.18f, room = 0.3f, damp = 0.3f, cho = 0.4f, cmp = 0.5f, exc = 0.35f),
+        "autotune_studio" to ReverbPlan(wet = 0.32f, room = 0.45f, damp = 0.25f, cho = 0.35f, cmp = 0.7f, exc = 0.5f),
+        "karaoke" to ReverbPlan(wet = 0.35f, room = 0.5f, damp = 0.35f, echoWet = 0.22f, echoDelayMs = 180, echoFb = 0.25f),
+        "karaoke_stage" to ReverbPlan(wet = 0.45f, room = 0.65f, damp = 0.3f, echoWet = 0.28f, echoDelayMs = 240, echoFb = 0.3f),
+        "studio" to ReverbPlan(wet = 0.18f, room = 0.28f, damp = 0.4f, cmp = 0.4f),
+        "small_room" to ReverbPlan(wet = 0.22f, room = 0.25f, damp = 0.5f, predelayMs = 5),
+        "medium_room" to ReverbPlan(wet = 0.32f, room = 0.45f, damp = 0.45f, predelayMs = 12),
+        "large_room" to ReverbPlan(wet = 0.42f, room = 0.65f, damp = 0.4f, predelayMs = 18),
+        "small_hall" to ReverbPlan(wet = 0.45f, room = 0.7f, damp = 0.35f, predelayMs = 22),
+        "medium_hall" to ReverbPlan(wet = 0.55f, room = 0.8f, damp = 0.32f, predelayMs = 28),
+        "large_hall" to ReverbPlan(wet = 0.65f, room = 0.9f, damp = 0.28f, predelayMs = 35),
+        "palace" to ReverbPlan(wet = 0.7f, room = 0.92f, damp = 0.22f, predelayMs = 40),
+        "cathedral" to ReverbPlan(wet = 0.78f, room = 0.96f, damp = 0.2f, predelayMs = 45),
+        "stadium" to ReverbPlan(wet = 0.6f, room = 0.9f, damp = 0.3f, echoWet = 0.32f, echoDelayMs = 350, echoFb = 0.35f, predelayMs = 40),
+        "cave" to ReverbPlan(wet = 0.72f, room = 0.95f, damp = 0.55f, echoWet = 0.4f, echoDelayMs = 290, echoFb = 0.45f),
+        "bathroom" to ReverbPlan(wet = 0.5f, room = 0.35f, damp = 0.15f, predelayMs = 6)
     )
 
+    // --- 21 Voice Changer Presets ---
     val voicePresets = listOf(
-        VoicePreset("Normal"),
-        VoicePreset("Male", pitch = 0.82, eq = doubleArrayOf(0.3, 0.2, 0.0, -0.1, -0.2)),
-        VoicePreset("Female", pitch = 1.22, eq = doubleArrayOf(-0.3, 0.0, 0.2, 0.3, 0.3)),
-        VoicePreset("Child", pitch = 1.5),
-        VoicePreset("Teenager", pitch = 1.12),
-        VoicePreset("Old Man", pitch = 0.85, speed = 0.95, eq = doubleArrayOf(0.2, 0.2, 0.0, -0.3, -0.4)),
-        VoicePreset("Old Woman", pitch = 1.08, speed = 0.95),
-        VoicePreset("Deep Voice", pitch = 0.7, bass = 600),
-        VoicePreset("Giant", pitch = 0.5, bass = 800),
-        VoicePreset("Monster", pitch = 0.6, bass = 700),
-        VoicePreset("Demon", pitch = 0.55, bass = 600),
-        VoicePreset("Ghost", pitch = 0.75, virt = 900),
-        VoicePreset("Robot", pitch = 0.95, virt = 1000, eq = doubleArrayOf(0.0, 0.2, 0.6, 0.5, 0.0)),
-        VoicePreset("Alien", pitch = 1.7, virt = 1000),
-        VoicePreset("Chipmunk", pitch = 1.9),
-        VoicePreset("Helium", pitch = 2.0, speed = 1.1),
-        VoicePreset("Mouse", pitch = 1.8, speed = 1.05),
-        VoicePreset("Cartoon", pitch = 1.4, speed = 1.1),
-        VoicePreset("Telephone Voice", eq = doubleArrayOf(-1.0, -0.4, 0.8, 0.4, -1.0)),
-        VoicePreset("Megaphone Voice", eq = doubleArrayOf(-1.0, 0.0, 0.9, 0.8, -0.4), loud = 800),
-        VoicePreset("Underwater Voice", pitch = 0.9, eq = doubleArrayOf(0.5, 0.2, -0.6, -1.0, -1.0))
+        VoicePreset("normal", "Normal"),
+        VoicePreset("male", "Male", pitch = 0.82f, eq = intArrayOf(300, 150, 0, -100, -150)),
+        VoicePreset("female", "Female", pitch = 1.24f, eq = intArrayOf(-150, 0, 150, 300, 250)),
+        VoicePreset("child", "Child", pitch = 1.42f, speed = 1.04f, eq = intArrayOf(-200, 0, 200, 350, 300)),
+        VoicePreset("teenager", "Teenager", pitch = 1.15f, eq = intArrayOf(-100, 50, 150, 200, 150)),
+        VoicePreset("old_man", "Old Man", pitch = 0.76f, speed = 0.92f, eq = intArrayOf(250, 100, -100, -200, -250)),
+        VoicePreset("old_woman", "Old Woman", pitch = 1.12f, speed = 0.93f, eq = intArrayOf(-100, 100, 150, -100, -200)),
+        VoicePreset("deep_voice", "Deep Voice", pitch = 0.68f, bass = 450, eq = intArrayOf(500, 300, 0, -150, -250)),
+        VoicePreset("giant", "Giant", pitch = 0.58f, speed = 0.88f, bass = 600, rvp = "cave"),
+        VoicePreset("monster", "Monster", pitch = 0.62f, speed = 0.9f, bass = 550, virt = 400, rvp = "cave"),
+        VoicePreset("demon", "Demon", pitch = 0.55f, speed = 0.92f, bass = 650, loud = 600, rvp = "cathedral"),
+        VoicePreset("ghost", "Ghost", pitch = 1.18f, speed = 0.94f, virt = 650, rvp = "large_hall"),
+        VoicePreset("robot", "Robot", pitch = 0.95f, eq = intArrayOf(-300, 400, -200, 450, -300), rvp = "small_room"),
+        VoicePreset("alien", "Alien", pitch = 1.35f, virt = 700, eq = intArrayOf(-200, 300, -250, 400, 350), rvp = "stadium"),
+        VoicePreset("chipmunk", "Chipmunk", pitch = 1.65f, speed = 1.08f, eq = intArrayOf(-350, -100, 250, 400, 350)),
+        VoicePreset("helium", "Helium", pitch = 1.85f, speed = 1.05f, eq = intArrayOf(-400, -150, 300, 450, 400)),
+        VoicePreset("mouse", "Mouse", pitch = 1.75f, speed = 1.1f, eq = intArrayOf(-350, -100, 250, 400, 350)),
+        VoicePreset("cartoon", "Cartoon", pitch = 1.48f, speed = 1.06f, eq = intArrayOf(-200, 100, 250, 300, 200)),
+        VoicePreset("telephone_voice", "Telephone Voice", pitch = 1.05f, eq = intArrayOf(-900, -300, 550, 450, -900)),
+        VoicePreset("megaphone_voice", "Megaphone Voice", pitch = 1.08f, loud = 900, eq = intArrayOf(-700, 200, 650, 550, -600)),
+        VoicePreset("underwater_voice", "Underwater Voice", pitch = 0.88f, eq = intArrayOf(500, 300, -400, -800, -1000), rvp = "bathroom")
     )
 
+    // --- 36 Audio Effects ---
     val audioEffects = listOf(
-        AudioEffectPreset("Normal"),
-        AudioEffectPreset("Auto-Tune (Classic)", eq = doubleArrayOf(-0.1, 0.0, 0.3, 0.4, 0.3)),
-        AudioEffectPreset("Studio Mic Singer", rv = "Singer", loud = 300, eq = doubleArrayOf(-0.4, -0.1, 0.4, 0.6, 0.5)),
-        AudioEffectPreset("Auto-Tune Studio Vocal", rv = "VocalTune", loud = 300, eq = doubleArrayOf(-0.3, 0.0, 0.4, 0.7, 0.5)),
-        AudioEffectPreset("Auto-Tune", pitch = 1.03, eq = doubleArrayOf(0.0, 0.0, 0.2, 0.5, 0.3)),
-        AudioEffectPreset("Auto-Tune Studio", pitch = 1.02, virt = 600, eq = doubleArrayOf(0.0, 0.0, 0.3, 0.4, 0.2)),
-        AudioEffectPreset("Karaoke", eq = doubleArrayOf(0.2, 0.0, -0.8, -0.5, 0.2)),
-        AudioEffectPreset("Karaoke Stage", virt = 600, eq = doubleArrayOf(0.3, 0.0, -0.8, -0.5, 0.3)),
-        AudioEffectPreset("Studio", rv = "Studio", eq = doubleArrayOf(0.0, 0.0, 0.2, 0.3, 0.2)),
-        AudioEffectPreset("Small Room", rv = "SmallRoom"),
-        AudioEffectPreset("Medium Room", rv = "MediumRoom"),
-        AudioEffectPreset("Large Room", rv = "LargeRoom"),
-        AudioEffectPreset("Small Hall", rv = "SmallHall"),
-        AudioEffectPreset("Medium Hall", rv = "MediumHall"),
-        AudioEffectPreset("Large Hall", rv = "LargeHall"),
-        AudioEffectPreset("Palace", rv = "Palace"),
-        AudioEffectPreset("Cathedral", rv = "Cathedral"),
-        AudioEffectPreset("Stadium", rv = "Stadium"),
-        AudioEffectPreset("Cave", rv = "Cave"),
-        AudioEffectPreset("Canyon Echo", rv = "Canyon"),
-        AudioEffectPreset("Bathroom", rv = "Bathroom"),
-        AudioEffectPreset("Plate Reverb", rv = "Plate"),
-        AudioEffectPreset("Echo", rv = "Echo"),
-        AudioEffectPreset("Long Echo", rv = "LongEcho"),
-        AudioEffectPreset("Podcast", loud = 500, eq = doubleArrayOf(-0.5, 0.0, 0.5, 0.4, 0.0)),
-        AudioEffectPreset("Radio", eq = doubleArrayOf(-1.0, -0.3, 0.6, 0.5, -0.8)),
-        AudioEffectPreset("Telephone", eq = doubleArrayOf(-1.0, -0.4, 0.8, 0.4, -1.0)),
-        AudioEffectPreset("Megaphone", loud = 800, eq = doubleArrayOf(-1.0, 0.0, 0.9, 0.8, -0.4)),
-        AudioEffectPreset("Underwater", eq = doubleArrayOf(0.5, 0.2, -0.6, -1.0, -1.0)),
-        AudioEffectPreset("Stereo Widen", virt = 1000),
-        AudioEffectPreset("3D Surround", virt = 1000),
-        AudioEffectPreset("Bass Boost", bass = 900),
-        AudioEffectPreset("Loudness Boost", loud = 1500),
-        AudioEffectPreset("Concert", virt = 800, eq = doubleArrayOf(0.3, 0.2, 0.0, 0.3, 0.4)),
-        AudioEffectPreset("Warm", eq = doubleArrayOf(0.5, 0.4, 0.0, -0.3, -0.5)),
-        AudioEffectPreset("Bright", eq = doubleArrayOf(-0.2, 0.0, 0.2, 0.5, 0.8)),
-        AudioEffectPreset("Dreamy", virt = 900, pitch = 0.98, eq = doubleArrayOf(0.2, 0.1, 0.0, -0.2, -0.4))
+        AudioEffectPreset("normal", "Normal"),
+        AudioEffectPreset("studio_mic_singer", "Studio Mic Singer", eq = intArrayOf(-150, 100, 350, 400, 300), loud = 450, rvp = "studio_mic_singer"),
+        AudioEffectPreset("autotune_studio_vocal", "Auto-Tune Studio Vocal", eq = intArrayOf(-100, 100, 350, 450, 350), loud = 400, rvp = "autotune_studio_vocal"),
+        AudioEffectPreset("autotune", "Auto-Tune", eq = intArrayOf(0, 100, 300, 350, 250), rvp = "autotune"),
+        AudioEffectPreset("autotune_studio", "Auto-Tune Studio", eq = intArrayOf(-100, 150, 350, 400, 300), loud = 350, rvp = "autotune_studio"),
+        AudioEffectPreset("karaoke", "Karaoke", eq = intArrayOf(100, 0, -250, 200, 300), virt = 500, rvp = "karaoke"),
+        AudioEffectPreset("karaoke_stage", "Karaoke Stage", eq = intArrayOf(150, 50, -200, 250, 350), virt = 600, rvp = "karaoke_stage"),
+        AudioEffectPreset("studio", "Studio", eq = intArrayOf(150, 100, 200, 250, 200), loud = 300, rvp = "studio"),
+        AudioEffectPreset("small_room", "Small Room", rvp = "small_room"),
+        AudioEffectPreset("medium_room", "Medium Room", rvp = "medium_room"),
+        AudioEffectPreset("large_room", "Large Room", rvp = "large_room"),
+        AudioEffectPreset("small_hall", "Small Hall", rvp = "small_hall"),
+        AudioEffectPreset("medium_hall", "Medium Hall", rvp = "medium_hall"),
+        AudioEffectPreset("large_hall", "Large Hall", rvp = "large_hall"),
+        AudioEffectPreset("palace", "Palace", rvp = "palace"),
+        AudioEffectPreset("cathedral", "Cathedral", rvp = "cathedral"),
+        AudioEffectPreset("stadium", "Stadium", rvp = "stadium"),
+        AudioEffectPreset("cave", "Cave", rvp = "cave"),
+        AudioEffectPreset("canyon_echo", "Canyon Echo", rvp = "stadium"),
+        AudioEffectPreset("bathroom", "Bathroom", rvp = "bathroom"),
+        AudioEffectPreset("plate_reverb", "Plate Reverb", rvp = "small_hall"),
+        AudioEffectPreset("echo", "Echo", rvp = "karaoke"),
+        AudioEffectPreset("long_echo", "Long Echo", rvp = "stadium"),
+        AudioEffectPreset("podcast", "Podcast", eq = intArrayOf(-300, 0, 450, 500, 200), loud = 500, rvp = "studio"),
+        AudioEffectPreset("radio", "Radio", eq = intArrayOf(-700, -100, 500, 400, -600), loud = 450),
+        AudioEffectPreset("telephone", "Telephone", eq = intArrayOf(-900, -300, 550, 450, -900)),
+        AudioEffectPreset("megaphone", "Megaphone", eq = intArrayOf(-700, 200, 650, 550, -600), loud = 800),
+        AudioEffectPreset("underwater", "Underwater", eq = intArrayOf(500, 300, -400, -800, -1000), rvp = "bathroom"),
+        AudioEffectPreset("stereo_widen", "Stereo Widen", virt = 850),
+        AudioEffectPreset("3d_surround", "3D Surround", virt = 1000, bass = 250, rvp = "medium_room"),
+        AudioEffectPreset("bass_boost", "Bass Boost", bass = 800, eq = intArrayOf(650, 450, 100, 0, 0)),
+        AudioEffectPreset("loudness_boost", "Loudness Boost", loud = 1200),
+        AudioEffectPreset("concert", "Concert", eq = intArrayOf(350, 200, 100, 250, 350), virt = 500, rvp = "large_hall"),
+        AudioEffectPreset("warm", "Warm", eq = intArrayOf(350, 250, 100, -150, -250)),
+        AudioEffectPreset("bright", "Bright", eq = intArrayOf(-100, 0, 150, 400, 600)),
+        AudioEffectPreset("dreamy", "Dreamy", virt = 600, eq = intArrayOf(200, 100, -100, 200, 300), rvp = "medium_hall")
     )
 
+    // --- 17 Background Ambient Presets ---
     val bgPresets = listOf(
-        BgPreset("Normal"),
-        BgPreset("Rain", BgSoundSpec(a = 0.3, hp = true, g = 0.45, click = 0.003, cg = 0.5, cd = 0.97)),
-        BgPreset("Heavy Rain", BgSoundSpec(a = 0.35, hp = true, g = 0.8, click = 0.01, cg = 0.6, cd = 0.97)),
-        BgPreset("Thunderstorm", BgSoundSpec(a = 0.03, g = 7.0, modP = 4.0, modD = 1.0)),
-        BgPreset("Wind", BgSoundSpec(a = 0.02, g = 5.0, modP = 2.0, modD = 0.7)),
-        BgPreset("Ocean Waves", BgSoundSpec(a = 0.04, g = 5.5, modP = 4.0, modD = 0.9)),
-        BgPreset("River Stream", BgSoundSpec(a = 0.4, lp2 = 0.06, g = 2.0, modP = 1.0, modD = 0.3)),
-        BgPreset("Traffic", BgSoundSpec(a = 0.02, g = 5.0, modP = 2.0, modD = 0.5, hum = 70.0, hg = 0.08)),
-        BgPreset("Crowd Murmur", BgSoundSpec(a = 0.12, lp2 = 0.03, g = 4.0, modP = 1.0, modD = 0.4)),
-        BgPreset("Market Crowd", BgSoundSpec(a = 0.15, lp2 = 0.04, g = 5.0, modP = 0.5, modD = 0.5, click = 0.0006, cg = 0.3, cd = 0.995)),
-        BgPreset("Cafe", BgSoundSpec(a = 0.1, lp2 = 0.03, g = 3.0, modP = 2.0, modD = 0.3, click = 0.0004, cg = 0.25, cd = 0.99)),
-        BgPreset("Campfire", BgSoundSpec(a = 0.02, g = 3.0, modP = 2.0, modD = 0.3, click = 0.003, cg = 0.9, cd = 0.985)),
-        BgPreset("Birds", BgSoundSpec(a = 0.02, g = 1.5, cp = 1.0, cl = 0.2, f0 = 3200.0, fk = 4000.0, cg2 = 0.35)),
-        BgPreset("Crickets Night", BgSoundSpec(a = 0.03, g = 1.5, hum = 4500.0, hg = 0.22, gate = 24.0)),
-        BgPreset("Train", BgSoundSpec(a = 0.03, g = 4.0, cp = 0.5, cl = 0.08, f0 = 110.0, fk = -300.0, cg2 = 0.5)),
-        BgPreset("Fan Hum", BgSoundSpec(a = 0.06, g = 4.0, hum = 120.0, hg = 0.12)),
-        BgPreset("Clock Tick", BgSoundSpec(g = 0.0, cp = 1.0, cl = 0.015, f0 = 2000.0, fk = 0.0, cg2 = 0.5))
-    )
-
-    private val sliderDefs = listOf(
-        "vol" to "Volume boost", "bass" to "Bass", "treble" to "Treble",
-        "pitch" to "Pitch", "speed" to "Speed", "echo" to "Echo",
-        "delay" to "Delay", "feedback" to "Feedback", "reverb" to "Reverb",
-        "room" to "Room size", "tune" to "Auto-tune strength",
-        "width" to "Stereo width", "pan" to "Left right balance",
-        "bgvol" to "Background volume"
+        BgAmbientPreset("normal", "Normal"),
+        BgAmbientPreset("rain", "Rain"),
+        BgAmbientPreset("heavy_rain", "Heavy Rain"),
+        BgAmbientPreset("thunderstorm", "Thunderstorm"),
+        BgAmbientPreset("wind", "Wind"),
+        BgAmbientPreset("ocean_waves", "Ocean Waves"),
+        BgAmbientPreset("river_stream", "River Stream"),
+        BgAmbientPreset("traffic", "Traffic"),
+        BgAmbientPreset("crowd_murmur", "Crowd Murmur"),
+        BgAmbientPreset("market_crowd", "Market Crowd"),
+        BgAmbientPreset("cafe", "Cafe"),
+        BgAmbientPreset("campfire", "Campfire"),
+        BgAmbientPreset("birds", "Birds"),
+        BgAmbientPreset("crickets_night", "Crickets Night"),
+        BgAmbientPreset("train", "Train"),
+        BgAmbientPreset("fan_hum", "Fan Hum"),
+        BgAmbientPreset("clock_tick", "Clock Tick")
     )
 
     init {
-        resetAll()
+        loadDspState()
     }
 
-    private fun pos(k: String): Double = max(0.0, ((sliderVals[k] ?: 50) - 50) / 50.0)
-    private fun dev(k: String): Double = ((sliderVals[k] ?: 50) - 50) / 50.0
-    private fun bgVolume(): Float = clamp(0.6 * (sliderVals["bgvol"] ?: 50) / 50.0, 0.0, 1.0).toFloat()
-
-    private val panTickRunnable = object : Runnable {
-        override fun run() {
-            if (!autoPan) return
-            panNow = 50.0 + 50.0 * sin(SystemClock.uptimeMillis() / 6000.0 * 2.0 * PI)
-            applyVolumes()
-            mainHandler.postDelayed(this, 35)
+    fun saveDspState() {
+        runCatching {
+            val obj = JSONObject().apply {
+                put("enabled", state.enabled)
+                put("eqPreset", state.eqPreset)
+                put("bands", JSONArray(state.bands.toList()))
+                put("voiceId", state.voiceId)
+                put("effects", JSONArray(state.effects.toList()))
+                put("bgIds", JSONArray(state.bgIds.toList()))
+                val cObj = JSONObject()
+                for ((k, v) in state.custom) cObj.put(k, v.toDouble())
+                put("custom", cObj)
+            }
+            config.sp.edit().putString("amp_dsp_state_json", obj.toString()).apply()
         }
     }
 
-    private fun setAutoPan(on: Boolean) {
-        autoPan = on
-        mainHandler.removeCallbacks(panTickRunnable)
-        if (on) {
-            mainHandler.post(panTickRunnable)
-        } else {
-            panNow = (sliderVals["pan"] ?: 50).toDouble()
-            applyVolumes()
+    fun loadDspState() {
+        val raw = config.sp.getString("amp_dsp_state_json", null) ?: return
+        runCatching {
+            val obj = JSONObject(raw)
+            state.enabled = obj.optBoolean("enabled", true)
+            state.eqPreset = obj.optString("eqPreset", "Normal")
+            val bArr = obj.optJSONArray("bands")
+            if (bArr != null && bArr.length() > 0) {
+                state.bands = IntArray(bArr.length()) { bArr.optInt(it, 0) }
+            }
+            state.voiceId = obj.optString("voiceId", "normal")
+            state.effects.clear()
+            obj.optJSONArray("effects")?.let { arr ->
+                for (i in 0 until arr.length()) state.effects.add(arr.optString(i))
+            }
+            state.bgIds.clear()
+            obj.optJSONArray("bgIds")?.let { arr ->
+                for (i in 0 until arr.length()) state.bgIds.add(arr.optString(i))
+            }
+            obj.optJSONObject("custom")?.let { cObj ->
+                val keys = cObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    state.custom[k] = cObj.optDouble(k, state.custom[k]?.toDouble() ?: 0.0).toFloat()
+                }
+            }
         }
-        refreshAutoBtn()
     }
 
-    private fun refreshAutoBtn() {
-        autoBtnRef?.let { b ->
-            b.text = "Auto Pan: ${if (autoPan) "On" else "Off"}"
-            b.contentDescription = "Auto pan, ${if (autoPan) "on" else "off"}"
-            b.setBackgroundColor(Color.parseColor(if (autoPan) "#0B8043" else "#2A3441"))
-        }
+    fun clearSessionOverride() {
+        sessionOverrideActive = false
     }
 
     fun resetAll() {
-        eqSel = 0
-        voiceSel = 0
-        fxSel.clear()
-        bgSel.clear()
-        autoPan = false
-        panNow = 50.0
-        mainHandler.removeCallbacks(panTickRunnable)
-        stopAllBgSounds()
-        for ((k, _) in sliderDefs) sliderVals[k] = 50
-        for (i in 1..16) sliderVals["b$i"] = 50
-        stopSoftwareEngine(returnToMp = true)
-        hasActiveSessionOverride = false
+        state = DspState()
+        saveDspState()
+        stopBackgroundAmbient()
+        if (isEngineMode) toMediaPlayer()
+        applyAudioFxToSession(attachedSessionId)
+        applyRateToActiveTarget()
     }
 
-    private fun freeHardwareFx() {
-        try { eqFx?.release() } catch (_: Exception) {}
-        try { bbFx?.release() } catch (_: Exception) {}
-        try { vzFx?.release() } catch (_: Exception) {}
-        try { leFx?.release() } catch (_: Exception) {}
-        eqFx = null; bbFx = null; vzFx = null; leFx = null
+    fun getEffectivePan(): Float {
+        if (!state.enabled) return 0f
+        if (autoPanEnabled) return currentPan
+        return ((state.custom["pan"] ?: 0f) / 100f).coerceIn(-1f, 1f)
     }
 
-    private fun initHardwareFx(sid: Int) {
-        freeHardwareFx()
-        if (sid <= 0) return
-        currentSid = sid
-        try { eqFx = Equalizer(0, sid).apply { enabled = true } } catch (_: Exception) {}
-        try { bbFx = BassBoost(0, sid).apply { enabled = true } } catch (_: Exception) {}
-        try { vzFx = Virtualizer(0, sid).apply { enabled = true } } catch (_: Exception) {}
-        try { leFx = LoudnessEnhancer(sid).apply { enabled = true } } catch (_: Exception) {}
-        bands = try { (eqFx?.numberOfBands?.toInt() ?: 5).coerceIn(1, 16) } catch (_: Exception) { 5 }
-        bandNames.clear()
-        for (i in 0 until bands) {
-            val hz = try { (eqFx?.getCenterFreq(i.toShort()) ?: 0) / 1000 } catch (_: Exception) { 0 }
-            bandNames.add(if (hz >= 1000) String.format("%.1f kHz band", hz / 1000.0) else "$hz Hz band")
+    fun setAutoPan(enabled: Boolean) {
+        autoPanEnabled = enabled
+        mainHandler.removeCallbacks(panRunnable)
+        if (enabled) mainHandler.post(panRunnable) else {
+            currentPan = 0f
+            onVolumeUpdateNeeded?.invoke()
         }
     }
 
-    fun syncWithMediaPlayer(
-        mp: MediaPlayer?,
-        filePath: String?,
-        playing: Boolean,
-        isVideo: Boolean,
-        videoUnmuted: Boolean,
-        spd: Float,
-        ptc: Float
-    ) {
-        isOnlineMode = false
-        onlineRateCb = null
-        onlineVolCb = null
-        attachedMp = mp
-        isPlayingNow = playing
-        isCurrentTrackVideo = isVideo
-        isVideoUnmutedManually = videoUnmuted
-        baseSpeed = spd
-        basePitch = ptc
-
-        if (filePath != null && filePath != currentUri) {
-            val hadPrev = !currentUri.isNullOrEmpty()
-            val keep = config.isEqApplyAllEnabled() || config.isSettingsEqEnabled()
-            if (hadPrev && !keep) {
-                resetAll()
-            } else {
-                stopSoftwareEngine(returnToMp = false)
+    fun computeEffectiveRate(): Pair<Float, Float> {
+        var spd = getBaseSpeed()
+        var ptc = getBasePitch()
+        if (state.enabled) {
+            val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+            if (vp != null) {
+                spd *= vp.speed
+                ptc *= vp.pitch
             }
-            currentUri = filePath
-            pcmKey = null
+            val custSpd = state.custom["speed"] ?: 1.0f
+            val custPtc = state.custom["pitch"] ?: 1.0f
+            val tempoPct = state.custom["tempo"] ?: 0f
+            spd *= custSpd * (1f + tempoPct / 100f)
+            ptc *= custPtc
         }
-
-        val sid = try { mp?.audioSessionId ?: -1 } catch (_: Exception) { -1 }
-        if (sid > 0 && (sid != currentSid || eqFx == null)) {
-            initHardwareFx(sid)
-        }
-        applyAll()
-        syncBgPlayback(playing)
+        return spd.coerceIn(0.25f, 3.0f) to ptc.coerceIn(0.5f, 2.0f)
     }
 
-    fun attachOnlineStream(
-        mp: MediaPlayer?,
-        sid: Int,
-        playing: Boolean,
-        onRate: (Float, Float) -> Unit,
-        onVol: (Float, Float) -> Unit
-    ) {
-        isOnlineMode = true
-        attachedMp = mp
-        isPlayingNow = playing
-        onlineRateCb = onRate
-        onlineVolCb = onVol
-        if (sid > 0 && (sid != currentSid || eqFx == null)) {
-            initHardwareFx(sid)
+    fun applyRateToActiveTarget() {
+        val (spd, ptc) = computeEffectiveRate()
+        if (onlineRateCb != null) {
+            onlineRateCb?.invoke(spd, ptc)
+            return
         }
-        applyAll()
-        syncBgPlayback(playing)
-    }
-
-    fun syncBgPlayback(playing: Boolean) {
-        isPlayingNow = playing
-        val v = bgVolume()
-        for (idx in bgSel) {
-            ensureBgSound(idx)
-            bgPlayers[idx]?.let { m ->
-                try {
-                    m.setVolume(v, v)
-                    if (playing) {
-                        if (!m.isPlaying) m.start()
-                    } else {
-                        if (m.isPlaying) m.pause()
+        if (isEngineMode && engineTrack != null) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val pp = PlaybackParams().setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                        .setSpeed(spd).setPitch(ptc)
+                    engineTrack?.playbackParams = pp
+                }
+            }
+            val mp = getMediaPlayer()
+            if (mp != null && isCurrentVideo()) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && mp.isPlaying) {
+                        mp.playbackParams = PlaybackParams().setSpeed(spd).setPitch(1.0f)
                     }
-                } catch (_: Exception) {}
+                }
+            }
+            return
+        }
+        val mp = getMediaPlayer() ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val wasPlaying = mp.isPlaying
+                val pp = PlaybackParams().setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                    .setSpeed(spd).setPitch(ptc)
+                mp.playbackParams = pp
+                if (!wasPlaying && mp.isPlaying) mp.pause()
             }
         }
     }
 
-    fun pauseAllAux() {
-        isPlayingNow = false
-        try { engTrack?.pause() } catch (_: Exception) {}
-        for (m in bgPlayers.values) {
-            try { if (m.isPlaying) m.pause() } catch (_: Exception) {}
+    fun applyAudioFxToSession(sessionId: Int) {
+        if (sessionId <= 0) return
+        if (attachedSessionId != sessionId) {
+            freeAudioFxSafe()
+            attachedSessionId = sessionId
+            runCatching { fxEq = Equalizer(0, sessionId) }
+            runCatching { fxBb = BassBoost(0, sessionId) }
+            runCatching { fxVz = Virtualizer(0, sessionId) }
+            runCatching { fxLe = LoudnessEnhancer(sessionId) }
+        }
+        val active = state.enabled
+        val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+        val activeFxList = state.effects.mapNotNull { id -> audioEffects.firstOrNull { it.id == id } }
+
+        runCatching {
+            fxEq?.let { eq ->
+                eq.enabled = active
+                if (active) {
+                    val numBands = eq.numberOfBands.toInt().coerceIn(1, 16)
+                    val range = eq.bandLevelRange
+                    val minLvl = range[0].toInt()
+                    val maxLvl = range[1].toInt()
+                    val bassCust = ((state.custom["bass"] ?: 0f) * 10f).toInt()
+                    val trebCust = ((state.custom["treble"] ?: 0f) * 10f).toInt()
+                    for (i in 0 until numBands) {
+                        val bIdx = min(i, state.bands.size - 1)
+                        var lvl = state.bands.getOrElse(bIdx) { 0 }
+                        if (vp?.eq != null) lvl += vp.eq.getOrElse(bIdx) { 0 }
+                        for (fx in activeFxList) {
+                            if (fx.eq != null) lvl += fx.eq.getOrElse(bIdx) { 0 }
+                        }
+                        if (i == 0) lvl += bassCust
+                        if (i == numBands - 1) lvl += trebCust
+                        eq.setBandLevel(i.toShort(), lvl.coerceIn(minLvl, maxLvl).toShort())
+                    }
+                }
+            }
+        }
+        runCatching {
+            fxBb?.let { bb ->
+                var str = ((state.custom["bass"] ?: 0f) * 10f).toInt() + (vp?.bass ?: 0)
+                for (fx in activeFxList) str += fx.bass
+                bb.enabled = active && str > 0
+                if (active && str > 0) bb.setStrength(str.coerceIn(0, 1000).toShort())
+            }
+        }
+        runCatching {
+            fxVz?.let { vz ->
+                var str = ((state.custom["width"] ?: 0f) * 10f).toInt() + (vp?.virt ?: 0)
+                for (fx in activeFxList) str += fx.virt
+                vz.enabled = active && str > 0
+                if (active && str > 0) vz.setStrength(str.coerceIn(0, 1000).toShort())
+            }
+        }
+        runCatching {
+            fxLe?.let { le ->
+                var gain = ((state.custom["vol"] ?: 0f) * 25f).toInt() + (vp?.loud ?: 0)
+                for (fx in activeFxList) gain += fx.loud
+                le.enabled = active && gain > 0
+                if (active && gain > 0) le.setTargetGain(gain.coerceIn(0, 3000))
+            }
         }
     }
 
-    fun stopAllBgSounds() {
-        for (m in bgPlayers.values) {
-            try { m.stop(); m.release() } catch (_: Exception) {}
+    fun freeAudioFxSafe() {
+        runCatching { fxEq?.release() }
+        runCatching { fxBb?.release() }
+        runCatching { fxVz?.release() }
+        runCatching { fxLe?.release() }
+        fxEq = null; fxBb = null; fxVz = null; fxLe = null
+        attachedSessionId = 0
+    }
+
+    fun computeReverbPlan(): ReverbPlan? {
+        if (!state.enabled) return null
+        var wet = (state.custom["reverb"] ?: 0f) / 100f
+        var room = (state.custom["room"] ?: 50f) / 100f
+        var damp = 0.35f
+        var predelay = 12
+        var echoWet = (state.custom["echo"] ?: 0f) / 100f
+        var echoDelay = ((state.custom["delay"] ?: 0f) * 5f).toInt()
+        var echoFb = ((state.custom["feedback"] ?: 0f) / 100f).coerceIn(0f, 0.85f)
+        var cho = (state.custom["tune"] ?: 0f) / 100f
+        var cmp = 0f
+        var exc = 0f
+
+        val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+        vp?.rvp?.let { rvpPlans[it] }?.let { p ->
+            wet = max(wet, p.wet); room = max(room, p.room); damp = p.damp; predelay = p.predelayMs
+            echoWet = max(echoWet, p.echoWet); echoDelay = max(echoDelay, p.echoDelayMs)
+            echoFb = max(echoFb, p.echoFb); cho = max(cho, p.cho); cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
+        }
+        for (id in state.effects) {
+            val fx = audioEffects.firstOrNull { it.id == id } ?: continue
+            fx.rvp?.let { rvpPlans[it] }?.let { p ->
+                wet = max(wet, p.wet); room = max(room, p.room); damp = p.damp; predelay = p.predelayMs
+                echoWet = max(echoWet, p.echoWet); echoDelay = max(echoDelay, p.echoDelayMs)
+                echoFb = max(echoFb, p.echoFb); cho = max(cho, p.cho); cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
+            }
+        }
+        if (wet <= 0.01f && echoWet <= 0.01f && cho <= 0.01f && cmp <= 0.01f && exc <= 0.01f) return null
+        if (echoWet > 0.01f && echoDelay < 40) echoDelay = 200
+        return ReverbPlan(wet, room, damp, predelay, echoWet, echoDelay, echoFb, cho, cmp, exc)
+    }
+
+    // --- Background Ambient WAV Generator & Players ---
+    private fun ensureAmbientWav(id: String): File {
+        val outFile = File(cacheDir, "bgsound_$id.wav")
+        if (outFile.exists() && outFile.length() > 1024) return outFile
+        val sr = 16000
+        val secs = 4
+        val samples = sr * secs
+        val pcm = ShortArray(samples)
+        var lp = 0f
+        var ph = 0.0
+        for (i in 0 until samples) {
+            val t = i.toDouble() / sr
+            val noise = (Random.nextFloat() * 2f - 1f)
+            val s = when (id) {
+                "rain", "heavy_rain" -> {
+                    val alpha = if (id == "heavy_rain") 0.32f else 0.18f
+                    lp += alpha * (noise - lp)
+                    lp * (if (id == "heavy_rain") 0.85f else 0.6f)
+                }
+                "thunderstorm" -> {
+                    lp += 0.12f * (noise - lp)
+                    val rumble = if (t in 1.0..2.2) sin(2.0 * PI * 48.0 * t).toFloat() * 0.45f else 0f
+                    lp * 0.6f + rumble
+                }
+                "wind" -> {
+                    lp += 0.05f * (noise - lp)
+                    lp * (0.4f + 0.35f * sin(2.0 * PI * 0.25 * t).toFloat())
+                }
+                "ocean_waves" -> {
+                    lp += 0.1f * (noise - lp)
+                    val env = 0.3f + 0.55f * ((sin(2.0 * PI * 0.25 * t - PI / 2.0) + 1.0) * 0.5).toFloat()
+                    lp * env
+                }
+                "river_stream" -> {
+                    lp += 0.25f * (noise - lp)
+                    lp * 0.55f
+                }
+                "fan_hum" -> {
+                    lp += 0.08f * (noise - lp)
+                    (sin(2.0 * PI * 110.0 * t).toFloat() * 0.2f + lp * 0.35f)
+                }
+                "clock_tick" -> {
+                    val beat = (t % 1.0)
+                    if (beat < 0.015) sin(2.0 * PI * 1400.0 * beat).toFloat() * 0.7f * (1f - (beat / 0.015f).toFloat()) else 0f
+                }
+                "crickets_night" -> {
+                    val chirp = ((t % 0.5) < 0.18) && (((t * 25.0).toInt() % 2) == 0)
+                    if (chirp) sin(2.0 * PI * 4200.0 * t).toFloat() * 0.35f else lp * 0.05f
+                }
+                "birds" -> {
+                    val chirp = (t % 1.0) in 0.1..0.28
+                    if (chirp) {
+                        val f = 2200.0 + 900.0 * sin(2.0 * PI * 8.0 * t)
+                        ph += 2.0 * PI * f / sr
+                        sin(ph).toFloat() * 0.3f
+                    } else 0f
+                }
+                "train" -> {
+                    lp += 0.14f * (noise - lp)
+                    val clack = if ((t % 1.0) < 0.05 || ((t % 1.0) in 0.22..0.27)) 0.45f else 0.15f
+                    lp * clack
+                }
+                else -> {
+                    lp += 0.2f * (noise - lp)
+                    lp * 0.45f
+                }
+            }
+            pcm[i] = (s.coerceIn(-0.98f, 0.98f) * 32000f).toInt().toShort()
+        }
+        writeWav(outFile, pcm, sr)
+        return outFile
+    }
+
+    private fun writeWav(outFile: File, pcm: ShortArray, sampleRate: Int) {
+        val dataSize = pcm.size * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray())
+            put("fmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(sampleRate)
+            putInt(sampleRate * 2)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray())
+            putInt(dataSize)
+        }.array()
+        FileOutputStream(outFile).use { fos ->
+            fos.write(header)
+            val bb = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN)
+            for (s in pcm) bb.putShort(s)
+            fos.write(bb.array())
+        }
+    }
+
+    fun syncBackgroundAmbient(isMainPlaying: Boolean) {
+        if (!state.enabled || !isMainPlaying || state.bgIds.isEmpty()) {
+            stopBackgroundAmbient()
+            return
+        }
+        val activeIds = state.bgIds.filter { it != "normal" }.toSet()
+        val toRemove = bgPlayers.keys.filter { !activeIds.contains(it) }
+        for (id in toRemove) {
+            runCatching { bgPlayers[id]?.stop(); bgPlayers[id]?.release() }
+            bgPlayers.remove(id)
+        }
+        val bgVol = ((state.custom["bgvol"] ?: 35f) / 100f).coerceIn(0f, 1f)
+        for (id in activeIds) {
+            val existing = bgPlayers[id]
+            if (existing != null) {
+                runCatching {
+                    existing.setVolume(bgVol, bgVol)
+                    if (!existing.isPlaying) existing.start()
+                }
+            } else {
+                Thread {
+                    val wav = ensureAmbientWav(id)
+                    mainHandler.post {
+                        if (!state.enabled || !state.bgIds.contains(id)) return@post
+                        runCatching {
+                            val mp = MediaPlayer()
+                            mp.setDataSource(wav.absolutePath)
+                            mp.isLooping = true
+                            mp.setVolume(bgVol, bgVol)
+                            mp.prepare()
+                            mp.start()
+                            bgPlayers[id] = mp
+                        }
+                    }
+                }.start()
+            }
+        }
+    }
+
+    fun stopBackgroundAmbient() {
+        for ((_, mp) in bgPlayers) {
+            runCatching { if (mp.isPlaying) mp.stop(); mp.release() }
         }
         bgPlayers.clear()
     }
 
-    fun releaseAll() {
-        stopAllBgSounds()
-        stopSoftwareEngine(returnToMp = false)
-        freeHardwareFx()
-        mainHandler.removeCallbacks(panTickRunnable)
-        currentSid = -1
-        currentUri = null
-    }
-
-    private fun volPair(): Pair<Float, Float> {
-        if (isCurrentTrackVideo && config.isVideoMuteOnStartEnabled() && !isVideoUnmutedManually) {
-            return 0f to 0f
-        }
-        val v = if ((sliderVals["vol"] ?: 50) < 50) (sliderVals["vol"] ?: 50) / 50.0 else 1.0
-        val p = panNow
-        val l = (clamp((100.0 - p) / 50.0, 0.0, 1.0) * v).toFloat()
-        val r = (clamp(p / 50.0, 0.0, 1.0) * v).toFloat()
-        return l to r
-    }
-
-    fun applyVolumes() {
-        val (l, r) = volPair()
-        if (isOnlineMode) {
-            onlineVolCb?.invoke(l, r)
-        }
-        try {
-            if (engMode && engTrack != null) {
-                engTrack?.setVolume(max(l, r))
-            } else {
-                attachedMp?.setVolume(l, r)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private data class MixedSettings(
-        val eq: DoubleArray = DoubleArray(5),
-        var bass: Double = 0.0,
-        var virt: Double = 0.0,
-        var loud: Double = 0.0,
-        var pitch: Double = 1.0,
-        var speed: Double = 1.0,
-        var rv: ReverbSpec? = null
-    )
-
-    private fun mixSettings(): MixedSettings {
-        val m = MixedSettings()
-        fun addEq(arr: DoubleArray?) {
-            if (arr != null) for (i in 0..4) m.eq[i] += arr[i]
-        }
-        eqPresets.getOrNull(eqSel)?.let { addEq(it.eq) }
-        voicePresets.getOrNull(voiceSel)?.let { v ->
-            addEq(v.eq)
-            m.bass = max(m.bass, v.bass.toDouble())
-            m.virt = max(m.virt, v.virt.toDouble())
-            m.loud += v.loud
-            m.pitch *= v.pitch
-            m.speed *= v.speed
-        }
-        for (j in fxSel) {
-            audioEffects.getOrNull(j)?.let { fx ->
-                addEq(fx.eq)
-                m.bass = max(m.bass, fx.bass.toDouble())
-                m.virt = max(m.virt, fx.virt.toDouble())
-                m.loud += fx.loud
-                m.pitch *= fx.pitch
-                fx.rv?.let { rk ->
-                    rvPresets[rk]?.let { r ->
-                        val cur = m.rv ?: ReverbSpec().also { m.rv = it }
-                        cur.rt = max(cur.rt, r.rt); cur.pre = max(cur.pre, r.pre)
-                        cur.wet = max(cur.wet, r.wet); cur.size = max(cur.size, r.size)
-                        cur.ed = max(cur.ed, r.ed); cur.ef = max(cur.ef, r.ef)
-                        cur.ew = max(cur.ew, r.ew); cur.cho = max(cur.cho, r.cho)
-                        cur.cmp = max(cur.cmp, r.cmp); cur.exc = max(cur.exc, r.exc)
-                    }
-                }
-            }
-        }
-        m.bass = clamp(m.bass + pos("bass") * 1000.0, 0.0, 1000.0)
-        m.virt = max(m.virt, pos("width") * 1000.0)
-        m.loud += pos("vol") * 2000.0
-        val t = pos("tune")
-        if (t > 0.0) {
-            m.eq[3] += t * 0.5
-            m.pitch *= (1.0 + 0.05 * t)
-        }
-        return m
-    }
-
-    private fun buildReverbPlan(m: MixedSettings): ReverbSpec? {
-        val a = pos("reverb"); val ro = pos("room"); val ec = pos("echo")
-        val dl = pos("delay"); val fb = pos("feedback")
-        val p = m.rv?.copy() ?: ReverbSpec()
-        var any = (m.rv != null)
-        if (a > 0) { p.rt = max(p.rt, 0.4 + a * 5); p.wet = max(p.wet, a * 0.45); p.pre = max(p.pre, 10 + a * 30); any = true }
-        if (ro > 0) { p.size = max(p.size, 0.5 + ro * 1.7); p.rt = max(p.rt, 0.4 + ro * 6); p.wet = max(p.wet, 0.15 + ro * 0.3); any = true }
-        if (ec > 0) { p.ed = max(p.ed, 120 + ec * 380); p.ew = max(p.ew, 0.25 + ec * 0.45); p.ef = max(p.ef, 0.25 + ec * 0.3); any = true }
-        if (dl > 0) { p.ed = max(p.ed, 80 + dl * 400); p.ew = max(p.ew, 0.3); p.ef = max(p.ef, 0.3); any = true }
-        if (fb > 0) {
-            p.ef = max(p.ef, 0.2 + fb * 0.6)
-            if (p.ed == 0.0) { p.ed = 200.0; p.ew = max(p.ew, 0.4) }
-            if (p.rt > 0.0) p.rt *= (1.0 + fb * 0.8)
-            any = true
-        }
-        if (!any) return null
-        p.ef = clamp(p.ef, 0.0, 0.85)
-        return p
-    }
-
-    private fun interp(a: DoubleArray, f: Double): Double {
-        val x = f * 4.0
-        val i = floor(x).toInt().coerceIn(0, 4)
-        val j = min(4, i + 1)
-        val r = x - i
-        return a[i] * (1.0 - r) + a[j] * r
-    }
-
-    fun applyRate(overrideSpd: Float? = null, overridePtc: Float? = null) {
-        val m = mixSettings()
-        val spd = clamp((overrideSpd ?: baseSpeed) * m.speed * 2.0.pow(dev("speed")), 0.25, 3.0).toFloat()
-        val ptc = clamp((overridePtc ?: basePitch) * m.pitch * 2.0.pow(dev("pitch")), 0.5, 2.0).toFloat()
-        if (isOnlineMode) {
-            onlineRateCb?.invoke(spd, ptc)
+    // --- Hybrid PCM DSP Engine (AudioTrack + Schroeder Reverb/Echo/Chorus/Compressor/Exciter) ---
+    fun syncEngineState(filePath: String?, startPosMs: Long, isMainPlaying: Boolean) {
+        val plan = computeReverbPlan()
+        if (plan == null || filePath.isNullOrEmpty() || onlineSessionId != 0) {
+            if (isEngineMode) toMediaPlayer()
             return
         }
-        try {
-            val params = PlaybackParams().setSpeed(spd).setPitch(ptc)
-            if (engMode && engTrack != null) {
-                engTrack?.playbackParams = params
-            } else if (attachedMp != null && isPlayingNow) {
-                attachedMp?.playbackParams = params
-            }
-        } catch (_: Exception) {}
+        if (!isMainPlaying) return
+        startEnginePlayback(filePath, startPosMs, plan)
     }
 
-    fun applyAll() {
-        val m = mixSettings()
-        eqFx?.let { eq ->
-            try {
-                val range = eq.bandLevelRange
-                val lo = range[0].toInt()
-                val hi = range[1].toInt()
-                val n = eq.numberOfBands.toInt()
-                for (i in 0 until n) {
-                    val f = if (n > 1) i.toDouble() / (n - 1) else 0.0
-                    val v = clamp(
-                        interp(m.eq, f) +
-                            dev("bass") * max(0.0, 1.0 - 2.0 * f) +
-                            dev("treble") * max(0.0, 2.0 * f - 1.0) +
-                            dev("b${i + 1}"),
-                        -1.0, 1.0
-                    )
-                    val lvl = (if (v >= 0) v * hi else -v * lo).toInt().toShort()
-                    eq.setBandLevel(i.toShort(), lvl)
-                }
-            } catch (_: Exception) {}
-        }
-        try { bbFx?.setStrength(m.bass.toInt().toShort()) } catch (_: Exception) {}
-        try { vzFx?.setStrength(m.virt.toInt().toShort()) } catch (_: Exception) {}
-        try { leFx?.setTargetGain(clamp(m.loud, 0.0, 3000.0).toInt()) } catch (_: Exception) {}
-        if (!autoPan) panNow = (sliderVals["pan"] ?: 50).toDouble()
-        applyVolumes()
-        val bv = bgVolume()
-        for (b in bgPlayers.values) try { b.setVolume(bv, bv) } catch (_: Exception) {}
-        applyRate()
+    fun pauseEngine() {
+        enginePaused = true
+        runCatching { engineTrack?.pause() }
+    }
 
-        if (!isOnlineMode && !isCurrentTrackVideo) {
-            val plan = buildReverbPlan(m)
-            val newKey = if (plan == null) "none" else
-                "${plan.rt}:${plan.pre}:${plan.wet}:${plan.size}:${plan.ed}:${plan.ef}:${plan.ew}:${plan.cho}:${plan.cmp}:${plan.exc}"
-            if (newKey != engKey) {
-                engKey = newKey
-                if (plan == null) {
-                    stopSoftwareEngine(returnToMp = true)
+    fun resumeEngine() {
+        enginePaused = false
+        runCatching { engineTrack?.play() }
+    }
+
+    fun seekEngine(posMs: Long) {
+        val path = getCurrentFilePath() ?: return
+        val plan = computeReverbPlan() ?: return
+        if (isEngineMode) {
+            startEnginePlayback(path, posMs, plan)
+        }
+    }
+
+    fun toMediaPlayer() {
+        val resumeMs = enginePosMs
+        stopEngineInternal()
+        val mp = getMediaPlayer() ?: return
+        runCatching {
+            mp.seekTo(resumeMs.toInt())
+            onVolumeUpdateNeeded?.invoke()
+            mp.start()
+        }
+    }
+
+    fun stopEngineInternal() {
+        engineCancelled = true
+        engineGenId++
+        isEngineMode = false
+        enginePaused = false
+        runCatching { engineTrack?.pause(); engineTrack?.flush(); engineTrack?.release() }
+        engineTrack = null
+        engineGenThread = null
+    }
+
+    private fun startEnginePlayback(filePath: String, startPosMs: Long, plan: ReverbPlan) {
+        stopEngineInternal()
+        engineCancelled = false
+        val myGen = ++engineGenId
+        isEngineMode = true
+        enginePosMs = startPosMs
+        enginePaused = false
+
+        val mp = getMediaPlayer()
+        if (mp != null) {
+            runCatching {
+                if (isCurrentVideo()) {
+                    mp.setVolume(0f, 0f)
+                    mp.seekTo(startPosMs.toInt())
+                    if (!mp.isPlaying) mp.start()
                 } else {
-                    startSoftwareEngine(plan)
+                    if (mp.isPlaying) mp.pause()
                 }
             }
         }
-    }
 
-    fun isSoftwareEngineActive(): Boolean = engMode && engTrack != null
-
-    fun getSoftwareEnginePosMs(): Int {
-        val tr = engTrack ?: return 0
-        val head = try { tr.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Exception) { 0L }
-        return (((engStartFrame + head) * 1000L) / max(1, pcmRate)).toInt()
-    }
-
-    fun seekSoftwareEngineMs(posMs: Int) {
-        if (!engMode) return
-        val m = mixSettings()
-        val plan = buildReverbPlan(m) ?: return
-        startSoftwareEngine(plan, posMs)
-    }
-
-    private fun stopSoftwareEngine(returnToMp: Boolean) {
-        val posMs = if (engMode) getSoftwareEnginePosMs() else -1
-        engRunning = false
-        engMode = false
-        try { engTrack?.pause(); engTrack?.flush(); engTrack?.release() } catch (_: Exception) {}
-        engTrack = null
-        engThread = null
-        if (returnToMp && posMs >= 0 && attachedMp != null) {
+        engineGenThread = Thread {
+            val extractor = MediaExtractor()
+            var codec: MediaCodec? = null
+            var track: AudioTrack? = null
             try {
-                attachedMp?.seekTo(posMs)
-                applyVolumes()
-                if (isPlayingNow) {
-                    attachedMp?.start()
-                    applyRate()
+                extractor.setDataSource(filePath)
+                var audioTrackIdx = -1
+                var format: MediaFormat? = null
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
+                    if (mime.startsWith("audio/")) {
+                        audioTrackIdx = i
+                        format = fmt
+                        break
+                    }
                 }
-            } catch (_: Exception) {}
-        }
-    }
-
-    private fun startSoftwareEngine(plan: ReverbSpec, overridePosMs: Int? = null) {
-        val path = currentUri ?: return
-        if (!File(path).exists()) return
-        val startMs = overridePosMs ?: try { attachedMp?.currentPosition ?: 0 } catch (_: Exception) { 0 }
-        engRunning = false
-        try { engTrack?.pause(); engTrack?.flush(); engTrack?.release() } catch (_: Exception) {}
-        engTrack = null
-
-        engThread = Thread {
-            try {
-                if (pcmKey != path || pcmFile?.exists() != true) {
-                    decodeToPcm(path)
-                }
-                val pf = pcmFile ?: return@Thread
-                if (!pf.exists() || pcmFrames <= 0) return@Thread
-
-                val startFrame = ((startMs.toLong() * pcmRate) / 1000L).coerceIn(0L, max(0L, pcmFrames - 1))
-                engStartFrame = startFrame
-                val minBuf = AudioTrack.getMinBufferSize(
-                    pcmRate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
-                )
-                val bufSz = max(minBuf, (pcmRate / 5) * 4)
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val fmt = AudioFormat.Builder()
-                    .setSampleRate(pcmRate)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-                val tr = if (currentSid > 0) {
-                    AudioTrack(attrs, fmt, bufSz, AudioTrack.MODE_STREAM, currentSid)
-                } else {
-                    AudioTrack(attrs, fmt, bufSz, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE)
-                }
-                if (tr.state != AudioTrack.STATE_INITIALIZED) {
-                    tr.release()
+                if (audioTrackIdx < 0 || format == null) {
+                    mainHandler.post { toMediaPlayer() }
                     return@Thread
                 }
+                extractor.selectTrack(audioTrackIdx)
+                if (startPosMs > 0) extractor.seekTo(startPosMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val mime = format.getString(MediaFormat.KEY_MIME)!!
+                var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
 
-                engTrack = tr
-                engRunning = true
-                engMode = true
-                mainHandler.post {
-                    try { attachedMp?.pause() } catch (_: Exception) {}
-                    if (isPlayingNow) {
-                        try { tr.play() } catch (_: Exception) {}
-                        applyRate()
+                codec = MediaCodec.createDecoderByType(mime)
+                codec.configure(format, null, null, 0)
+                codec.start()
+
+                val minBuf = AudioTrack.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_OUT_STEREO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(16384)
+                track = AudioTrack(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build(),
+                    minBuf,
+                    AudioTrack.MODE_STREAM,
+                    AudioManager.AUDIO_SESSION_ID_GENERATE
+                )
+                engineTrack = track
+                applyAudioFxToSession(track.audioSessionId)
+                val (spd, ptc) = computeEffectiveRate()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching {
+                        track.playbackParams = PlaybackParams().setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                            .setSpeed(spd).setPitch(ptc)
                     }
-                    applyVolumes()
                 }
+                track.play()
 
-                val raf = RandomAccessFile(pf, "r")
-                raf.seek(startFrame * 2L * pcmCh)
-                val useRv = plan.rt > 0.0 && plan.wet > 0.0
-                val echoN = max(1, (plan.ed / 1000.0 * pcmRate).toInt())
-                val echoL = DoubleArray(echoN)
-                val echoR = DoubleArray(echoN)
-                var echoI = 0
+                // Schroeder Reverb + Echo + Chorus + Exciter + Compressor state
+                val combSizesL = intArrayOf(1116, 1277, 1422, 1557)
+                val combSizesR = intArrayOf(1188, 1356, 1491, 1617)
+                val combsL = Array(4) { FloatArray(combSizesL[it]) }
+                val combsR = Array(4) { FloatArray(combSizesR[it]) }
+                val combIdxL = IntArray(4)
+                val combIdxR = IntArray(4)
+                val combFiltL = FloatArray(4)
+                val combFiltR = FloatArray(4)
 
-                val combNsL = intArrayOf(1116, 1277, 1422, 1557).map { max(4, (it / 44100.0 * plan.size * pcmRate).toInt()) }
-                val combNsR = intArrayOf(1188, 1356, 1491, 1617).map { max(4, (it / 44100.0 * plan.size * pcmRate).toInt()) }
-                val cBufL = Array(4) { DoubleArray(combNsL[it]) }
-                val cBufR = Array(4) { DoubleArray(combNsR[it]) }
-                val cIdxL = IntArray(4)
-                val cIdxR = IntArray(4)
-                val cStL = DoubleArray(4)
-                val cStR = DoubleArray(4)
-                val rt = max(plan.rt, 0.05)
-                val cGainL = DoubleArray(4) { clamp(10.0.pow(-3.0 * (combNsL[it].toDouble() / pcmRate) / rt), 0.0, 0.96) }
-                val cGainR = DoubleArray(4) { clamp(10.0.pow(-3.0 * (combNsR[it].toDouble() / pcmRate) / rt), 0.0, 0.96) }
+                val apSizesL = intArrayOf(556, 441)
+                val apSizesR = intArrayOf(579, 464)
+                val apsL = Array(2) { FloatArray(apSizesL[it]) }
+                val apsR = Array(2) { FloatArray(apSizesR[it]) }
+                val apIdxL = IntArray(2)
+                val apIdxR = IntArray(2)
 
-                val dry = if (useRv) 1.0 - 0.38 * plan.wet else 1.0
-                val wetG = plan.wet * 1.15
-                val chunkFrames = 1024
-                val inBytes = ByteArray(chunkFrames * 2 * pcmCh)
-                val outShorts = ShortArray(chunkFrames * 2)
+                val echoMaxSamples = max(1, (sampleRate * (plan.echoDelayMs / 1000f)).toInt())
+                val echoBufL = FloatArray(echoMaxSamples)
+                val echoBufR = FloatArray(echoMaxSamples)
+                var echoIdx = 0
 
-                while (engRunning) {
-                    if (!isPlayingNow) {
-                        Thread.sleep(30)
+                val choMax = max(1, (sampleRate * 0.04f).toInt())
+                val choBufL = FloatArray(choMax)
+                val choBufR = FloatArray(choMax)
+                var choIdx = 0
+                var choPhase = 0.0
+
+                var env = 0f
+                var prevL = 0f
+                var prevR = 0f
+
+                val info = MediaCodec.BufferInfo()
+                var sawInputEos = false
+                var sawOutputEos = false
+                var samplesPlayed = 0L
+
+                while (!engineCancelled && myGen == engineGenId && !sawOutputEos) {
+                    if (enginePaused) {
+                        Thread.sleep(40)
                         continue
                     }
-                    val nRead = raf.read(inBytes)
-                    if (nRead <= 0) break
-                    val framesRead = nRead / (2 * pcmCh)
-                    val bb = ByteBuffer.wrap(inBytes, 0, nRead).order(ByteOrder.LITTLE_ENDIAN)
-                    for (i in 0 until framesRead) {
-                        val l = bb.short.toDouble()
-                        val r = if (pcmCh > 1) bb.short.toDouble() else l
-                        var wl = 0.0
-                        var wr = 0.0
-                        if (useRv) {
-                            val mono = (l + r) * 0.5
-                            var sL = 0.0; var sR = 0.0
-                            for (k in 0..3) {
-                                val yL = cBufL[k][cIdxL[k]]
-                                cStL[k] = yL * 0.7 + cStL[k] * 0.3
-                                cBufL[k][cIdxL[k]] = mono + cStL[k] * cGainL[k]
-                                cIdxL[k] = (cIdxL[k] + 1) % combNsL[k]
-                                sL += yL
-
-                                val yR = cBufR[k][cIdxR[k]]
-                                cStR[k] = yR * 0.7 + cStR[k] * 0.3
-                                cBufR[k][cIdxR[k]] = mono + cStR[k] * cGainR[k]
-                                cIdxR[k] = (cIdxR[k] + 1) % combNsR[k]
-                                sR += yR
+                    if (!sawInputEos) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)!!
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
                             }
-                            wl += sL * 0.25 * wetG
-                            wr += sR * 0.25 * wetG
                         }
-                        if (plan.ed > 0.0) {
-                            val oL = echoL[echoI]; val oR = echoR[echoI]
-                            echoL[echoI] = l + oL * plan.ef
-                            echoR[echoI] = r + oR * plan.ef
-                            echoI = (echoI + 1) % echoN
-                            wl += oL * plan.ew
-                            wr += oR * plan.ew
-                        }
-                        val outL = clamp(l * dry + wl, -32767.0, 32767.0).toInt().toShort()
-                        val outR = clamp(r * dry + wr, -32767.0, 32767.0).toInt().toShort()
-                        outShorts[2 * i] = outL
-                        outShorts[2 * i + 1] = outR
                     }
-                    tr.write(outShorts, 0, framesRead * 2)
+                    val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val nf = codec.outputFormat
+                        sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    } else if (outIdx >= 0) {
+                        val outBuf = codec.getOutputBuffer(outIdx)!!
+                        if (info.size > 0) {
+                            val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val nShorts = info.size / 2
+                            val nFrames = nShorts / max(1, channels)
+                            val outBytes = ByteArray(nFrames * 4)
+                            val outSb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+
+                            val fbGain = 0.7f + plan.room * 0.25f
+                            val damp1 = plan.damp * 0.5f
+                            val damp2 = 1f - damp1
+
+                            for (f in 0 until nFrames) {
+                                var l = shortBuf.get(f * channels) / 32768f
+                                var r = if (channels > 1) shortBuf.get(f * channels + 1) / 32768f else l
+
+                                if (plan.cmp > 0.01f) {
+                                    val pk = max(abs(l), abs(r))
+                                    env = if (pk > env) env * 0.9f + pk * 0.1f else env * 0.9995f
+                                    if (env > 0.3f) {
+                                        val ratio = 1f + plan.cmp * 3f
+                                        val g = (0.3f + (env - 0.3f) / ratio) / env * (1f + plan.cmp * 0.3f)
+                                        l *= g; r *= g
+                                    }
+                                }
+                                if (plan.exc > 0.01f) {
+                                    val hl = l - prevL; prevL = l
+                                    val hr = r - prevR; prevR = r
+                                    l += hl * plan.exc * 0.45f
+                                    r += hr * plan.exc * 0.45f
+                                }
+                                if (plan.cho > 0.01f) {
+                                    choBufL[choIdx] = l; choBufR[choIdx] = r
+                                    choPhase += 2.0 * PI * 0.45 / sampleRate
+                                    val dL = ((0.017 + 0.003 * sin(choPhase)) * sampleRate).toInt().coerceIn(1, choMax - 1)
+                                    val dR = ((0.017 + 0.003 * cos(choPhase)) * sampleRate).toInt().coerceIn(1, choMax - 1)
+                                    val pL = (choIdx - dL + choMax) % choMax
+                                    val pR = (choIdx - dR + choMax) % choMax
+                                    l = l * (1f - plan.cho * 0.3f) + choBufL[pL] * plan.cho * 0.5f
+                                    r = r * (1f - plan.cho * 0.3f) + choBufR[pR] * plan.cho * 0.5f
+                                    choIdx = (choIdx + 1) % choMax
+                                }
+
+                                var outL = l
+                                var outR = r
+
+                                if (plan.wet > 0.01f) {
+                                    var rvL = 0f
+                                    var rvR = 0f
+                                    for (c in 0 until 4) {
+                                        val idxL = combIdxL[c]
+                                        val bufOutL = combsL[c][idxL]
+                                        combFiltL[c] = bufOutL * damp2 + combFiltL[c] * damp1
+                                        combsL[c][idxL] = l * 0.2f + combFiltL[c] * fbGain
+                                        combIdxL[c] = (idxL + 1) % combSizesL[c]
+                                        rvL += bufOutL
+
+                                        val idxR = combIdxR[c]
+                                        val bufOutR = combsR[c][idxR]
+                                        combFiltR[c] = bufOutR * damp2 + combFiltR[c] * damp1
+                                        combsR[c][idxR] = r * 0.2f + combFiltR[c] * fbGain
+                                        combIdxR[c] = (idxR + 1) % combSizesR[c]
+                                        rvR += bufOutR
+                                    }
+                                    for (a in 0 until 2) {
+                                        val idxL = apIdxL[a]
+                                        val bL = apsL[a][idxL]
+                                        apsL[a][idxL] = rvL + bL * 0.5f
+                                        rvL = bL - rvL
+                                        apIdxL[a] = (idxL + 1) % apSizesL[a]
+
+                                        val idxR = apIdxR[a]
+                                        val bR = apsR[a][idxR]
+                                        apsR[a][idxR] = rvR + bR * 0.5f
+                                        rvR = bR - rvR
+                                        apIdxR[a] = (idxR + 1) % apSizesR[a]
+                                    }
+                                    outL = outL * (1f - plan.wet * 0.45f) + rvL * plan.wet * 0.35f
+                                    outR = outR * (1f - plan.wet * 0.45f) + rvR * plan.wet * 0.35f
+                                }
+
+                                if (plan.echoWet > 0.01f) {
+                                    val eL = echoBufL[echoIdx]
+                                    val eR = echoBufR[echoIdx]
+                                    echoBufL[echoIdx] = outL + eL * plan.echoFb
+                                    echoBufR[echoIdx] = outR + eR * plan.echoFb
+                                    echoIdx = (echoIdx + 1) % echoMaxSamples
+                                    outL += eL * plan.echoWet
+                                    outR += eR * plan.echoWet
+                                }
+
+                                fun softClip(x: Float): Short {
+                                    val scaled = x * 32767f
+                                    val clipped = if (abs(scaled) > 28000f) {
+                                        val sign = if (scaled >= 0f) 1f else -1f
+                                        val ex = (abs(scaled) - 28000f) / 4700f
+                                        sign * (28000f + 4700f * ex / (1f + ex))
+                                    } else scaled
+                                    return clipped.coerceIn(-32767f, 32767f).toInt().toShort()
+                                }
+                                outSb.put(softClip(outL))
+                                outSb.put(softClip(outR))
+                            }
+                            track.write(outBytes, 0, outBytes.size)
+                            samplesPlayed += nFrames
+                            enginePosMs = startPosMs + (samplesPlayed * 1000L) / max(1, sampleRate)
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) sawOutputEos = true
+                    }
                 }
-                raf.close()
-                if (engRunning) {
-                    engRunning = false
-                    mainHandler.post { onEngCompleted?.invoke() }
+                if (sawOutputEos && !engineCancelled && myGen == engineGenId) {
+                    mainHandler.post {
+                        stopEngineInternal()
+                        onEngineCompleted?.invoke()
+                    }
                 }
-            } catch (_: Exception) {
-                engMode = false
+            } catch (_: Throwable) {
+                if (!engineCancelled && myGen == engineGenId) {
+                    mainHandler.post { toMediaPlayer() }
+                }
+            } finally {
+                runCatching { codec?.stop(); codec?.release() }
+                runCatching { extractor.release() }
             }
         }.apply { start() }
     }
 
-    private fun decodeToPcm(path: String) {
-        val ex = MediaExtractor()
-        ex.setDataSource(path)
-        var ti = -1
-        var mime = ""
-        for (i in 0 until ex.trackCount) {
-            val f = ex.getTrackFormat(i)
-            val m = f.getString(MediaFormat.KEY_MIME) ?: ""
-            if (m.startsWith("audio/")) {
-                ti = i; mime = m; break
-            }
-        }
-        if (ti < 0) { ex.release(); return }
-        ex.selectTrack(ti)
-        val fmt = ex.getTrackFormat(ti)
-        var rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(fmt, null, null, 0)
-        codec.start()
-        val raw = File(context.cacheDir, "pcm.raw")
-        val fos = FileOutputStream(raw)
-        val info = MediaCodec.BufferInfo()
-        var inDone = false
-        var outDone = false
-        while (!outDone) {
-            if (!inDone) {
-                val ii = codec.dequeueInputBuffer(5000)
-                if (ii >= 0) {
-                    val buf = codec.getInputBuffer(ii)!!
-                    val sz = ex.readSampleData(buf, 0)
-                    if (sz < 0) {
-                        codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inDone = true
-                    } else {
-                        codec.queueInputBuffer(ii, 0, sz, ex.sampleTime, 0)
-                        ex.advance()
-                    }
-                }
-            }
-            val oi = codec.dequeueOutputBuffer(info, 5000)
-            if (oi >= 0) {
-                val ob = codec.getOutputBuffer(oi)!!
-                val arr = ByteArray(info.size)
-                ob.position(info.offset)
-                ob.get(arr)
-                fos.write(arr)
-                codec.releaseOutputBuffer(oi, false)
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true
-            } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                val of = codec.outputFormat
-                rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                ch = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            }
-        }
-        fos.close()
-        codec.stop(); codec.release(); ex.release()
-        pcmFile = raw; pcmRate = rate; pcmCh = ch
-        pcmFrames = raw.length() / (2L * ch)
-        pcmKey = path
+    // --- Online Stream EQ Hooks ---
+    fun attachOnlineStream(
+        sessionId: Int,
+        volumeCb: ((Float, Float) -> Unit)? = null,
+        rateCb: ((Float, Float) -> Unit)? = null
+    ) {
+        onlineSessionId = sessionId
+        onlineVolumeCb = volumeCb
+        onlineRateCb = rateCb
+        applyAudioFxToSession(sessionId)
+        applyRateToActiveTarget()
     }
 
-    private fun ensureBgSound(idx: Int) {
-        if (bgPlayers.containsKey(idx)) return
-        val preset = bgPresets.getOrNull(idx) ?: return
-        val spec = preset.sp ?: return
-        val wavFile = File(context.cacheDir, "bgsound_$idx.wav")
-        if (!wavFile.exists()) {
-            generateBgWav(wavFile, spec)
-        }
-        try {
-            val mp = MediaPlayer().apply {
-                setDataSource(wavFile.absolutePath)
-                isLooping = true
-                prepare()
-                val v = bgVolume()
-                setVolume(v, v)
-                if (isPlayingNow) start()
-            }
-            bgPlayers[idx] = mp
-        } catch (_: Exception) {}
+    fun detachOnlineStream() {
+        onlineSessionId = 0
+        onlineVolumeCb = null
+        onlineRateCb = null
     }
 
-    private fun generateBgWav(file: File, sp: BgSoundSpec) {
-        val sr = 16000
-        val total = sr * 4
-        val pcm = ByteArray(total * 2)
-        val rng = java.util.Random(11)
-        var l1 = 0.0; var l2 = 0.0; var env = 0.0
-        val tw = 2.0 * PI
-        for (i in 0 until total) {
-            val t = i.toDouble() / sr
-            val w = rng.nextDouble() * 2.0 - 1.0
-            l1 += sp.a * (w - l1)
-            var s = when {
-                sp.hp -> w - l1
-                sp.lp2 > 0 -> { l2 += sp.lp2 * (l1 - l2); l1 - l2 }
-                else -> l1
-            } * sp.g
-            if (sp.modP > 0) s *= (1.0 - sp.modD + sp.modD * (0.5 + 0.5 * sin(tw * t / sp.modP)))
-            if (sp.click > 0) {
-                if (rng.nextDouble() < sp.click) env = 1.0
-                s += (rng.nextDouble() * 2.0 - 1.0) * env * sp.cg
-                env *= sp.cd
-            }
-            if (sp.hum > 0) {
-                val on = if (sp.gate > 0) ((t * sp.gate) % 1.0) < 0.5 else true
-                if (on) s += sp.hg * sin(tw * sp.hum * t)
-            }
-            if (sp.cp > 0) {
-                val bt = t % sp.cp
-                if (bt < sp.cl) {
-                    s += sp.cg2 * sin(tw * (sp.f0 * bt + 0.5 * sp.fk * bt * bt)) * sin(PI * bt / sp.cl)
-                }
-            }
-            val v = (clamp(s, -1.0, 1.0) * 30000.0).toInt().toShort()
-            pcm[2 * i] = (v.toInt() and 0xFF).toByte()
-            pcm[2 * i + 1] = ((v.toInt() shr 8) and 0xFF).toByte()
-        }
-        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put("RIFF".toByteArray())
-            putInt(36 + pcm.size)
-            put("WAVEfmt ".toByteArray())
-            putInt(16)
-            putShort(1)
-            putShort(1)
-            putInt(sr)
-            putInt(sr * 2)
-            putShort(2)
-            putShort(16)
-            put("data".toByteArray())
-            putInt(pcm.size)
-        }.array()
-        FileOutputStream(file).use {
-            it.write(header)
-            it.write(pcm)
-        }
-    }
-
-    fun applyEffectByName(hint: String, inSettings: Boolean = false): Pair<Boolean, String> {
-        var mapped = hint.trim().lowercase()
-        val reps = listOf(
-            "बड़े" to "large", "बड़ा" to "large", "लार्ज" to "large",
-            "छोटे" to "small", "छोटा" to "small", "स्मॉल" to "small",
-            "मीडियम" to "medium", "रूम" to "room", "हॉल" to "hall",
-            "स्टूडियो" to "studio", "ऑटो ट्यून" to "auto-tune", "कराओके" to "karaoke",
-            "इको" to "echo", "बाथरूम" to "bathroom", "स्टेडियम" to "stadium",
-            "गुफा" to "cave", "महल" to "palace", "बेस" to "bass", "बास" to "bass",
-            "नॉर्मल" to "normal", "पॉडकास्ट" to "podcast", "बारिश" to "rain",
-            "हवा" to "wind", "रोबोट" to "robot", "3डी" to "3d", "सराउंड" to "surround"
-        )
-        for ((k, v) in reps) mapped = mapped.replace(k, v)
-        if (inSettings) {
-            config.setSettingsEqEnabled(true)
-            config.setEqApplyAllEnabled(true)
-        }
-        hasActiveSessionOverride = true
-
-        audioEffects.indexOfFirst { it.n.lowercase().contains(mapped) || mapped.contains(it.n.lowercase()) }
-            .takeIf { it >= 0 }?.let { idx ->
-                if (idx == 0) fxSel.clear() else fxSel.add(idx)
-                applyAll()
-                return true to "Audio Effect लगा दिया गया है: ${audioEffects[idx].n}"
-            }
-        eqPresets.indexOfFirst { it.n.lowercase().contains(mapped) || mapped.contains(it.n.lowercase()) }
-            .takeIf { it >= 0 }?.let { idx ->
-                eqSel = idx; applyAll()
-                return true to "Equalizer Preset लगा दिया गया है: ${eqPresets[idx].n}"
-            }
-        voicePresets.indexOfFirst { it.n.lowercase().contains(mapped) || mapped.contains(it.n.lowercase()) }
-            .takeIf { it >= 0 }?.let { idx ->
-                voiceSel = idx; applyAll()
-                return true to "Voice Effect लगा दिया गया है: ${voicePresets[idx].n}"
-            }
-        bgPresets.indexOfFirst { it.n.lowercase().contains(mapped) || mapped.contains(it.n.lowercase()) }
-            .takeIf { it >= 0 }?.let { idx ->
-                if (idx == 0) { stopAllBgSounds(); bgSel.clear() }
-                else { bgSel.add(idx); ensureBgSound(idx) }
-                return true to "Background Effect लगा दिया गया है: ${bgPresets[idx].n}"
-            }
-        return false to "यह Audio Effect नहीं मिला: $hint"
-    }
-
-    fun showDialog(dialogMode: String = "player", initialSubTab: String? = null) {
-        val isSettingsMode = (dialogMode == "settings")
-        val dlg = Dialog(context)
-        val cBg = Color.parseColor("#0E1116")
-        val cBtn = Color.parseColor("#2A3441")
-        val cOn = Color.parseColor("#0B8043")
-        val cBlue = Color.parseColor("#1565C0")
-        val cTab = Color.parseColor("#37474F")
-
-        fun par(w: Int, h: Int, wt: Float? = null, l: Int = 0, t: Int = 0, r: Int = 0, b: Int = 0): LinearLayout.LayoutParams {
-            val lp = if (wt != null) LinearLayout.LayoutParams(w, h, wt) else LinearLayout.LayoutParams(w, h)
-            lp.setMargins(dp(l), dp(t), dp(r), dp(b))
-            return lp
-        }
-        fun mkBtn(txt: String, cd: String, bg: Int, sz: Float, fn: () -> Unit): Button {
-            return Button(context).apply {
-                setAllCaps(false); text = txt; contentDescription = cd
-                setTextColor(Color.WHITE); textSize = sz; setBackgroundColor(bg)
-                minHeight = dp(50); minimumHeight = dp(50)
-                setOnClickListener { fn() }
-            }
-        }
-        fun paintItem(b: Button, name: String, on: Boolean) {
-            b.text = (if (on) "✔ " else "") + name
-            b.contentDescription = "$name, ${if (on) "selected" else "not selected"}"
-            b.setBackgroundColor(if (on) cOn else cBtn)
+    // --- Equalizer & Effects Dialog (5 Tabs: Equalizer, Voice Changer, Audio Effects, Background, Customize) ---
+    fun showEqualizerDialog(mode: String = "player") {
+        val isSettingsMode = mode == "settings"
+        if (isSettingsMode) {
+            val prof = config.getSettingsEqProfile()
+            state.enabled = config.isSettingsEqEnabled()
+            state.eqPreset = prof.preset
+            state.bands = prof.bands.toIntArray()
+            state.voiceId = prof.vcId
+            state.effects = prof.fxMap.toMutableSet()
+            state.bgIds = prof.bgMap.toMutableSet()
+            state.custom["reverb"] = prof.reverb.toFloat()
+            state.custom["echo"] = prof.echo.toFloat()
+            state.custom["feedback"] = prof.echoFb.toFloat()
+            state.custom["delay"] = prof.echoDelay.toFloat()
+            state.custom["tune"] = prof.autoTune.toFloat()
+            state.custom["tempo"] = prof.tempo.toFloat()
+            state.custom["bass"] = prof.bass.toFloat()
+            state.custom["width"] = prof.virt.toFloat()
+            state.custom["bgvol"] = prof.bgVol.toFloat()
         }
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(cBg)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(Color.BLACK)
+            setPadding(24, 24, 24, 24)
         }
 
-        val tabNames = listOf("Equalizer", "Voice Changer", "Audio Effects", "Background Effects", "Customize")
-        val tabBtns = mutableMapOf<Int, Button>()
-        val box = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        lateinit var showTabFn: (Int) -> Unit
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleTv = TextView(context).apply {
+            text = if (isSettingsMode) "Settings Equalizer" else "Equalizer & Effects"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val toggleBtn = Button(context).apply {
+            text = if (state.enabled) "ON" else "OFF"
+            isAllCaps = false
+        }
+        val resetBtn = Button(context).apply {
+            text = "Reset"
+            isAllCaps = false
+        }
+        topRow.addView(titleTv)
+        topRow.addView(toggleBtn)
+        topRow.addView(resetBtn)
+        root.addView(topRow)
 
-        val hdr = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        hdr.addView(mkBtn("Back", "Back", cBtn, 15f) { dlg.dismiss() }, par(-2, -2, null, 2, 2, 4, 2))
-        hdr.addView(TextView(context).apply {
-            text = "Equalizer"; setTextColor(Color.WHITE); textSize = 19f
-            gravity = Gravity.CENTER; setPadding(dp(8), dp(8), dp(8), dp(8))
-        }, par(0, -2, 1f, 2, 2, 2, 2))
-        hdr.addView(mkBtn("Reset", "Reset", cBtn, 15f) {
-            resetAll(); refreshAutoBtn(); applyAll(); showTabFn(tab)
-            Toast.makeText(context, "Reset done", Toast.LENGTH_SHORT).show()
-        }, par(-2, -2, null, 4, 2, 2, 2))
-        root.addView(hdr, par(-1, -2, null, 0, 0, 0, 4))
+        val tabRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val tabNames = listOf("EQ", "Voice", "Effects", "BG Sound", "Customize")
+        val contentScroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val contentBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8, 12, 8, 12)
+        }
+        contentScroll.addView(contentBox)
 
-        val toggleRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val autoBtn = mkBtn("Auto Pan: Off", "Auto pan, off", cBtn, 15f) { setAutoPan(!autoPan) }
-        autoBtnRef = autoBtn
-        lateinit var applyAllBtn: Button
-        fun refreshApplyBtn() {
+        fun persistNow() {
+            saveDspState()
             if (isSettingsMode) {
-                val on = config.isSettingsEqEnabled()
-                applyAllBtn.text = if (on) "Equalizer: ON" else "Equalizer: OFF"
-                applyAllBtn.setBackgroundColor(if (on) cOn else cBtn)
-            } else {
-                val on = config.isEqApplyAllEnabled()
-                applyAllBtn.text = if (on) "Apply All: ON" else "Apply All: OFF"
-                applyAllBtn.setBackgroundColor(if (on) cOn else cBtn)
+                config.setSettingsEqEnabled(state.enabled)
+                config.saveSettingsEqProfile(
+                    SettingsEqProfile(
+                        preset = state.eqPreset,
+                        bands = state.bands.toMutableList(),
+                        reverb = (state.custom["reverb"] ?: 0f).toInt(),
+                        echo = (state.custom["echo"] ?: 0f).toInt(),
+                        echoFb = (state.custom["feedback"] ?: 0f).toInt(),
+                        echoDelay = (state.custom["delay"] ?: 0f).toInt(),
+                        autoTune = (state.custom["tune"] ?: 0f).toInt(),
+                        tempo = (state.custom["tempo"] ?: 0f).toInt(),
+                        bass = (state.custom["bass"] ?: 0f).toInt(),
+                        virt = (state.custom["width"] ?: 0f).toInt(),
+                        speed = state.custom["speed"] ?: 1.0f,
+                        vcId = state.voiceId,
+                        vcPitch = state.custom["pitch"] ?: 1.0f,
+                        fxMap = state.effects.toMutableSet(),
+                        bgMap = state.bgIds.toMutableSet(),
+                        bgVol = (state.custom["bgvol"] ?: 35f).toInt()
+                    )
+                )
+            }
+            val sid = if (onlineSessionId > 0) onlineSessionId else (getMediaPlayer()?.audioSessionId ?: 0)
+            applyAudioFxToSession(sid)
+            applyRateToActiveTarget()
+            val curPath = getCurrentFilePath()
+            val playing = getMediaPlayer()?.isPlaying == true || isEngineMode
+            syncBackgroundAmbient(playing)
+            if (!isSettingsMode && onlineSessionId == 0 && playing && curPath != null) {
+                val pos = if (isEngineMode) enginePosMs else (getMediaPlayer()?.currentPosition?.toLong() ?: 0L)
+                syncEngineState(curPath, pos, true)
             }
         }
-        applyAllBtn = mkBtn("Apply All: OFF", "Apply all", cBtn, 15f) {
-            if (isSettingsMode) {
-                val n = !config.isSettingsEqEnabled()
-                config.setSettingsEqEnabled(n)
-                refreshApplyBtn()
-                Toast.makeText(context, if (n) "Equalizer: ON" else "Equalizer: OFF", Toast.LENGTH_SHORT).show()
-            } else {
-                val n = !config.isEqApplyAllEnabled()
-                config.setEqApplyAllEnabled(n)
-                refreshApplyBtn()
-                Toast.makeText(context, if (n) "Apply All: ON" else "Apply All: OFF", Toast.LENGTH_SHORT).show()
-            }
-        }
-        toggleRow.addView(autoBtn, par(0, -2, 1f, 2, 2, 2, 2))
-        toggleRow.addView(applyAllBtn, par(0, -2, 1f, 2, 2, 2, 2))
-        root.addView(toggleRow, par(-1, -2))
-        refreshAutoBtn()
-        refreshApplyBtn()
 
-        fun addTabRow(a: Int, b: Int?) {
-            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-            val ids = if (b != null) listOf(a, b) else listOf(a)
-            for (id in ids) {
-                val tb = mkBtn(tabNames[id - 1], "${tabNames[id - 1]} tab", cTab, 15f) { showTabFn(id) }
-                tabBtns[id] = tb
-                row.addView(tb, par(0, -2, 1f, 2, 2, 2, 2))
-            }
-            root.addView(row, par(-1, -2))
-        }
-        addTabRow(1, 2); addTabRow(3, 4); addTabRow(5, null)
-
-        val sv = ScrollView(context).apply { addView(box) }
-        root.addView(sv, par(-1, 0, 1f))
-
-        fun addList(namesList: List<String>, isOn: (Int) -> Boolean, onPick: (Int) -> Unit) {
-            val btns = mutableListOf<Button>()
-            fun paintAll() { for (j in btns.indices) paintItem(btns[j], namesList[j], isOn(j)) }
-            for (j in namesList.indices) {
-                val b = mkBtn(namesList[j], namesList[j], cBtn, 17f) { onPick(j); paintAll() }
-                btns.add(b)
-                box.addView(b, par(-1, -2, null, 0, 3, 0, 3))
-            }
-            paintAll()
-        }
-
-        fun addSlider(key: String, title: String) {
-            val tv = TextView(context).apply {
-                setTextColor(Color.WHITE); textSize = 16f
-                setPadding(dp(8), dp(8), dp(8), dp(2))
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-            fun upd() { tv.text = "$title: ${sliderVals[key] ?: 50}%" }
-            upd()
-            val sb = SeekBar(context).apply {
-                max = 100
-                progress = sliderVals[key] ?: 50
-                contentDescription = title
-                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                    override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                        sliderVals[key] = p; upd(); applyAll()
+        var currentTab = 0
+        fun renderTab(tabIdx: Int) {
+            currentTab = tabIdx
+            contentBox.removeAllViews()
+            when (tabIdx) {
+                0 -> {
+                    for (preset in eqPresets) {
+                        val b = Button(context).apply {
+                            text = if (state.eqPreset == preset.name) "${preset.name} selected" else preset.name
+                            isAllCaps = false
+                            setOnClickListener {
+                                state.eqPreset = preset.name
+                                state.bands = preset.bands.copyOf()
+                                persistNow()
+                                renderTab(0)
+                            }
+                        }
+                        contentBox.addView(b)
                     }
-                    override fun onStartTrackingTouch(s: SeekBar?) {}
-                    override fun onStopTrackingTouch(s: SeekBar?) {}
-                })
+                }
+                1 -> {
+                    for (vp in voicePresets) {
+                        val b = Button(context).apply {
+                            text = if (state.voiceId == vp.id) "${vp.label} selected" else vp.label
+                            isAllCaps = false
+                            setOnClickListener {
+                                state.voiceId = vp.id
+                                persistNow()
+                                renderTab(1)
+                            }
+                        }
+                        contentBox.addView(b)
+                    }
+                }
+                2 -> {
+                    for (fx in audioEffects) {
+                        val sel = if (fx.id == "normal") state.effects.isEmpty() else state.effects.contains(fx.id)
+                        val b = Button(context).apply {
+                            text = if (sel) "${fx.label} [ON]" else fx.label
+                            isAllCaps = false
+                            setOnClickListener {
+                                if (fx.id == "normal") {
+                                    state.effects.clear()
+                                } else {
+                                    if (state.effects.contains(fx.id)) state.effects.remove(fx.id) else state.effects.add(fx.id)
+                                }
+                                persistNow()
+                                renderTab(2)
+                            }
+                        }
+                        contentBox.addView(b)
+                    }
+                }
+                3 -> {
+                    for (bg in bgPresets) {
+                        val sel = if (bg.id == "normal") state.bgIds.isEmpty() else state.bgIds.contains(bg.id)
+                        val b = Button(context).apply {
+                            text = if (sel) "${bg.label} [ON]" else bg.label
+                            isAllCaps = false
+                            setOnClickListener {
+                                if (bg.id == "normal") {
+                                    state.bgIds.clear()
+                                } else {
+                                    if (state.bgIds.contains(bg.id)) state.bgIds.remove(bg.id) else state.bgIds.add(bg.id)
+                                }
+                                persistNow()
+                                renderTab(3)
+                            }
+                        }
+                        contentBox.addView(b)
+                    }
+                }
+                4 -> {
+                    val sliderSpecs = listOf(
+                        Triple("vol", "Volume Boost", 0..100),
+                        Triple("bass", "Bass", 0..100),
+                        Triple("treble", "Treble", 0..100),
+                        Triple("reverb", "Reverb", 0..100),
+                        Triple("room", "Room Size", 0..100),
+                        Triple("echo", "Echo", 0..100),
+                        Triple("delay", "Echo Delay", 0..100),
+                        Triple("feedback", "Echo Feedback", 0..85),
+                        Triple("tune", "Auto-Tune / Chorus", 0..100),
+                        Triple("width", "Stereo Width", 0..100),
+                        Triple("pan", "Balance (-100..100)", -100..100),
+                        Triple("bgvol", "Background Volume", 0..100)
+                    )
+                    for ((key, label, range) in sliderSpecs) {
+                        val tv = TextView(context).apply {
+                            text = "$label: ${(state.custom[key] ?: 0f).roundToInt()}"
+                            setTextColor(Color.WHITE)
+                        }
+                        val sb = SeekBar(context).apply {
+                            max = range.last - range.first
+                            progress = ((state.custom[key] ?: 0f).roundToInt() - range.first).coerceIn(0, max)
+                            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                                    val v = p + range.first
+                                    tv.text = "$label: $v"
+                                    if (fromUser) {
+                                        state.custom[key] = v.toFloat()
+                                        persistNow()
+                                    }
+                                }
+                                override fun onStartTrackingTouch(s: SeekBar?) {}
+                                override fun onStopTrackingTouch(s: SeekBar?) {}
+                            })
+                        }
+                        contentBox.addView(tv)
+                        contentBox.addView(sb)
+                    }
+                    // 5 EQ Bands
+                    for (i in state.bands.indices) {
+                        val bTv = TextView(context).apply {
+                            text = "Band ${i + 1}: ${state.bands[i]} mB"
+                            setTextColor(Color.WHITE)
+                        }
+                        val bSb = SeekBar(context).apply {
+                            max = 3000
+                            progress = (state.bands[i] + 1500).coerceIn(0, 3000)
+                            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                                    val v = p - 1500
+                                    bTv.text = "Band ${i + 1}: $v mB"
+                                    if (fromUser) {
+                                        state.bands[i] = v
+                                        state.eqPreset = "Custom"
+                                        persistNow()
+                                    }
+                                }
+                                override fun onStartTrackingTouch(s: SeekBar?) {}
+                                override fun onStopTrackingTouch(s: SeekBar?) {}
+                            })
+                        }
+                        contentBox.addView(bTv)
+                        contentBox.addView(bSb)
+                    }
+                }
             }
-            box.addView(tv, par(-1, -2))
-            box.addView(sb, par(-1, dp(48)))
         }
 
-        showTabFn = { idx ->
-            tab = idx
-            for ((k, b) in tabBtns) {
-                b.setBackgroundColor(if (k == idx) cBlue else cTab)
-                b.contentDescription = "${tabNames[k - 1]} tab${if (k == idx) ", selected" else ""}"
+        tabNames.forEachIndexed { idx, name ->
+            val tb = Button(context).apply {
+                text = name
+                textSize = 11f
+                isAllCaps = false
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { renderTab(idx) }
             }
-            box.removeAllViews()
-            when (idx) {
-                1 -> addList(eqPresets.map { it.n }, { eqSel == it }) { j ->
-                    eqSel = if (eqSel == j) 0 else j; hasActiveSessionOverride = true; applyAll()
-                }
-                2 -> addList(voicePresets.map { it.n }, { voiceSel == it }) { j ->
-                    voiceSel = if (voiceSel == j) 0 else j; hasActiveSessionOverride = true; applyAll()
-                }
-                3 -> addList(audioEffects.map { it.n }, { j -> if (j == 0) fxSel.isEmpty() else fxSel.contains(j) }) { j ->
-                    if (j == 0) fxSel.clear() else if (!fxSel.add(j)) fxSel.remove(j)
-                    hasActiveSessionOverride = true; applyAll()
-                }
-                4 -> addList(bgPresets.map { it.n }, { j -> if (j == 0) bgSel.isEmpty() else bgSel.contains(j) }) { j ->
-                    if (j == 0) { stopAllBgSounds(); bgSel.clear() }
-                    else if (bgSel.contains(j)) { bgSel.remove(j); bgPlayers.remove(j)?.release() }
-                    else { bgSel.add(j); ensureBgSound(j) }
-                    hasActiveSessionOverride = true
-                }
-                else -> {
-                    for ((k, lbl) in sliderDefs) addSlider(k, lbl)
-                    for (b in 1..bands) addSlider("b$b", bandNames.getOrNull(b - 1) ?: "Band $b")
-                }
+            tabRow.addView(tb)
+        }
+        root.addView(tabRow)
+        root.addView(contentScroll)
+
+        val applyAllBtn = Button(context).apply {
+            val on = config.isEqApplyAllEnabled()
+            text = if (on) "Apply to All Tracks: ON" else "Apply to All Tracks: OFF"
+            isAllCaps = false
+            setOnClickListener {
+                val next = !config.isEqApplyAllEnabled()
+                config.setEqApplyAllEnabled(next)
+                text = if (next) "Apply to All Tracks: ON" else "Apply to All Tracks: OFF"
+                if (next) config.saveGlobalEqConfig(state.eqPreset, state.bands.toList())
             }
         }
+        if (!isSettingsMode) root.addView(applyAllBtn)
 
-        val startTab = when (initialSubTab) {
-            "vc" -> 2; "fx" -> 3; "bg" -> 4; "cust" -> 5; else -> 1
+        toggleBtn.setOnClickListener {
+            state.enabled = !state.enabled
+            toggleBtn.text = if (state.enabled) "ON" else "OFF"
+            persistNow()
         }
-        showTabFn(startTab)
+        resetBtn.setOnClickListener {
+            resetAll()
+            toggleBtn.text = if (state.enabled) "ON" else "OFF"
+            renderTab(currentTab)
+            onSpeak?.invoke("Equalizer reset")
+        }
 
-        dlg.setContentView(root)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(cBg))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-        }
+        renderTab(0)
+
+        val dlg = AlertDialog.Builder(context)
+            .setView(root)
+            .setPositiveButton("Close", null)
+            .create()
+        onRegisterChildDialog?.invoke(dlg)
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 }

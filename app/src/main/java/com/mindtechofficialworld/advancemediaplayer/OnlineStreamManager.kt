@@ -1,173 +1,288 @@
 package com.mindtechofficialworld.advancemediaplayer
 
+import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.AlertDialog
-import android.app.Dialog
-import android.app.DownloadManager
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
-import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.MediaScannerConnection
 import android.media.PlaybackParams
-import android.net.Uri
-import android.os.Environment
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.view.WindowManager
+import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.*
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.RelativeLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.OutputStreamWriter
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
-data class OnlineStreamItem(
+data class SavedStreamLink(
     val url: String,
     var title: String,
     var site: String,
-    var lastMode: String = "video",
-    var savedAt: Long = System.currentTimeMillis(),
-    var directVideoUrl: String? = null,
-    var directAudioUrl: String? = null
+    var thumb: String = "",
+    var lastMode: String = "audio",
+    var savedAt: Long = System.currentTimeMillis() / 1000L
+)
+
+data class ResolvedStreamInfo(
+    val originalUrl: String,
+    var title: String,
+    var site: String,
+    var thumb: String = "",
+    var audioUrl: String? = null,
+    var audioFallbackUrl: String? = null,
+    val videoStreams: MutableMap<String, String> = mutableMapOf(),
+    var useWebEngine: Boolean = false,
+    var webEmbedUrl: String? = null,
+    var headers: MutableMap<String, String> = mutableMapOf(),
+    var resolvedAt: Long = System.currentTimeMillis()
 )
 
 class OnlineStreamManager(
-    private val activity: MainActivity,
+    private val activity: Activity,
+    private val config: ConfigManager,
+    private val player: PlayerController,
     private val dsp: EqualizerDspEngine,
-    private val onOpenAskAi: (title: String, url: String, site: String, isVideo: Boolean, posMs: Int) -> Unit
+    private val dialogs: DialogsManager
 ) {
-    private val sp = activity.getSharedPreferences("OnlineStreamPrefs", Context.MODE_PRIVATE)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val density = activity.resources.displayMetrics.density
-    private fun dp(n: Int) = (n * density + 0.5f).toInt()
-    private fun col(h: String) = Color.parseColor(h)
-
-    private val videoQualities = listOf("144p", "240p", "360p", "480p", "720p", "1080p", "1440p", "2160p")
-    private val videoFormats = listOf("MP4", "MKV", "WEBM")
-    private val audioFormats = listOf("MP3", "WAV", "OGG", "OPUS")
-    private val speeds = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
-
-    private val cobaltEndpoints = listOf("https://cobalt-api.meowing.de/", "https://cobalt-backend.canine.tools/")
-    private val invidiousInstances = listOf("https://invidious.nerdvpn.de", "https://inv.nadeko.net")
-    private val pipedInstances = listOf("https://pipedapi.kavin.rocks", "https://pipedapi.r4fo.com")
+    private val sp = activity.getSharedPreferences("LinkPlayerToolPrefs", Context.MODE_PRIVATE)
+    private val handler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newCachedThreadPool()
+    private val cache = ConcurrentHashMap<String, ResolvedStreamInfo>()
 
     var isOnlineStreamActive = false
-    private var activeMp: MediaPlayer? = null
-    private var activeWebView: WebView? = null
-    private var playerDlg: Dialog? = null
-    private var currentQueue = mutableListOf<OnlineStreamItem>()
-    private var currentIdx = 0
-    private var currentMode = "video"
-    private var currentQuality = "720p"
-    private var currentSpeed = 1.0f
-    private var currentPitch = 1.0f
-    private var isRepeat = false
-    private var isAutoPlay = true
-    private var isBgPlay = false
+        private set
+
+    // Callbacks
+    var onOpenAskAi: ((String, String, String, Boolean, Long) -> Unit)? = null
+    var onTriggerVoiceCmd: (() -> Unit)? = null
+
+    // Player state
+    private var mp: MediaPlayer? = null
+    private var webPlayer: WebView? = null
+    private var useWeb = false
     private var isPlaying = false
-    private var progressTickRunnable: Runnable? = null
+    private var isVideoMode = false
+    private var currentQuality = "360p"
+    private var curSpeed = 1.0f
+    private var curPitch = 1.0f
+    private var bgPlay = false
+    private var autoPlay = true
+    private var repeatOn = false
+    private var loopState = "off"
+    private var loopA = 0
+    private var loopB = 0
+    private var currentPosMs = 0
+    private var totalDurMs = 0
+    private var queue = mutableListOf<SavedStreamLink>()
+    private var queueIdx = 0
+    private var currentResolved: ResolvedStreamInfo? = null
+    private var wakeLock: PowerManager.WakeLock? = null
 
-    fun getVideoQuality(): String = sp.getString("video_quality", "720p") ?: "720p"
-    fun setVideoQuality(v: String) { sp.edit().putString("video_quality", v).apply() }
-    fun getVideoFormat(): String = sp.getString("video_format", "MP4") ?: "MP4"
-    fun setVideoFormat(v: String) { sp.edit().putString("video_format", v).apply() }
-    fun getAudioFormat(): String = sp.getString("audio_format", "MP3") ?: "MP3"
-    fun setAudioFormat(v: String) { sp.edit().putString("audio_format", v).apply() }
-    fun isAutoSave(): Boolean = sp.getBoolean("auto_save", true)
-    fun setAutoSave(v: Boolean) { sp.edit().putBoolean("auto_save", v).apply() }
-    fun isDetectLink(): Boolean = sp.getBoolean("detect_link", true)
-    fun setDetectLink(v: Boolean) { sp.edit().putBoolean("detect_link", v).apply() }
+    // Bookmark recording in online stream
+    private var bmRecording = false
+    private var bmStartMs = 0L
 
-    fun loadSavedLinks(): MutableList<OnlineStreamItem> {
-        val out = mutableListOf<OnlineStreamItem>()
-        val raw = sp.getString("saved_links_json", "") ?: ""
-        if (raw.isNotEmpty()) {
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val u = o.optString("url", "")
-                    if (u.isNotEmpty()) {
-                        out.add(
-                            OnlineStreamItem(
-                                url = u,
-                                title = o.optString("title", u),
-                                site = o.optString("site", detectSite(u)),
-                                lastMode = o.optString("lastMode", "video"),
-                                savedAt = o.optLong("savedAt", System.currentTimeMillis())
-                            )
-                        )
+    // Main screen UI refs
+    private var mainDlg: AlertDialog? = null
+    private var playerDlg: AlertDialog? = null
+    private var savedListContainer: LinearLayout? = null
+    private var searchQuery = ""
+    private var miniTitleTv: TextView? = null
+    private var miniPlayBtn: Button? = null
+    private var miniPlayerBox: LinearLayout? = null
+
+    // Player UI refs
+    private var pTitleTv: TextView? = null
+    private var pStartTv: TextView? = null
+    private var pEndTv: TextView? = null
+    private var pSeekBar: SeekBar? = null
+    private var pPlayBtn: Button? = null
+    private var pSpeedBtn: Button? = null
+    private var pLoopBtn: Button? = null
+    private var pBgBtn: Button? = null
+    private var pModeBtn: Button? = null
+    private var pBmBtn: Button? = null
+    private var pSurfaceView: SurfaceView? = null
+    private var pWebHost: FrameLayout? = null
+    private var pAudioCover: TextView? = null
+    private var pDebugTv: TextView? = null
+
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            if (!isOnlineStreamActive) return
+            if (!useWeb && mp != null) {
+                runCatching {
+                    if (mp!!.isPlaying) {
+                        currentPosMs = mp!!.currentPosition
+                        totalDurMs = mp!!.duration.coerceAtLeast(1)
+                        pSeekBar?.max = totalDurMs
+                        pSeekBar?.progress = currentPosMs
+                        pStartTv?.text = player.formatTime(currentPosMs)
+                        pEndTv?.text = player.formatTime(totalDurMs)
+                        if (loopState == "active" && loopB > loopA && currentPosMs >= loopB) {
+                            mp!!.seekTo(loopA)
+                        }
                     }
                 }
-            } catch (_: Exception) {}
+            }
+            updateMiniPlayerUi()
+            handler.postDelayed(this, 500L)
+        }
+    }
+
+    // --- Config Getters/Setters ---
+    fun getVidQuality(): String = sp.getString("lp_vid_quality", "360p") ?: "360p"
+    fun setVidQuality(q: String) = sp.edit().putString("lp_vid_quality", q).apply()
+    fun getVidFormat(): String = sp.getString("lp_vid_format", "MP4") ?: "MP4"
+    fun setVidFormat(f: String) = sp.edit().putString("lp_vid_format", f).apply()
+    fun getAudFormat(): String = sp.getString("lp_aud_format", "MP3") ?: "MP3"
+    fun setAudFormat(f: String) = sp.edit().putString("lp_aud_format", f).apply()
+    fun isAutoSave(): Boolean = sp.getBoolean("lp_auto_save", true)
+    fun setAutoSave(v: Boolean) = sp.edit().putBoolean("lp_auto_save", v).apply()
+    fun isDetectLink(): Boolean = sp.getBoolean("lp_detect_link", true)
+    fun setDetectLink(v: Boolean) = sp.edit().putBoolean("lp_detect_link", v).apply()
+    fun getDetectLinkAction(): String = sp.getString("lp_detect_link_action", "paste") ?: "paste"
+    fun setDetectLinkAction(a: String) = sp.edit().putString("lp_detect_link_action", a).apply()
+    fun getAutoDelete(): String = sp.getString("lp_auto_delete", "never") ?: "never"
+    fun setAutoDelete(a: String) = sp.edit().putString("lp_auto_delete", a).apply()
+
+    // --- Saved Links Store ---
+    fun loadSavedLinks(): MutableList<SavedStreamLink> {
+        val raw = sp.getString("lp_saved_links_json", "[]") ?: "[]"
+        val out = mutableListOf<SavedStreamLink>()
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    SavedStreamLink(
+                        url = o.optString("url"),
+                        title = o.optString("title"),
+                        site = o.optString("site"),
+                        thumb = o.optString("thumb"),
+                        lastMode = o.optString("lastMode", "audio"),
+                        savedAt = o.optLong("savedAt", 0L)
+                    )
+                )
+            }
         }
         return out
     }
 
-    fun saveLinks(list: List<OnlineStreamItem>) {
+    fun saveLinksList(list: List<SavedStreamLink>) {
         val arr = JSONArray()
-        for (it in list) {
-            val o = JSONObject()
-            o.put("url", it.url)
-            o.put("title", it.title)
-            o.put("site", it.site)
-            o.put("lastMode", it.lastMode)
-            o.put("savedAt", it.savedAt)
-            arr.put(o)
+        for (item in list) {
+            arr.put(JSONObject().apply {
+                put("url", item.url)
+                put("title", item.title)
+                put("site", item.site)
+                put("thumb", item.thumb)
+                put("lastMode", item.lastMode)
+                put("savedAt", item.savedAt)
+            })
         }
-        sp.edit().putString("saved_links_json", arr.toString()).apply()
+        sp.edit().putString("lp_saved_links_json", arr.toString()).apply()
     }
 
-    fun addOrUpdateSaved(item: OnlineStreamItem) {
-        if (!isAutoSave()) return
+    fun upsertSavedLink(item: SavedStreamLink) {
         val list = loadSavedLinks()
-        val idx = list.indexOfFirst { it.url == item.url }
-        if (idx >= 0) list.removeAt(idx)
+        list.removeAll { it.url == item.url }
         list.add(0, item)
-        while (list.size > 100) list.removeAt(list.size - 1)
-        saveLinks(list)
+        saveLinksList(list)
     }
 
-    fun detectSite(url: String): String {
-        val low = url.lowercase()
-        return when {
-            low.contains("youtube.com") || low.contains("youtu.be") -> "YouTube"
-            low.contains("tiktok.com") -> "TikTok"
-            low.contains("instagram.com") -> "Instagram"
-            low.contains("facebook.com") || low.contains("fb.watch") -> "Facebook"
-            low.contains("twitter.com") || low.contains("x.com") -> "X"
-            low.contains("soundcloud.com") -> "SoundCloud"
-            low.contains("vimeo.com") -> "Vimeo"
-            else -> "Web"
+    fun removeSavedLink(url: String) {
+        val list = loadSavedLinks()
+        list.removeAll { it.url == url }
+        saveLinksList(list)
+    }
+
+    fun isLinkSaved(url: String): Boolean = loadSavedLinks().any { it.url == url }
+
+    fun cleanupExpiredLinks(event: String) {
+        val policy = getAutoDelete()
+        if (policy == "never") return
+        if (policy == "on_close" && event == "on_close") {
+            saveLinksList(emptyList())
+            return
         }
+        val maxAgeSec = when (policy) {
+            "1h" -> 3600L
+            "24h" -> 86400L
+            else -> return
+        }
+        val now = System.currentTimeMillis() / 1000L
+        val filtered = loadSavedLinks().filter { it.savedAt > 0 && (now - it.savedAt) < maxAgeSec }
+        saveLinksList(filtered)
     }
 
-    fun isDirectMediaUrl(u: String): Boolean {
-        val low = u.lowercase().substringBefore("?").substringBefore("#")
-        return listOf(".mp4", ".mp3", ".wav", ".mkv", ".webm", ".ogg", ".opus", ".m4a", ".aac").any { low.endsWith(it) }
+    // --- Site Detection & Network Resolution ---
+    fun detectSite(url: String): String {
+        val u = url.lowercase()
+        return when {
+            u.contains("youtube.com") || u.contains("youtu.be") -> "YouTube"
+            u.contains("instagram.com") || u.contains("instagr.am") -> "Instagram"
+            u.contains("facebook.com") || u.contains("fb.watch") -> "Facebook"
+            u.contains("tiktok.com") -> "TikTok"
+            u.contains("twitter.com") || u.contains("x.com") -> "X (Twitter)"
+            u.contains("soundcloud.com") -> "SoundCloud"
+            u.contains("vimeo.com") -> "Vimeo"
+            u.endsWith(".mp3") || u.endsWith(".m4a") || u.endsWith(".wav") || u.endsWith(".ogg") || u.endsWith(".aac") -> "Direct Audio"
+            u.endsWith(".mp4") || u.endsWith(".m3u8") || u.endsWith(".webm") -> "Direct Video"
+            else -> "Web Link"
+        }
     }
 
     fun extractYouTubeId(url: String): String? {
         val patterns = listOf(
-            Regex("[?&]v=([\\w-]{11})"),
-            Regex("youtu\\.be/([\\w-]{11})"),
-            Regex("/shorts/([\\w-]{11})"),
-            Regex("/embed/([\\w-]{11})"),
-            Regex("/live/([\\w-]{11})")
+            Regex("youtu\\.be/([a-zA-Z0-9_-]{11})"),
+            Regex("[?&]v=([a-zA-Z0-9_-]{11})"),
+            Regex("/shorts/([a-zA-Z0-9_-]{11})"),
+            Regex("/live/([a-zA-Z0-9_-]{11})"),
+            Regex("/embed/([a-zA-Z0-9_-]{11})")
         )
         for (p in patterns) {
             p.find(url)?.groupValues?.getOrNull(1)?.let { return it }
@@ -175,763 +290,1076 @@ class OnlineStreamManager(
         return null
     }
 
-    private fun httpGet(urlStr: String, timeoutMs: Int = 7000): Pair<Int, String> {
-        return try {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
+    private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap()): String? {
+        return runCatching {
+            var current = urlStr
+            var hops = 0
+            while (hops < 6) {
+                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 14000
+                    instanceFollowRedirects = false
+                    setRequestProperty(
+                        "User-Agent",
+                        headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
+                    )
+                    headers.forEach { (k, v) -> if (k != "User-Agent") setRequestProperty(k, v) }
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: break
+                    current = URL(URL(current), loc).toString()
+                    hops++
+                    continue
+                }
+                if (code in 200..299) {
+                    return conn.inputStream.bufferedReader().use { it.readText().take(1_200_000) }
+                }
+                break
             }
-            val code = conn.responseCode
-            val stream = if (code >= 400) conn.errorStream else conn.inputStream
-            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            conn.disconnect()
-            code to body
-        } catch (e: Exception) {
-            0 to (e.message ?: "")
-        }
+            null
+        }.getOrNull()
     }
 
-    private fun httpPostJson(urlStr: String, jsonBody: String, timeoutMs: Int = 8000): Pair<Int, String> {
-        return try {
+    private fun httpPostJson(urlStr: String, jsonBody: String): String? {
+        return runCatching {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
+                connectTimeout = 8000
+                readTimeout = 14000
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "Mozilla/5.0")
             }
-            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(jsonBody); it.flush() }
-            val code = conn.responseCode
-            val stream = if (code >= 400) conn.errorStream else conn.inputStream
-            val body = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            conn.disconnect()
-            code to body
-        } catch (e: Exception) {
-            0 to (e.message ?: "")
-        }
+            conn.outputStream.use { it.write(jsonBody.toByteArray()) }
+            if (conn.responseCode in 200..299) {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } else null
+        }.getOrNull()
     }
 
-    fun resolveLinkAsync(rawUrl: String, mode: String, quality: String, onDone: (OnlineStreamItem) -> Unit) {
-        Thread {
-            val site = detectSite(rawUrl)
-            var title = rawUrl
-            var directVid: String? = null
-            var directAud: String? = null
+    private fun resolveViaCobalt(targetUrl: String): Pair<String?, String?> {
+        val instances = listOf(
+            "https://cobalt-api.meowing.de/",
+            "https://cobalt-backend.canine.tools/",
+            "https://co.eepy.today/"
+        )
+        val body = JSONObject().put("url", targetUrl).toString()
+        for (inst in instances) {
+            val resp = httpPostJson(inst, body) ?: continue
+            runCatching {
+                val o = JSONObject(resp)
+                val u = o.optString("url")
+                if (u.startsWith("http")) return u to null
+            }
+        }
+        return null to null
+    }
 
-            if (isDirectMediaUrl(rawUrl)) {
-                title = rawUrl.substringBefore("?").substringAfterLast("/").ifEmpty { "Online Media" }
-                directVid = rawUrl
-                directAud = rawUrl
-            } else {
-                try {
-                    val enc = URLEncoder.encode(rawUrl, "UTF-8")
-                    val (c, txt) = httpGet("https://noembed.com/embed?url=$enc", 5000)
-                    if (c == 200) {
-                        val t = JSONObject(txt).optString("title", "")
-                        if (t.isNotEmpty() && t != "null") title = t
+    fun resolveUrl(url: String, forceFresh: Boolean = false, callback: (ResolvedStreamInfo) -> Unit) {
+        if (!forceFresh) {
+            cache[url]?.let {
+                if (System.currentTimeMillis() - it.resolvedAt < 1800_000L) {
+                    callback(it)
+                    return
+                }
+            }
+        }
+        executor.execute {
+            val site = detectSite(url)
+            val info = ResolvedStreamInfo(originalUrl = url, title = site, site = site)
+
+            when (site) {
+                "Direct Audio", "Direct Video" -> {
+                    info.title = url.substringAfterLast('/').substringBefore('?').ifEmpty { site }
+                    info.audioUrl = url
+                    info.videoStreams["144p"] = url
+                    info.videoStreams["360p"] = url
+                    info.videoStreams["720p"] = url
+                    info.useWebEngine = false
+                }
+                "YouTube" -> {
+                    val ytId = extractYouTubeId(url)
+                    val oembed = httpGet("https://www.youtube.com/oembed?url=${URLEncoder.encode(url, "UTF-8")}&format=json")
+                    if (oembed != null) {
+                        runCatching {
+                            val o = JSONObject(oembed)
+                            info.title = o.optString("title", "YouTube Video")
+                            info.thumb = o.optString("thumbnail_url", "")
+                        }
                     }
-                } catch (_: Exception) {}
-
-                if (site == "TikTok") {
-                    try {
-                        val enc = URLEncoder.encode(rawUrl, "UTF-8")
-                        val (c, txt) = httpGet("https://www.tikwm.com/api/?url=$enc&hd=1", 8000)
-                        if (c == 200) {
-                            val jo = JSONObject(txt)
-                            if (jo.optInt("code", -1) == 0) {
-                                val data = jo.optJSONObject("data")
-                                if (data != null) {
-                                    val t = data.optString("title", "")
-                                    if (t.isNotEmpty()) title = t
-                                    directVid = data.optString("hdplay", "").ifEmpty { data.optString("play", "") }.ifEmpty { null }
-                                    directAud = data.optString("music", "").ifEmpty { null }
+                    if (info.thumb.isEmpty() && ytId != null) {
+                        info.thumb = "https://i.ytimg.com/vi/$ytId/hqdefault.jpg"
+                    }
+                    info.useWebEngine = true
+                    info.webEmbedUrl = if (ytId != null) "https://m.youtube.com/watch?v=$ytId" else url
+                }
+                "TikTok" -> {
+                    val api = httpGet("https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1")
+                    var resolved = false
+                    if (api != null) {
+                        runCatching {
+                            val data = JSONObject(api).optJSONObject("data")
+                            if (data != null) {
+                                info.title = data.optString("title", "TikTok Video").ifEmpty { "TikTok Video" }
+                                info.thumb = data.optString("cover", data.optString("origin_cover", ""))
+                                val hd = data.optString("hdplay")
+                                val sd = data.optString("play", data.optString("wmplay"))
+                                val mus = data.optString("music")
+                                if (hd.startsWith("http")) info.videoStreams["720p"] = hd
+                                if (sd.startsWith("http")) {
+                                    info.videoStreams["360p"] = sd
+                                    info.videoStreams["144p"] = sd
                                 }
+                                if (mus.startsWith("http")) info.audioUrl = mus else if (sd.startsWith("http")) info.audioUrl = sd
+                                resolved = info.videoStreams.isNotEmpty() || info.audioUrl != null
                             }
                         }
-                    } catch (_: Exception) {}
-                }
-
-                if ((mode == "audio" && directAud == null) || (mode != "audio" && directVid == null)) {
-                    val qNum = Regex("(\\d+)").find(quality)?.groupValues?.get(1) ?: "720"
-                    val payload = JSONObject().apply {
-                        put("url", rawUrl)
-                        put("filenameStyle", "basic")
-                        put("localProcessing", "disabled")
-                        if (mode == "audio") {
-                            put("downloadMode", "audio")
-                            put("audioFormat", getAudioFormat().lowercase())
-                            put("audioBitrate", "128")
+                    }
+                    if (!resolved) {
+                        val (cob, _) = resolveViaCobalt(url)
+                        if (cob != null) {
+                            info.videoStreams["360p"] = cob
+                            info.audioUrl = cob
                         } else {
-                            put("downloadMode", "auto")
-                            put("videoQuality", qNum)
-                            put("youtubeVideoCodec", "h264")
-                            put("youtubeVideoContainer", getVideoFormat().lowercase())
-                        }
-                    }.toString()
-                    for (ep in cobaltEndpoints) {
-                        val (c, txt) = httpPostJson(ep, payload, 7000)
-                        if (c in 200..299) {
-                            try {
-                                val jo = JSONObject(txt)
-                                val st = jo.optString("status", "")
-                                val u = if (st == "tunnel" || st == "redirect" || st == "stream") {
-                                    jo.optString("url", "")
-                                } else if (st == "picker") {
-                                    jo.optJSONArray("picker")?.optJSONObject(0)?.optString("url", "") ?: ""
-                                } else ""
-                                if (u.isNotEmpty()) {
-                                    if (mode == "audio") directAud = u else directVid = u
-                                    break
-                                }
-                            } catch (_: Exception) {}
+                            info.useWebEngine = true
+                            info.webEmbedUrl = url
                         }
                     }
                 }
-
-                val ytId = extractYouTubeId(rawUrl)
-                if (ytId != null && ((mode == "audio" && directAud == null) || (mode != "audio" && directVid == null))) {
-                    val targetRes = Regex("(\\d+)").find(quality)?.groupValues?.get(1)?.toIntOrNull() ?: 720
-                    for (base in invidiousInstances) {
-                        val (c, txt) = httpGet("$base/api/v1/videos/$ytId", 7000)
-                        if (c == 200) {
-                            try {
-                                val jo = JSONObject(txt)
-                                val t = jo.optString("title", "")
-                                if (t.isNotEmpty()) title = t
-                                if (directAud == null) {
-                                    val arr = jo.optJSONArray("adaptiveFormats")
-                                    if (arr != null) {
-                                        for (i in 0 until arr.length()) {
-                                            val it = arr.optJSONObject(i) ?: continue
-                                            if (it.optString("type", "").lowercase().contains("audio/")) {
-                                                val u = it.optString("url", "")
-                                                if (u.isNotEmpty()) { directAud = u; break }
-                                            }
-                                        }
-                                    }
-                                }
-                                if (directVid == null) {
-                                    val arr = jo.optJSONArray("formatStreams")
-                                    var bestU: String? = null; var bestR = -1; var fb: String? = null
-                                    if (arr != null) {
-                                        for (i in 0 until arr.length()) {
-                                            val it = arr.optJSONObject(i) ?: continue
-                                            val u = it.optString("url", "")
-                                            val r = Regex("(\\d+)").find(it.optString("qualityLabel", "360p"))?.groupValues?.get(1)?.toIntOrNull() ?: 360
-                                            if (u.isNotEmpty()) {
-                                                if (r <= targetRes && r > bestR) { bestR = r; bestU = u }
-                                                if (fb == null) fb = u
-                                            }
-                                        }
-                                    }
-                                    directVid = bestU ?: fb
-                                }
-                                if (directVid != null || directAud != null) break
-                            } catch (_: Exception) {}
+                "Instagram" -> {
+                    val (cob, _) = resolveViaCobalt(url)
+                    if (cob != null) {
+                        info.videoStreams["360p"] = cob
+                        info.audioUrl = cob
+                        info.title = "Instagram Reel/Video"
+                    } else {
+                        val html = httpGet(url)
+                        val ogTitle = html?.let { Regex("property=\"og:title\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1) }
+                        if (!ogTitle.isNullOrEmpty()) info.title = ogTitle
+                        info.useWebEngine = true
+                        info.webEmbedUrl = url
+                    }
+                }
+                "Facebook" -> {
+                    val html = httpGet(url)
+                    val sd = html?.let { Regex("playable_url\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)?.replace("\\/", "/") }
+                    val hd = html?.let { Regex("playable_url_quality_hd\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)?.replace("\\/", "/") }
+                    if (hd != null) info.videoStreams["720p"] = hd
+                    if (sd != null) {
+                        info.videoStreams["360p"] = sd
+                        info.audioUrl = sd
+                    }
+                    if (info.videoStreams.isEmpty()) {
+                        val (cob, _) = resolveViaCobalt(url)
+                        if (cob != null) {
+                            info.videoStreams["360p"] = cob
+                            info.audioUrl = cob
+                        } else {
+                            info.useWebEngine = true
+                            info.webEmbedUrl = "https://www.facebook.com/plugins/video.php?href=${URLEncoder.encode(url, "UTF-8")}"
                         }
                     }
-                    if (directVid == null && directAud == null) {
-                        for (base in pipedInstances) {
-                            val (c, txt) = httpGet("$base/streams/$ytId", 7000)
-                            if (c == 200) {
-                                try {
-                                    val jo = JSONObject(txt)
-                                    val t = jo.optString("title", "")
-                                    if (t.isNotEmpty()) title = t
-                                    val aArr = jo.optJSONArray("audioStreams")
-                                    if (aArr != null && aArr.length() > 0) {
-                                        directAud = aArr.optJSONObject(0)?.optString("url", "")?.ifEmpty { null }
-                                    }
-                                    val vArr = jo.optJSONArray("videoStreams")
-                                    if (vArr != null) {
-                                        for (i in 0 until vArr.length()) {
-                                            val it = vArr.optJSONObject(i) ?: continue
-                                            if (!it.optBoolean("videoOnly", true)) {
-                                                val u = it.optString("url", "")
-                                                if (u.isNotEmpty()) { directVid = u; break }
-                                            }
-                                        }
-                                    }
-                                    if (directVid != null || directAud != null) break
-                                } catch (_: Exception) {}
-                            }
+                }
+                else -> {
+                    val noembed = httpGet("https://noembed.com/embed?url=${URLEncoder.encode(url, "UTF-8")}")
+                    if (noembed != null) {
+                        runCatching {
+                            val o = JSONObject(noembed)
+                            val t = o.optString("title")
+                            if (t.isNotEmpty()) info.title = t
+                            info.thumb = o.optString("thumbnail_url", "")
                         }
+                    }
+                    val (cob, _) = resolveViaCobalt(url)
+                    if (cob != null) {
+                        info.videoStreams["360p"] = cob
+                        info.audioUrl = cob
+                    } else {
+                        info.useWebEngine = true
+                        info.webEmbedUrl = url
                     }
                 }
             }
 
-            val item = OnlineStreamItem(
-                url = rawUrl,
-                title = title,
-                site = site,
-                lastMode = mode,
-                directVideoUrl = directVid,
-                directAudioUrl = directAud
-            )
-            addOrUpdateSaved(item)
-            mainHandler.post { onDone(item) }
-        }.start()
-    }
-
-    fun startDownloadFromAi(origUrl: String, mediaType: String, quality: String, format: String, customTitle: String) {
-        val mType = if (mediaType.lowercase() == "audio") "audio" else "video"
-        val ext = format.lowercase().ifEmpty { if (mType == "audio") "mp3" else "mp4" }
-        resolveLinkAsync(origUrl, mType, quality.ifEmpty { if (mType == "audio") "128" else "720p" }) { item ->
-            val dlUrl = if (mType == "audio") (item.directAudioUrl ?: item.directVideoUrl) else (item.directVideoUrl ?: item.directAudioUrl)
-            if (dlUrl.isNullOrEmpty()) {
-                Toast.makeText(activity, "Could not resolve download link", Toast.LENGTH_SHORT).show()
-                return@resolveLinkAsync
-            }
-            enqueueNativeDownload(dlUrl, customTitle.ifEmpty { item.title }, ext, mType, quality)
+            cache[url] = info
+            handler.post { callback(info) }
         }
     }
 
-    private fun enqueueNativeDownload(url: String, title: String, ext: String, mediaType: String, qLbl: String) {
-        try {
-            val safe = title.replace(Regex("[\\\\/:*?\"<>|\\r\\n]"), "_").trim().take(70).ifEmpty { "Media_${System.currentTimeMillis()}" }
-            val fullName = "$safe.$ext"
-            val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            val req = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle(fullName)
-                setDescription("Downloading $qLbl")
-                addRequestHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                if (mediaType == "audio") {
-                    setDestinationInExternalPublicDir(Environment.DIRECTORY_MUSIC, "PressPlayer Audio/$fullName")
-                } else {
-                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DCIM, "PressPlayer Video/$fullName")
-                }
-            }
-            dm.enqueue(req)
-            Toast.makeText(activity, "Download started: $fullName", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(activity, "Download error: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    fun playLinksFromAi(urls: List<String>, mode: String, quality: String) {
-        if (urls.isEmpty()) return
-        val items = urls.map { OnlineStreamItem(it, it, detectSite(it), mode) }
-        openOnlinePlayer(items, 0, mode, quality.ifEmpty { getVideoQuality() })
-    }
-
+    // --- Main Online Stream Screen ---
     fun openOnlineStream() {
-        val dlg = Dialog(activity)
+        cleanupExpiredLinks("open")
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(col("#0E1116"))
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(Color.BLACK)
+            setPadding(16, 16, 16, 16)
         }
 
-        fun mkBtn(txt: String, bg: String = "#2A3441", fn: () -> Unit): Button = Button(activity).apply {
-            setAllCaps(false); text = txt; contentDescription = txt
-            setTextColor(Color.WHITE); textSize = 14f; setBackgroundColor(col(bg))
-            setOnClickListener { fn() }
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-
-        val bar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val searchBox = EditText(activity).apply {
-            hint = "Search saved links"; setSingleLine(true)
-            setTextColor(Color.WHITE); setHintTextColor(col("#90A4AE"))
-            visibility = View.GONE
+        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false }
+        val tvTitle = TextView(activity).apply {
+            text = "Online Stream"
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setPadding(12, 0, 12, 0)
         }
-        bar.addView(mkBtn("Back", "#37474F") { dlg.dismiss() })
-        bar.addView(TextView(activity).apply {
-            text = "Online Stream"; setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        bar.addView(mkBtn("Search", "#37474F") {
-            if (searchBox.visibility == View.VISIBLE) { searchBox.setText(""); searchBox.visibility = View.GONE }
-            else { searchBox.visibility = View.VISIBLE; searchBox.requestFocus() }
-        })
-        bar.addView(mkBtn("Settings", "#37474F") { openSettingsScreen() })
-        root.addView(bar, LinearLayout.LayoutParams(-1, -2))
-        root.addView(searchBox, LinearLayout.LayoutParams(-1, -2))
+        val etSearch = EditText(activity).apply {
+            hint = "search..."
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            contentDescription = "Search saved links"
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false }
+        header.addView(btnBack); header.addView(tvTitle); header.addView(etSearch); header.addView(btnSettings)
+        root.addView(header)
 
         val linkEdit = EditText(activity).apply {
             hint = "Paste one or more audio/video links here"
-            setTextColor(Color.WHITE); setHintTextColor(col("#90A4AE"))
-            minLines = 2; maxLines = 5
+            minLines = 2
+            maxLines = 5
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
         }
-        if (isDetectLink()) {
-            try {
-                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: ""
-                if (clip.startsWith("http://") || clip.startsWith("https://")) {
-                    linkEdit.setText(clip)
-                }
-            } catch (_: Exception) {}
-        }
-        root.addView(linkEdit, LinearLayout.LayoutParams(-1, -2))
-
-        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        lateinit var refreshSaved: (String) -> Unit
+        root.addView(linkEdit)
 
         val actionRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        actionRow.addView(mkBtn("Play Video", "#1565C0") {
-            val urls = extractUrls(linkEdit.text.toString())
-            if (urls.isEmpty()) Toast.makeText(activity, "Paste a valid link first", Toast.LENGTH_SHORT).show()
-            else {
-                val q = urls.map { OnlineStreamItem(it, it, detectSite(it), "video") }
-                openOnlinePlayer(q, 0, "video", getVideoQuality())
-            }
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        actionRow.addView(mkBtn("Play Audio", "#0B8043") {
-            val urls = extractUrls(linkEdit.text.toString())
-            if (urls.isEmpty()) Toast.makeText(activity, "Paste a valid link first", Toast.LENGTH_SHORT).show()
-            else {
-                val q = urls.map { OnlineStreamItem(it, it, detectSite(it), "audio") }
-                openOnlinePlayer(q, 0, "audio", getVideoQuality())
-            }
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        actionRow.addView(mkBtn("Download", "#37474F") {
-            val urls = extractUrls(linkEdit.text.toString())
-            if (urls.isEmpty()) Toast.makeText(activity, "Paste a valid link first", Toast.LENGTH_SHORT).show()
-            else {
-                for (u in urls) startDownloadFromAi(u, "video", getVideoQuality(), getVideoFormat(), "")
-            }
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        actionRow.addView(mkBtn("Clear", "#424242") { linkEdit.setText("") })
-        root.addView(actionRow, LinearLayout.LayoutParams(-1, -2))
+        val btnPaste = Button(activity).apply { text = "Paste"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnClear = Button(activity).apply { text = "Clear"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnProcess = Button(activity).apply { text = "Process Link"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        actionRow.addView(btnPaste); actionRow.addView(btnClear); actionRow.addView(btnProcess)
+        root.addView(actionRow)
 
-        root.addView(TextView(activity).apply {
-            text = "Saved Links"; setTextColor(Color.WHITE); textSize = 16f
-            setPadding(dp(4), dp(8), dp(4), dp(4))
-        }, LinearLayout.LayoutParams(-1, -2))
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val listCont = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        savedListContainer = listCont
+        scroll.addView(listCont)
+        root.addView(scroll)
 
-        val sv = ScrollView(activity).apply { addView(listBox) }
-        root.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+        // Mini player bar inside Online Stream
+        val miniBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#202125"))
+            setPadding(12, 8, 12, 8)
+            visibility = View.GONE
+        }
+        miniPlayerBox = miniBox
+        val miniTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val mTitle = TextView(activity).apply {
+            text = "Now Playing"
+            setTextColor(Color.WHITE)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        miniTitleTv = mTitle
+        val mClose = Button(activity).apply { text = "Close player"; isAllCaps = false; textSize = 11f }
+        miniTop.addView(mTitle); miniTop.addView(mClose)
+        val miniBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val mPrev = Button(activity).apply { text = "Prev"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mRw = Button(activity).apply { text = "Rewind"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mPP = Button(activity).apply { text = "Pause"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        miniPlayBtn = mPP
+        val mFw = Button(activity).apply { text = "Forward"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mNext = Button(activity).apply { text = "Next"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        miniBtns.addView(mPrev); miniBtns.addView(mRw); miniBtns.addView(mPP); miniBtns.addView(mFw); miniBtns.addView(mNext)
+        miniBox.addView(miniTop); miniBox.addView(miniBtns)
+        root.addView(miniBox)
 
-        refreshSaved = { q ->
-            listBox.removeAllViews()
-            val saved = loadSavedLinks().filter {
-                q.isEmpty() || it.title.lowercase().contains(q.lowercase()) || it.url.lowercase().contains(q.lowercase())
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        mainDlg = dlg
+        dialogs.registerChildDialog(dlg)
+        dlg.setOnDismissListener {
+            cleanupExpiredLinks("on_close")
+            savedListContainer = null
+            mainDlg = null
+        }
+
+        btnBack.setOnClickListener { dlg.dismiss() }
+        btnSettings.setOnClickListener { openSettingsScreen { refreshSavedList() } }
+        btnPaste.setOnClickListener {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+            if (clip.isNotEmpty()) {
+                val cur = linkEdit.text.toString()
+                linkEdit.setText(if (cur.isEmpty()) clip else "$cur\n$clip")
             }
-            if (saved.isEmpty()) {
+        }
+        btnClear.setOnClickListener { linkEdit.setText("") }
+        btnProcess.setOnClickListener {
+            val lines = linkEdit.text.toString().lines().map { it.trim() }.filter { it.isNotEmpty() }.map {
+                if (!it.startsWith("http://") && !it.startsWith("https://") && it.contains(".")) "https://$it" else it
+            }
+            if (lines.isNotEmpty()) openProcessWindow(lines)
+        }
+
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                searchQuery = s?.toString() ?: ""
+                refreshSavedList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        mTitle.setOnClickListener { openPlayerDialog() }
+        mClose.setOnClickListener { closeOnlinePlayer() }
+        mPrev.setOnClickListener { playPrev() }
+        mRw.setOnClickListener { seekBy(-config.getRewindIntervalMs().toInt()) }
+        mPP.setOnClickListener { togglePlayPause() }
+        mFw.setOnClickListener { seekBy(config.getForwardIntervalMs().toInt()) }
+        mNext.setOnClickListener { playNext() }
+
+        refreshSavedList()
+        updateMiniPlayerUi()
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+
+        // Clipboard auto-detection
+        if (isDetectLink() && linkEdit.text.isNullOrEmpty()) {
+            handler.postDelayed({
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: ""
+                if (clip.isNotEmpty() && clip.length <= 2000) {
+                    val lines = clip.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                    val validAll = lines.isNotEmpty() && lines.all {
+                        it.startsWith("https://") &&
+                            !it.contains("googleapis.com") && !it.contains("api.groq.com") &&
+                            !it.contains("openrouter.ai/api") && !it.contains("api.openai.com") && !it.contains("api.x.ai")
+                    }
+                    if (validAll) {
+                        if (getDetectLinkAction() == "process") openProcessWindow(lines)
+                        else linkEdit.setText(clip)
+                    }
+                }
+            }, 280L)
+        }
+    }
+
+    private fun refreshSavedList() {
+        val cont = savedListContainer ?: return
+        cont.removeAllViews()
+        var list = loadSavedLinks()
+        if (searchQuery.isNotBlank()) {
+            val q = searchQuery.lowercase()
+            list = list.filter { it.title.lowercase().contains(q) || it.site.lowercase().contains(q) }.toMutableList()
+        }
+        if (list.isEmpty()) {
+            cont.addView(TextView(activity).apply {
+                text = "No saved links"
+                setTextColor(Color.GRAY)
+                setPadding(16, 24, 16, 24)
+            })
+            return
+        }
+        for (item in list) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(4, 6, 4, 6)
+            }
+            val btnTitle = Button(activity).apply {
+                text = "${item.title} (${item.site})"
+                isAllCaps = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    queue = list.toMutableList()
+                    queueIdx = list.indexOfFirst { it.url == item.url }.coerceAtLeast(0)
+                    startStream(item.url, item.lastMode == "video", getVidQuality())
+                }
+            }
+            val btnAct = Button(activity).apply {
+                text = "Action Menu"
+                isAllCaps = false
+                textSize = 11f
+                setOnClickListener { openSavedItemDialog(item) }
+            }
+            row.addView(btnTitle); row.addView(btnAct)
+            cont.addView(row)
+        }
+    }
+
+    private fun openProcessWindow(urls: List<String>) {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(20, 20, 20, 20)
+        }
+        val tvStatus = TextView(activity).apply {
+            text = "Loading ${urls.size} link(s)..."
+            setTextColor(Color.WHITE)
+            textSize = 16f
+        }
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(listBox)
+        }
+        val bot = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnAud = Button(activity).apply { text = "Play Audio"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnVid = Button(activity).apply { text = "Play Video"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnSave = Button(activity).apply { text = if (urls.size == 1 && isLinkSaved(urls[0])) "Remove Link" else "Save Link"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        bot.addView(btnAud); bot.addView(btnVid); bot.addView(btnSave)
+
+        root.addView(tvStatus); root.addView(scroll); root.addView(bot)
+
+        val dlg = AlertDialog.Builder(activity).setView(root).setNegativeButton("Close", null).create()
+        dialogs.registerChildDialog(dlg)
+
+        val resolvedItems = mutableListOf<ResolvedStreamInfo>()
+        var doneCount = 0
+        for (u in urls) {
+            resolveUrl(u) { info ->
+                resolvedItems.add(info)
+                doneCount++
+                tvStatus.text = if (doneCount < urls.size) "Loaded $doneCount/${urls.size}..." else "Ready (${urls.size})"
                 listBox.addView(TextView(activity).apply {
-                    text = "No saved links yet."; setTextColor(col("#90A4AE")); setPadding(dp(8), dp(8), dp(8), dp(8))
+                    text = "${info.title} (${info.site})"
+                    setTextColor(Color.WHITE)
+                    setPadding(8, 12, 8, 12)
                 })
+            }
+        }
+
+        btnAud.setOnClickListener {
+            dlg.dismiss()
+            playLinksFromAi(urls, "audio", getVidQuality())
+        }
+        btnVid.setOnClickListener {
+            dlg.dismiss()
+            playLinksFromAi(urls, "video", getVidQuality())
+        }
+        btnSave.setOnClickListener {
+            if (urls.size == 1 && isLinkSaved(urls[0])) {
+                removeSavedLink(urls[0])
+                btnSave.text = "Save Link"
             } else {
-                saved.forEachIndexed { idx, it ->
-                    val b = mkBtn("[${it.site}] ${it.title}", "#1E242D") {
-                        openOnlinePlayer(saved, idx, it.lastMode, getVideoQuality())
+                for (u in urls) {
+                    val r = resolvedItems.firstOrNull { it.originalUrl == u }
+                    upsertSavedLink(SavedStreamLink(u, r?.title ?: detectSite(u), r?.site ?: detectSite(u), r?.thumb ?: ""))
+                }
+                btnSave.text = "Remove Link"
+            }
+            refreshSavedList()
+        }
+
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openSavedItemDialog(item: SavedStreamLink) {
+        val opts = arrayOf("Play Video", "Play Audio", "Download", "Remove Link", "Share Link", "Copy Link", "Ask AI", "Cancel")
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle(item.title)
+            .setItems(opts) { _, w ->
+                when (w) {
+                    0 -> startStream(item.url, true, getVidQuality())
+                    1 -> startStream(item.url, false, getVidQuality())
+                    2 -> openDownloadComingSoon()
+                    3 -> { removeSavedLink(item.url); refreshSavedList() }
+                    4 -> {
+                        val i = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, item.url)
+                        }
+                        activity.startActivity(Intent.createChooser(i, "Share Link"))
                     }
-                    b.setOnLongClickListener {
-                        AlertDialog.Builder(activity)
-                            .setTitle(it.title)
-                            .setItems(arrayOf("Play Video", "Play Audio", "Download Video", "Download Audio", "Copy Link", "Remove")) { _, which ->
-                                when (which) {
-                                    0 -> openOnlinePlayer(saved, idx, "video", getVideoQuality())
-                                    1 -> openOnlinePlayer(saved, idx, "audio", getVideoQuality())
-                                    2 -> startDownloadFromAi(it.url, "video", getVideoQuality(), getVideoFormat(), it.title)
-                                    3 -> startDownloadFromAi(it.url, "audio", "128", getAudioFormat(), it.title)
-                                    4 -> {
-                                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Link", it.url))
-                                        Toast.makeText(activity, "Link copied", Toast.LENGTH_SHORT).show()
-                                    }
-                                    5 -> {
-                                        val all = loadSavedLinks(); all.removeAll { x -> x.url == it.url }; saveLinks(all)
-                                        refreshSaved(searchBox.text.toString())
-                                    }
-                                }
-                            }.show()
-                        true
+                    5 -> {
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("url", item.url))
+                        player.safeSpeak("Link copied")
                     }
-                    listBox.addView(b, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(3), 0, dp(3)) })
+                    6 -> onOpenAskAi?.invoke(item.title, item.url, item.site, item.lastMode == "video", 0L)
+                }
+            }
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    private fun openDownloadComingSoon() {
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Download")
+            .setMessage("Downloader feature is coming soon!")
+            .setPositiveButton("OK", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    private fun openSettingsScreen(onChanged: () -> Unit) {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(24, 24, 24, 24)
+        }
+        val qualities = listOf("144p", "360p", "720p")
+        val vFmts = listOf("MP4", "M4A", "WEBM", "MKV", "3GP")
+        val aFmts = listOf("MP3", "WAV", "M4A", "AAC", "OGG", "OPUS", "FLAC")
+        val delPolicies = listOf("Never" to "never", "When closing" to "on_close", "1 Hour" to "1h", "24 Hours" to "24h")
+        val detActions = listOf("Paste in text box" to "paste", "Open Process window" to "process")
+
+        fun addSpinner(label: String, items: List<String>, curVal: String, onSel: (Int) -> Unit) {
+            root.addView(TextView(activity).apply { text = label; setTextColor(Color.WHITE) })
+            val spn = Spinner(activity)
+            spn.adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, items)
+            spn.setSelection(items.indexOf(curVal).coerceAtLeast(0))
+            spn.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) = onSel(pos)
+                override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
+            }
+            root.addView(spn)
+        }
+
+        addSpinner("Video Quality", qualities, getVidQuality()) { setVidQuality(qualities[it]) }
+        addSpinner("Video Format", vFmts, getVidFormat()) { setVidFormat(vFmts[it]) }
+        addSpinner("Audio Format", aFmts, getAudFormat()) { setAudFormat(aFmts[it]) }
+
+        val btnAutoSave = Button(activity).apply {
+            text = "Auto Save After Play: ${if (isAutoSave()) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val n = !isAutoSave(); setAutoSave(n)
+                text = "Auto Save After Play: ${if (n) "ON" else "OFF"}"
+            }
+        }
+        val btnDetect = Button(activity).apply {
+            text = "Auto Detect Link: ${if (isDetectLink()) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val n = !isDetectLink(); setDetectLink(n)
+                text = "Auto Detect Link: ${if (n) "ON" else "OFF"}"
+            }
+        }
+        root.addView(btnAutoSave)
+        root.addView(btnDetect)
+
+        addSpinner("Auto Detect Link Action", detActions.map { it.first }, detActions.firstOrNull { it.second == getDetectLinkAction() }?.first ?: "Paste in text box") {
+            setDetectLinkAction(detActions[it].second)
+        }
+        addSpinner("Auto Delete Saved Links", delPolicies.map { it.first }, delPolicies.firstOrNull { it.second == getAutoDelete() }?.first ?: "Never") {
+            setAutoDelete(delPolicies[it].second)
+        }
+
+        val btnDelAll = Button(activity).apply {
+            text = "Delete All Links"
+            isAllCaps = false
+            setOnClickListener {
+                dialogs.showConfirmDeleteDialog("Delete all saved links?") {
+                    saveLinksList(emptyList())
+                    onChanged()
                 }
             }
         }
+        root.addView(btnDelAll)
 
-        searchBox.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
-            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) { refreshSaved(s?.toString() ?: "") }
-        })
-
-        refreshSaved("")
-        dlg.setContentView(root)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(col("#0E1116")))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-        }
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Online Stream Settings")
+            .setView(ScrollView(activity).apply { addView(root) })
+            .setPositiveButton("Close", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
         dlg.show()
     }
 
-    private fun extractUrls(raw: String): List<String> {
-        val regex = Regex("https?://[^\\s\"'<>]+")
-        return regex.findAll(raw).map { it.value.trim() }.distinct().toList()
+    // --- Streaming Playback Engine ---
+    fun playLinksFromAi(urls: List<String>, mode: String = "audio", quality: String? = null) {
+        if (urls.isEmpty()) return
+        queue = urls.map { SavedStreamLink(it, detectSite(it), detectSite(it), "", mode) }.toMutableList()
+        queueIdx = 0
+        startStream(urls[0], mode == "video", quality ?: getVidQuality())
     }
 
-    private fun openSettingsScreen() {
-        val dlg = Dialog(activity)
-        val root = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(col("#0E1116")); setPadding(dp(10), dp(10), dp(10), dp(10))
+    fun playBookmarkFromUrl(bm: BookmarkItem) {
+        queue = mutableListOf(SavedStreamLink(bm.filePath, bm.name, detectSite(bm.filePath), "", "audio"))
+        queueIdx = 0
+        if (bm.endMs > bm.startMs) {
+            loopA = bm.startMs.toInt()
+            loopB = bm.endMs.toInt()
+            loopState = "active"
         }
-        val bar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        bar.addView(Button(activity).apply {
-            setAllCaps(false); text = "Back"; setTextColor(Color.WHITE); setBackgroundColor(col("#37474F"))
-            setOnClickListener { dlg.dismiss() }
-        })
-        bar.addView(TextView(activity).apply {
-            text = "Settings"; setTextColor(Color.WHITE); textSize = 19f; gravity = Gravity.CENTER
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(bar, LinearLayout.LayoutParams(-1, -2))
-
-        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        fun addSpin(label: String, opts: List<String>, cur: String, onSel: (String) -> Unit) {
-            box.addView(TextView(activity).apply {
-                text = label; setTextColor(Color.WHITE); textSize = 15f; setPadding(0, dp(10), 0, dp(4))
-            })
-            val spn = Spinner(activity)
-            val adp = ArrayAdapter(activity, android.R.layout.simple_spinner_item, opts)
-            adp.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            spn.adapter = adp
-            spn.setSelection(maxOf(0, opts.indexOf(cur)))
-            spn.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { onSel(opts[pos]) }
-                override fun onNothingSelected(p: AdapterView<*>?) {}
-            }
-            box.addView(spn, LinearLayout.LayoutParams(-1, -2))
-        }
-        addSpin("Choose video quality to play", videoQualities, getVideoQuality()) { setVideoQuality(it) }
-        addSpin("Video format", videoFormats, getVideoFormat()) { setVideoFormat(it) }
-        addSpin("Audio format", audioFormats, getAudioFormat()) { setAudioFormat(it) }
-
-        val autoSaveBtn = Button(activity).apply { setAllCaps(false); setTextColor(Color.WHITE) }
-        fun paintAutoSave() {
-            val on = isAutoSave()
-            autoSaveBtn.text = "Auto Save Links: ${if (on) "ON" else "OFF"}"
-            autoSaveBtn.setBackgroundColor(col(if (on) "#0B8043" else "#2A3441"))
-        }
-        autoSaveBtn.setOnClickListener { setAutoSave(!isAutoSave()); paintAutoSave() }
-        paintAutoSave()
-        box.addView(autoSaveBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-
-        val detectBtn = Button(activity).apply { setAllCaps(false); setTextColor(Color.WHITE) }
-        fun paintDetect() {
-            val on = isDetectLink()
-            detectBtn.text = "Detect Clipboard Link: ${if (on) "ON" else "OFF"}"
-            detectBtn.setBackgroundColor(col(if (on) "#0B8043" else "#2A3441"))
-        }
-        detectBtn.setOnClickListener { setDetectLink(!isDetectLink()); paintDetect() }
-        paintDetect()
-        box.addView(detectBtn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-
-        box.addView(Button(activity).apply {
-            setAllCaps(false); text = "Clear All Saved Links"; setTextColor(Color.WHITE); setBackgroundColor(col("#B71C1C"))
-            setOnClickListener { saveLinks(emptyList()); Toast.makeText(activity, "Saved links cleared", Toast.LENGTH_SHORT).show() }
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-
-        root.addView(ScrollView(activity).apply { addView(box) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        dlg.setContentView(root)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(col("#0E1116")))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-        }
-        dlg.show()
+        startStream(bm.filePath, false, getVidQuality(), bm.startMs.toInt())
     }
 
-    fun openOnlinePlayer(queue: List<OnlineStreamItem>, startIdx: Int, mode: String, quality: String) {
-        stopOnlinePlayback()
-        currentQueue = queue.toMutableList()
-        currentIdx = startIdx.coerceIn(0, maxOf(0, currentQueue.size - 1))
-        currentMode = mode
-        currentQuality = quality
+    fun startStream(url: String, videoMode: Boolean, quality: String = "360p", seekStartMs: Int = 0) {
+        if (player.isPlaying) player.stopPauseButtonClicked(true)
         isOnlineStreamActive = true
+        isVideoMode = videoMode
+        currentQuality = quality
+        player.safeSpeak(if (videoMode) "Loading video" else "Loading audio")
 
-        val d = Dialog(activity)
-        playerDlg = d
-        val root = RelativeLayout(activity).apply { setBackgroundColor(Color.BLACK) }
+        openPlayerDialog()
+        pDebugTv?.text = "Resolving..."
+        pDebugTv?.visibility = View.VISIBLE
 
-        fun mkSmallBtn(txt: String, fn: () -> Unit): Button = Button(activity).apply {
-            setAllCaps(false); text = txt; contentDescription = txt
-            setTextColor(Color.WHITE); textSize = 11f; setSingleLine(true)
-            setBackgroundColor(col("#424242"))
-            minHeight = dp(34); minimumHeight = dp(34)
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-            setOnClickListener { fn() }
-        }
+        resolveUrl(url) { info ->
+            currentResolved = info
+            pTitleTv?.text = info.title
+            if (isAutoSave()) {
+                upsertSavedLink(
+                    SavedStreamLink(
+                        url = info.originalUrl,
+                        title = info.title,
+                        site = info.site,
+                        thumb = info.thumb,
+                        lastMode = if (videoMode) "video" else "audio"
+                    )
+                )
+                refreshSavedList()
+            }
 
-        val topGroup = LinearLayout(activity).apply {
-            id = View.generateViewId(); orientation = LinearLayout.VERTICAL
-            setBackgroundColor(col("#12161C")); setPadding(dp(4), dp(4), dp(4), dp(4))
+            if (info.useWebEngine || (info.audioUrl == null && info.videoStreams.isEmpty())) {
+                startWebFallbackPlayer(info.webEmbedUrl ?: info.originalUrl, seekStartMs)
+            } else {
+                val targetUrl = if (videoMode) {
+                    info.videoStreams[quality] ?: info.videoStreams["360p"] ?: info.audioUrl
+                } else {
+                    info.audioUrl ?: info.audioFallbackUrl ?: info.videoStreams["360p"]
+                }
+                if (targetUrl != null) startNativeStream(targetUrl, info.headers, seekStartMs)
+                else startWebFallbackPlayer(info.webEmbedUrl ?: info.originalUrl, seekStartMs)
+            }
         }
-        val titleTv = TextView(activity).apply {
-            text = currentQueue.getOrNull(currentIdx)?.title ?: "Online Stream"
-            setTextColor(Color.WHITE); textSize = 17f; setSingleLine(true); gravity = Gravity.CENTER
-        }
-        val topRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        topRow1.addView(mkSmallBtn("Navigate up") { d.dismiss() })
-        topRow1.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f))
-        topRow1.addView(mkSmallBtn("More Options") {
-            AlertDialog.Builder(activity)
-                .setTitle("More Options")
-                .setItems(arrayOf(
-                    "Auto Play: ${if (isAutoPlay) "ON" else "OFF"}",
-                    "Repeat: ${if (isRepeat) "ON" else "OFF"}",
-                    "Download Video",
-                    "Download Audio",
-                    "Copy Link"
-                )) { _, w ->
-                    val it = currentQueue.getOrNull(currentIdx) ?: return@setItems
-                    when (w) {
-                        0 -> isAutoPlay = !isAutoPlay
-                        1 -> isRepeat = !isRepeat
-                        2 -> startDownloadFromAi(it.url, "video", currentQuality, getVideoFormat(), it.title)
-                        3 -> startDownloadFromAi(it.url, "audio", "128", getAudioFormat(), it.title)
-                        4 -> {
-                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Link", it.url))
+    }
+
+    private fun startNativeStream(streamUrl: String, headers: Map<String, String>, seekStartMs: Int) {
+        useWeb = false
+        pWebHost?.visibility = View.GONE
+        pSurfaceView?.visibility = if (isVideoMode) View.VISIBLE else View.GONE
+        pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+
+        runCatching { mp?.release() }
+        mp = MediaPlayer().apply {
+            setOnPreparedListener {
+                pDebugTv?.visibility = View.GONE
+                totalDurMs = duration
+                if (seekStartMs > 0) seekTo(seekStartMs)
+                dsp.attachOnlineStream(audioSessionId, null) { spd, ptc ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        runCatching {
+                            playbackParams = PlaybackParams().setSpeed(spd).setPitch(ptc)
                         }
                     }
-                }.show()
+                }
+                start()
+                this@OnlineStreamManager.isPlaying = true
+                pPlayBtn?.text = "Pause"
+                handler.removeCallbacks(progressTicker)
+                handler.post(progressTicker)
+            }
+            setOnCompletionListener {
+                if (repeatOn) {
+                    seekTo(0); start()
+                } else if (autoPlay && queue.size > 1) {
+                    playNext()
+                } else {
+                    this@OnlineStreamManager.isPlaying = false
+                    pPlayBtn?.text = "Play"
+                }
+            }
+            setOnErrorListener { _, _, _ ->
+                currentResolved?.let { startWebFallbackPlayer(it.webEmbedUrl ?: it.originalUrl, seekStartMs) }
+                true
+            }
+            if (isVideoMode && pSurfaceView != null) {
+                runCatching { setDisplay(pSurfaceView!!.holder) }
+            }
+            setDataSource(activity, android.net.Uri.parse(streamUrl), headers)
+            prepareAsync()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun startWebFallbackPlayer(embedUrl: String, seekStartMs: Int) {
+        useWeb = true
+        runCatching { mp?.release() }; mp = null
+        pSurfaceView?.visibility = View.GONE
+        pAudioCover?.visibility = View.GONE
+        pWebHost?.visibility = View.VISIBLE
+        pDebugTv?.visibility = View.GONE
+
+        if (webPlayer == null) {
+            webPlayer = WebView(activity).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        val js = """
+                            (function(){
+                              try {
+                                Object.defineProperty(document,'hidden',{get:function(){return false;}});
+                                Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
+                                var v = document.querySelector('video,audio');
+                                if(v){ v.muted=false; v.volume=1.0; v.play().catch(function(){}); }
+                              } catch(e){}
+                            })();
+                        """.trimIndent()
+                        view?.evaluateJavascript(js, null)
+                    }
+                }
+            }
+        }
+        pWebHost?.removeAllViews()
+        pWebHost?.addView(webPlayer)
+        val finalUrl = if (seekStartMs > 0 && embedUrl.contains("youtube.com")) {
+            "$embedUrl&t=${seekStartMs / 1000}s"
+        } else embedUrl
+        webPlayer?.loadUrl(finalUrl)
+        isPlaying = true
+        pPlayBtn?.text = "Pause"
+        handler.removeCallbacks(progressTicker)
+        handler.post(progressTicker)
+    }
+
+    private fun openPlayerDialog() {
+        if (playerDlg?.isShowing == true) return
+        val root = RelativeLayout(activity).apply {
+            setBackgroundColor(Color.BLACK)
+            setPadding(16, 16, 16, 16)
+        }
+        val topGroup = LinearLayout(activity).apply {
+            id = View.generateViewId()
+            orientation = LinearLayout.VERTICAL
+            layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                addRule(RelativeLayout.ALIGN_PARENT_TOP)
+            }
+        }
+        val r0 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnUp = Button(activity).apply { text = "Navigate up"; isAllCaps = false }
+        val tvT = TextView(activity).apply {
+            text = currentResolved?.title ?: "Online Stream"
+            setTextColor(Color.WHITE)
+            textSize = 16f
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        pTitleTv = tvT
+        val btnMore = Button(activity).apply { text = "More Options"; isAllCaps = false }
+        r0.addView(btnUp); r0.addView(tvT); r0.addView(btnMore)
+        topGroup.addView(r0)
+
+        val r1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnSpd = Button(activity).apply { text = "1.0x"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pSpeedBtn = btnSpd
+        val btnMode = Button(activity).apply { text = if (isVideoMode) "Audio" else "Video"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pModeBtn = btnMode
+        val btnEq = Button(activity).apply { text = "Equalizer"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnLoop = Button(activity).apply { text = "Loop: Off"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pLoopBtn = btnLoop
+        val btnBm = Button(activity).apply { text = "Bookmark"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pBmBtn = btnBm
+        r1.addView(btnSpd); r1.addView(btnMode); r1.addView(btnEq); r1.addView(btnLoop); r1.addView(btnBm)
+        topGroup.addView(r1)
+
+        val r2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnBg = Button(activity).apply { text = "BG: ${if (bgPlay) "ON" else "OFF"}"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pBgBtn = btnBg
+        val btnAi = Button(activity).apply { text = "Ask AI"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnVoice = Button(activity).apply { text = "Voice Cmd"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnRot = Button(activity).apply { text = "Orientation"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        r2.addView(btnBg); r2.addView(btnAi); r2.addView(btnVoice); r2.addView(btnRot)
+        topGroup.addView(r2)
+
+        val botGroup = LinearLayout(activity).apply {
+            id = View.generateViewId()
+            orientation = LinearLayout.VERTICAL
+            layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                addRule(RelativeLayout.ALIGN_PARENT_BOTTOM)
+            }
+        }
+        val sb = SeekBar(activity)
+        pSeekBar = sb
+        val timeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val stTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val enTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); gravity = Gravity.END; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pStartTv = stTv; pEndTv = enTv
+        timeRow.addView(stTv); timeRow.addView(enTv)
+
+        val trRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val bPrev = Button(activity).apply { text = "Prev"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bRw = Button(activity).apply { text = "Rewind"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bPP = Button(activity).apply { text = "Pause"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        pPlayBtn = bPP
+        val bFw = Button(activity).apply { text = "Forward"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bNext = Button(activity).apply { text = "Next"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        trRow.addView(bPrev); trRow.addView(bRw); trRow.addView(bPP); trRow.addView(bFw); trRow.addView(bNext)
+        botGroup.addView(sb); botGroup.addView(timeRow); botGroup.addView(trRow)
+
+        val midBox = FrameLayout(activity).apply {
+            layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                addRule(RelativeLayout.BELOW, topGroup.id)
+                addRule(RelativeLayout.ABOVE, botGroup.id)
+            }
+        }
+        val sv = SurfaceView(activity)
+        pSurfaceView = sv
+        val wh = FrameLayout(activity)
+        pWebHost = wh
+        val cover = TextView(activity).apply {
+            text = "Online Audio Playing"
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            textSize = 18f
+        }
+        pAudioCover = cover
+        val dbg = TextView(activity).apply {
+            text = ""
+            setTextColor(Color.YELLOW)
+            gravity = Gravity.CENTER
+        }
+        pDebugTv = dbg
+        midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg)
+
+        root.addView(topGroup); root.addView(botGroup); root.addView(midBox)
+
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        playerDlg = dlg
+        dialogs.registerChildDialog(dlg)
+        dlg.setOnDismissListener {
+            if (!bgPlay) closeOnlinePlayer()
+        }
+
+        btnUp.setOnClickListener { dlg.dismiss() }
+        btnMore.setOnClickListener { openMoreMenu() }
+        btnSpd.setOnClickListener { openSpeedPitchDialog() }
+        btnMode.setOnClickListener {
+            val u = currentResolved?.originalUrl ?: return@setOnClickListener
+            startStream(u, !isVideoMode, currentQuality, currentPosMs)
+        }
+        btnEq.setOnClickListener { dsp.showEqualizerDialog("online") }
+        btnLoop.setOnClickListener {
+            when (loopState) {
+                "off" -> { loopA = currentPosMs; loopState = "a_set"; btnLoop.text = "Loop: A" }
+                "a_set" -> { loopB = currentPosMs; loopState = "active"; btnLoop.text = "Loop: ON" }
+                else -> { loopState = "off"; btnLoop.text = "Loop: Off" }
+            }
+        }
+        btnBm.setOnClickListener { toggleOnlineBookmark() }
+        btnBg.setOnClickListener {
+            bgPlay = !bgPlay
+            btnBg.text = "BG: ${if (bgPlay) "ON" else "OFF"}"
+            if (bgPlay) {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkPlayer:BgPlayWakeLock")?.apply { acquire(60 * 60 * 1000L) }
+            } else {
+                runCatching { wakeLock?.release() }; wakeLock = null
+            }
+        }
+        btnAi.setOnClickListener {
+            val r = currentResolved
+            onOpenAskAi?.invoke(r?.title ?: "Online Stream", r?.originalUrl ?: "", r?.site ?: "", isVideoMode, currentPosMs.toLong())
+        }
+        btnVoice.setOnClickListener { onTriggerVoiceCmd?.invoke() }
+        btnRot.setOnClickListener {
+            activity.requestedOrientation = if (activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+
+        sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                if (fromUser && !useWeb) runCatching { mp?.seekTo(p) }
+            }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
         })
-        topGroup.addView(topRow1, LinearLayout.LayoutParams(-1, -2))
+        bPrev.setOnClickListener { playPrev() }
+        bRw.setOnClickListener { seekBy(-config.getRewindIntervalMs().toInt()) }
+        bPP.setOnClickListener { togglePlayPause() }
+        bFw.setOnClickListener { seekBy(config.getForwardIntervalMs().toInt()) }
+        bNext.setOnClickListener { playNext() }
 
-        val ctrlStrip = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        lateinit var speedBtn: Button
-        lateinit var modeBtn: Button
-        lateinit var bgBtn: Button
-        lateinit var playPauseBtn: Button
-        lateinit var seekBar: SeekBar
-        lateinit var startTv: TextView
-        lateinit var endTv: TextView
-        val surfaceView = SurfaceView(activity)
-        val webView = WebView(activity).apply {
-            visibility = View.GONE
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            webChromeClient = WebChromeClient()
-            webViewClient = WebViewClient()
-        }
-        activeWebView = webView
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
 
-        lateinit var startCurrentItem: () -> Unit
+    private fun openMoreMenu() {
+        val r = currentResolved ?: return
+        val items = mutableListOf("Choose Quality", "File Details", "Sleep Timer", "Auto Play: ${if (autoPlay) "ON" else "OFF"}", "Repeat: ${if (repeatOn) "ON" else "OFF"}", if (isLinkSaved(r.originalUrl)) "Remove from Saved" else "Save Link", "Download", "Copy Link", "Share", "Cancel")
+        val dlg = AlertDialog.Builder(activity)
+            .setItems(items.toTypedArray()) { _, w ->
+                when (items[w]) {
+                    "Choose Quality" -> {
+                        val qs = arrayOf("144p", "360p", "720p")
+                        AlertDialog.Builder(activity).setTitle("Quality").setItems(qs) { _, qi ->
+                            startStream(r.originalUrl, true, qs[qi], currentPosMs)
+                        }.show()
+                    }
+                    "File Details" -> AlertDialog.Builder(activity).setTitle("Details").setMessage("Title: ${r.title}\nSite: ${r.site}\nURL: ${r.originalUrl}").setPositiveButton("OK", null).show()
+                    "Sleep Timer" -> {
+                        val mins = arrayOf("Off", "5m", "10m", "15m", "30m", "60m")
+                        val vals = intArrayOf(0, 5, 10, 15, 30, 60)
+                        AlertDialog.Builder(activity).setTitle("Sleep Timer").setItems(mins) { _, mi ->
+                            if (vals[mi] > 0) handler.postDelayed({ if (isPlaying) togglePlayPause() }, vals[mi] * 60_000L)
+                        }.show()
+                    }
+                    "Auto Play: ON", "Auto Play: OFF" -> autoPlay = !autoPlay
+                    "Repeat: ON", "Repeat: OFF" -> repeatOn = !repeatOn
+                    "Save Link" -> { upsertSavedLink(SavedStreamLink(r.originalUrl, r.title, r.site, r.thumb)); refreshSavedList() }
+                    "Remove from Saved" -> { removeSavedLink(r.originalUrl); refreshSavedList() }
+                    "Download" -> openDownloadComingSoon()
+                    "Copy Link" -> {
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("url", r.originalUrl))
+                    }
+                    "Share" -> activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, r.originalUrl) }, "Share"))
+                }
+            }.create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
 
-        speedBtn = mkSmallBtn("normal speed") {
-            val ci = speeds.indexOfFirst { abs(it - currentSpeed) < 0.01 }.let { if (it < 0) 3 else it }
-            currentSpeed = speeds[(ci + 1) % speeds.size]
-            speedBtn.text = if (abs(currentSpeed - 1.0f) < 0.01f) "normal speed" else "${currentSpeed}x"
-            try { activeMp?.playbackParams = PlaybackParams().setSpeed(currentSpeed).setPitch(currentPitch) } catch (_: Exception) {}
-        }
-        modeBtn = mkSmallBtn(if (currentMode == "audio") "Audio" else "Video") {
-            currentMode = if (currentMode == "audio") "video" else "audio"
-            modeBtn.text = if (currentMode == "audio") "Audio" else "Video"
-            startCurrentItem()
-        }
-        bgBtn = mkSmallBtn("BG: OFF") {
-            isBgPlay = !isBgPlay
-            bgBtn.text = if (isBgPlay) "BG: ON" else "BG: OFF"
-        }
-        ctrlStrip.addView(speedBtn, LinearLayout.LayoutParams(0, dp(34), 1f))
-        ctrlStrip.addView(mkSmallBtn("Equalizer") {
-            dsp.attachOnlineStream(
-                activeMp,
-                try { activeMp?.audioSessionId ?: 0 } catch (_: Exception) { 0 },
-                isPlaying,
-                { s, p -> currentSpeed = s; currentPitch = p; try { activeMp?.playbackParams = PlaybackParams().setSpeed(s).setPitch(p) } catch (_: Exception) {} },
-                { l, r -> try { activeMp?.setVolume(l, r) } catch (_: Exception) {} }
-            )
-            dsp.showDialog("online")
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        ctrlStrip.addView(modeBtn, LinearLayout.LayoutParams(0, dp(34), 1f))
-        ctrlStrip.addView(bgBtn, LinearLayout.LayoutParams(0, dp(34), 1f))
-        ctrlStrip.addView(mkSmallBtn("Ask AI") {
-            val it = currentQueue.getOrNull(currentIdx) ?: return@mkSmallBtn
-            val posMs = try { activeMp?.currentPosition ?: 0 } catch (_: Exception) { 0 }
-            onOpenAskAi(it.title, it.url, it.site, currentMode == "video", posMs)
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        ctrlStrip.addView(mkSmallBtn("Rotate") {
-            activity.requestedOrientation =
-                if (activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
-                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        topGroup.addView(ctrlStrip, LinearLayout.LayoutParams(-1, -2))
-
-        val bottomGroup = LinearLayout(activity).apply {
-            id = View.generateViewId(); orientation = LinearLayout.VERTICAL
-            setBackgroundColor(col("#12161C")); setPadding(dp(6), dp(4), dp(6), dp(6))
-        }
-        seekBar = SeekBar(activity).apply {
+    private fun openSpeedPitchDialog() {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 24, 24, 24) }
+        val tvS = TextView(activity).apply { text = String.format(Locale.US, "Speed: %.2fx", curSpeed) }
+        val sbS = SeekBar(activity).apply {
+            max = 275; progress = ((curSpeed - 0.25f) * 100f).toInt().coerceIn(0, 275)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser) { try { activeMp?.seekTo(p) } catch (_: Exception) {} }
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    curSpeed = 0.25f + p / 100f; tvS.text = String.format(Locale.US, "Speed: %.2fx", curSpeed)
+                    if (f) applySpeedPitch()
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
         }
-        bottomGroup.addView(seekBar, LinearLayout.LayoutParams(-1, -2))
-        startTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE) }
-        endTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); gravity = Gravity.END }
-        bottomGroup.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(startTv, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(endTv, LinearLayout.LayoutParams(0, -2, 1f))
-        }, LinearLayout.LayoutParams(-1, -2))
-
-        playPauseBtn = mkSmallBtn("Pause") {
-            try {
-                activeMp?.let { mp ->
-                    if (mp.isPlaying) { mp.pause(); isPlaying = false; playPauseBtn.text = "Play" }
-                    else { mp.start(); isPlaying = true; playPauseBtn.text = "Pause" }
+        val tvP = TextView(activity).apply { text = String.format(Locale.US, "Pitch: %.2fx", curPitch) }
+        val sbP = SeekBar(activity).apply {
+            max = 150; progress = ((curPitch - 0.50f) * 100f).toInt().coerceIn(0, 150)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    curPitch = 0.50f + p / 100f; tvP.text = String.format(Locale.US, "Pitch: %.2fx", curPitch)
+                    if (f) applySpeedPitch()
                 }
-            } catch (_: Exception) {}
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
         }
-        val transportRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        transportRow.addView(mkSmallBtn("Previous") {
-            if (currentQueue.isNotEmpty()) { currentIdx = (currentIdx - 1 + currentQueue.size) % currentQueue.size; startCurrentItem() }
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        transportRow.addView(mkSmallBtn("Rewind") {
-            try { activeMp?.let { it.seekTo(maxOf(0, it.currentPosition - 10000)) } } catch (_: Exception) {}
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        transportRow.addView(playPauseBtn, LinearLayout.LayoutParams(0, dp(34), 1f))
-        transportRow.addView(mkSmallBtn("Forward") {
-            try { activeMp?.let { it.seekTo(minOf(it.duration, it.currentPosition + 10000)) } } catch (_: Exception) {}
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        transportRow.addView(mkSmallBtn("Next") {
-            if (currentQueue.isNotEmpty()) { currentIdx = (currentIdx + 1) % currentQueue.size; startCurrentItem() }
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        bottomGroup.addView(transportRow, LinearLayout.LayoutParams(-1, -2))
-
-        val mediaContainer = FrameLayout(activity).apply {
-            setBackgroundColor(Color.BLACK)
-            addView(surfaceView, FrameLayout.LayoutParams(-1, -1))
-            addView(webView, FrameLayout.LayoutParams(-1, -1))
-        }
-        root.addView(topGroup, RelativeLayout.LayoutParams(-1, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_TOP) })
-        root.addView(bottomGroup, RelativeLayout.LayoutParams(-1, -2).apply { addRule(RelativeLayout.ALIGN_PARENT_BOTTOM) })
-        root.addView(mediaContainer, RelativeLayout.LayoutParams(-1, -1).apply {
-            addRule(RelativeLayout.BELOW, topGroup.id)
-            addRule(RelativeLayout.ABOVE, bottomGroup.id)
-        })
-
-        var surfaceHolderRef: SurfaceHolder? = null
-        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                surfaceHolderRef = holder
-                if (currentMode == "video") try { activeMp?.setDisplay(holder) } catch (_: Exception) {}
-            }
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, hgt: Int) {}
-            override fun surfaceDestroyed(h: SurfaceHolder) { surfaceHolderRef = null }
-        })
-
-        fun fmt(ms: Int): String {
-            val s = maxOf(0, ms / 1000)
-            return String.format("%02d:%02d", s / 60, s % 60)
-        }
-
-        startCurrentItem = {
-            val rawItem = currentQueue.getOrNull(currentIdx)
-            if (rawItem != null) {
-                titleTv.text = "Loading: ${rawItem.title}"
-                try { activeMp?.stop(); activeMp?.release() } catch (_: Exception) {}
-                activeMp = null
-                resolveLinkAsync(rawItem.url, currentMode, currentQuality) { resolved ->
-                    if (!isOnlineStreamActive) return@resolveLinkAsync
-                    currentQueue[currentIdx] = resolved
-                    titleTv.text = resolved.title
-                    val streamUrl = if (currentMode == "audio") (resolved.directAudioUrl ?: resolved.directVideoUrl)
-                    else (resolved.directVideoUrl ?: resolved.directAudioUrl)
-                    if (!streamUrl.isNullOrEmpty()) {
-                        webView.visibility = View.GONE
-                        surfaceView.visibility = if (currentMode == "video") View.VISIBLE else View.GONE
-                        try {
-                            val mp = MediaPlayer().apply {
-                                setAudioAttributes(
-                                    AudioAttributes.Builder()
-                                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                                        .build()
-                                )
-                                setDataSource(streamUrl)
-                                if (currentMode == "video" && surfaceHolderRef != null) setDisplay(surfaceHolderRef)
-                                setOnPreparedListener { m ->
-                                    m.start()
-                                    this@OnlineStreamManager.isPlaying = true
-                                    playPauseBtn.text = "Pause"
-                                    seekBar.max = maxOf(1, m.duration)
-                                    endTv.text = fmt(m.duration)
-                                    try { m.playbackParams = PlaybackParams().setSpeed(currentSpeed).setPitch(currentPitch) } catch (_: Exception) {}
-                                }
-                                setOnCompletionListener {
-                                    this@OnlineStreamManager.isPlaying = false
-                                    if (isRepeat) { it.seekTo(0); it.start(); this@OnlineStreamManager.isPlaying = true }
-                                    else if (isAutoPlay && currentQueue.size > 1) {
-                                        currentIdx = (currentIdx + 1) % currentQueue.size
-                                        startCurrentItem()
-                                    } else {
-                                        playPauseBtn.text = "Play"
-                                    }
-                                }
-                                setOnErrorListener { _, _, _ ->
-                                    surfaceView.visibility = View.GONE
-                                    webView.visibility = View.VISIBLE
-                                    webView.loadUrl(resolved.url)
-                                    true
-                                }
-                                prepareAsync()
-                            }
-                            activeMp = mp
-                        } catch (_: Exception) {
-                            surfaceView.visibility = View.GONE
-                            webView.visibility = View.VISIBLE
-                            webView.loadUrl(resolved.url)
-                        }
-                    } else {
-                        surfaceView.visibility = View.GONE
-                        webView.visibility = View.VISIBLE
-                        webView.loadUrl(resolved.url)
-                    }
-                }
-            }
-        }
-
-        progressTickRunnable = object : Runnable {
-            override fun run() {
-                if (!isOnlineStreamActive) return
-                try {
-                    activeMp?.let { m ->
-                        if (m.isPlaying) {
-                            val p = m.currentPosition
-                            seekBar.progress = p
-                            startTv.text = fmt(p)
-                        }
-                    }
-                } catch (_: Exception) {}
-                mainHandler.postDelayed(this, 500)
-            }
-        }
-        mainHandler.postDelayed(progressTickRunnable!!, 500)
-
-        d.setOnDismissListener {
-            if (!isBgPlay) stopOnlinePlayback()
-        }
-        d.setContentView(root)
-        d.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.BLACK))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-        }
-        d.show()
-        startCurrentItem()
+        root.addView(tvS); root.addView(sbS); root.addView(tvP); root.addView(sbP)
+        val dlg = AlertDialog.Builder(activity).setTitle("Speed & Pitch").setView(root)
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Reset") { _, _ -> curSpeed = 1f; curPitch = 1f; applySpeedPitch() }
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
     }
 
-    fun stopOnlinePlayback() {
+    private fun applySpeedPitch() {
+        pSpeedBtn?.text = String.format(Locale.US, "%.2fx", curSpeed)
+        if (!useWeb && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching { mp?.playbackParams = PlaybackParams().setSpeed(curSpeed).setPitch(curPitch) }
+        } else if (useWeb) {
+            webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v){v.playbackRate=$curSpeed;v.preservesPitch=true;}", null)
+        }
+    }
+
+    private fun toggleOnlineBookmark() {
+        val r = currentResolved ?: return
+        if (!bmRecording) {
+            bmRecording = true
+            bmStartMs = currentPosMs.toLong()
+            pBmBtn?.text = "Stop BM"
+            player.safeSpeak("Bookmark started")
+        } else {
+            bmRecording = false
+            pBmBtn?.text = "Bookmark"
+            val endMs = currentPosMs.toLong().coerceAtLeast(bmStartMs + 500L)
+            config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, "")
+            player.safeSpeak("Bookmark saved")
+        }
+    }
+
+    fun togglePlayPause() {
+        if (useWeb) {
+            if (isPlaying) {
+                webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.pause();", null)
+                isPlaying = false
+            } else {
+                webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.play();", null)
+                isPlaying = true
+            }
+        } else {
+            mp?.let {
+                if (isPlaying) { it.pause(); isPlaying = false }
+                else { it.start(); isPlaying = true }
+            }
+        }
+        pPlayBtn?.text = if (isPlaying) "Pause" else "Play"
+        updateMiniPlayerUi()
+    }
+
+    fun seekBy(deltaMs: Int) {
+        if (!useWeb && mp != null) {
+            val target = (currentPosMs + deltaMs).coerceIn(0, max(1, totalDurMs))
+            runCatching { mp?.seekTo(target) }
+            currentPosMs = target
+        }
+    }
+
+    fun playNext() {
+        if (queue.isEmpty()) return
+        queueIdx = (queueIdx + 1) % queue.size
+        val next = queue[queueIdx]
+        startStream(next.url, isVideoMode, currentQuality)
+    }
+
+    fun playPrev() {
+        if (queue.isEmpty()) return
+        if (currentPosMs > 3000) {
+            runCatching { mp?.seekTo(0) }
+            return
+        }
+        queueIdx = if (queueIdx - 1 < 0) queue.lastIndex else queueIdx - 1
+        val prev = queue[queueIdx]
+        startStream(prev.url, isVideoMode, currentQuality)
+    }
+
+    fun closeOnlinePlayer() {
         isOnlineStreamActive = false
         isPlaying = false
-        progressTickRunnable?.let { mainHandler.removeCallbacks(it) }
-        progressTickRunnable = null
-        try { activeMp?.stop(); activeMp?.release() } catch (_: Exception) {}
-        activeMp = null
-        try { activeWebView?.destroy() } catch (_: Exception) {}
-        activeWebView = null
-        activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        handler.removeCallbacks(progressTicker)
+        runCatching { mp?.stop(); mp?.release() }; mp = null
+        runCatching { webPlayer?.destroy() }; webPlayer = null
+        runCatching { wakeLock?.release() }; wakeLock = null
+        dsp.detachOnlineStream()
+        playerDlg?.dismiss()
+        playerDlg = null
+        updateMiniPlayerUi()
+    }
+
+    fun dispatchOnlineStreamMediaKey(keyCode: Int): Boolean {
+        if (!isOnlineStreamActive) return false
+        return when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> { togglePlayPause(); true }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { if (!isPlaying) togglePlayPause(); true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (isPlaying) togglePlayPause(); true }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> { playNext(); true }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> { playPrev(); true }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> { seekBy(10000); true }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> { seekBy(-10000); true }
+            KeyEvent.KEYCODE_MEDIA_STOP -> { closeOnlinePlayer(); true }
+            else -> false
+        }
+    }
+
+    private fun updateMiniPlayerUi() {
+        if (isOnlineStreamActive && currentResolved != null) {
+            miniPlayerBox?.visibility = View.VISIBLE
+            miniTitleTv?.text = currentResolved!!.title
+            miniPlayBtn?.text = if (isPlaying) "Pause" else "Play"
+        } else {
+            miniPlayerBox?.visibility = View.GONE
+        }
     }
 }

@@ -1,15 +1,14 @@
 package com.mindtechofficialworld.advancemediaplayer
 
+import android.app.Activity
 import android.app.AlertDialog
-import android.app.Dialog
+import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -18,14 +17,11 @@ import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
-import android.net.ConnectivityManager
-import android.os.Build
+import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -35,1497 +31,1510 @@ import android.text.TextWatcher
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
-import android.view.WindowManager
-import android.widget.*
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Spinner
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
-import kotlin.math.max
+import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.sqrt
 
-data class AiProvider(
+data class AiProviderDef(
     val id: String,
     val name: String,
-    val kind: String,
-    val base: String,
+    val kind: String, // "gemini" | "openai"
+    val baseUrl: String,
     val hint: String,
     val defaultModels: List<String>
 )
 
-data class ChatAttachment(
-    val name: String,
-    val path: String? = null,
-    val rawBytes: ByteArray? = null,
-    val mime: String,
-    val kind: String,
-    val size: Long,
-    var b64: String? = null,
-    var fileUri: String? = null
-)
-
-data class ChatMsg(
-    val role: String,
+data class AiChatMessage(
+    val role: String, // "user" | "assistant"
     var text: String,
-    val ai: String = "",
-    val model: String = "",
-    val elapsed: String = "",
-    val att: String = "",
-    var fb: String = "",
-    var skip: Boolean = false
+    val providerInfo: String = "",
+    val attachments: List<String> = emptyList()
 )
 
-interface AssistantPlayerBridge {
-    fun executeAction(action: String, params: JSONObject): Pair<Boolean, String?>
-    fun getStatusSnapshot(): String
-}
+data class PendingMediaChoice(
+    val displayName: String,
+    val filePath: String
+)
 
 class AiAssistantManager(
-    private val activity: MainActivity,
+    private val activity: Activity,
     private val config: ConfigManager,
-    private val onlineStream: OnlineStreamManager,
-    private val bridge: AssistantPlayerBridge
+    private val player: PlayerController,
+    private val dsp: EqualizerDspEngine,
+    private val dialogs: DialogsManager,
+    private val onlineStream: OnlineStreamManager
 ) {
-    private val sp = activity.getSharedPreferences("AiAssistantToolPrefs", Context.MODE_PRIVATE)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val density = activity.resources.displayMetrics.density
-    private fun dp(n: Int) = (n * density + 0.5f).toInt()
-    private fun lp(w: Int, h: Int, wt: Float? = null): LinearLayout.LayoutParams =
-        if (wt != null) LinearLayout.LayoutParams(w, h, wt) else LinearLayout.LayoutParams(w, h)
+    val sp = activity.getSharedPreferences("AiAssistantToolPrefs", Context.MODE_PRIVATE)
+    private val handler = Handler(Looper.getMainLooper())
+    private val executor = Executors.newCachedThreadPool()
+    private val audioManager = activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
-    private val providers = listOf(
-        AiProvider("gemini", "Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta",
+    // Bridges to MainActivity
+    var onOpenTab: ((String) -> Unit)? = null
+    var onOpenSettingsSection: ((String) -> Unit)? = null
+    var onOpenFolderByName: ((String) -> Boolean)? = null
+    var onPlayMediaByName: ((String, String) -> String)? = null
+    var onPlayPendingChoice: ((Int) -> String)? = null
+    var onClosePlayer: (() -> Unit)? = null
+    var onPlayLastTrack: (() -> String)? = null
+    var onToggleFavorite: (() -> String)? = null
+    var onClickFocused: (() -> Boolean)? = null
+    var onClickButtonByName: ((String) -> Boolean)? = null
+    var onOpenBookmarks: (() -> Unit)? = null
+    var onOpenPlaylists: (() -> Unit)? = null
+    var onOpenFavorites: (() -> Unit)? = null
+    var onUpdateBgLivePref: ((Boolean) -> Unit)? = null
+
+    val pendingMediaChoices = mutableListOf<PendingMediaChoice>()
+
+    // Providers
+    val providers = listOf(
+        AiProviderDef(
+            "gemini", "Google Gemini", "gemini",
+            "https://generativelanguage.googleapis.com/v1beta",
             "Free key: aistudio.google.com/apikey",
-            listOf("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash")),
-        AiProvider("groq", "Groq", "openai", "https://api.groq.com/openai/v1",
+            listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+        ),
+        AiProviderDef(
+            "groq", "Groq", "openai",
+            "https://api.groq.com/openai/v1",
             "Free key: console.groq.com/keys",
-            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b")),
-        AiProvider("openrouter", "OpenRouter", "openai", "https://openrouter.ai/api/v1",
+            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b")
+        ),
+        AiProviderDef(
+            "openrouter", "OpenRouter", "openai",
+            "https://openrouter.ai/api/v1",
             "Free key: openrouter.ai/keys. Free models end with :free",
-            listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free")),
-        AiProvider("openai", "OpenAI (ChatGPT)", "openai", "https://api.openai.com/v1",
+            listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free", "deepseek/deepseek-r1-0528:free")
+        ),
+        AiProviderDef(
+            "openai", "OpenAI (ChatGPT)", "openai",
+            "https://api.openai.com/v1",
             "Usually paid: platform.openai.com/api-keys",
-            listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o")),
-        AiProvider("xai", "xAI Grok", "openai", "https://api.x.ai/v1",
+            listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o")
+        ),
+        AiProviderDef(
+            "xai", "xAI Grok", "openai",
+            "https://api.x.ai/v1",
             "Paid only: console.x.ai",
-            listOf("grok-3-mini", "grok-3"))
+            listOf("grok-3-mini", "grok-3")
+        )
     )
 
-    private val starterPool = listOf(
-        "Suggest video ideas for my YouTube channel",
-        "Share latest TalkBack screen reader news",
-        "Tell me about recent AI tools and updates",
-        "Give me 5 useful Android accessibility tips",
-        "Write a short catchy title for my next tech video",
-        "Explain how AI assistants work in simple words",
-        "Share 5 productivity tips for daily smartphone use",
-        "Suggest trending technology topics for content creators",
-        "Write a polite email to request app feedback",
-        "Give me 5 quick tips to save phone battery",
-        "Tell me an interesting science fact today",
-        "Help me plan a 5-minute app review script",
-        "Write a short Hindi shayari about technology and dreams",
-        "How can I improve audio recording quality on my phone?",
-        "Write a welcoming intro script for a YouTube video"
+    private val starterPromptsPool = listOf(
+        "What can you do for me?",
+        "Play my favorite songs",
+        "Set a sleep timer for 30 minutes",
+        "Summarize the current track",
+        "Explain how Equalizer presets work",
+        "Create a new workout playlist",
+        "Forward 2 minutes in current track",
+        "Turn on background play"
     )
 
-    private val languages = listOf(
-        "auto" to "Auto (detect from your message)",
-        "en" to "English", "hi" to "Hindi", "ur" to "Urdu", "ne" to "Nepali",
-        "bn" to "Bengali", "pa" to "Punjabi", "gu" to "Gujarati", "mr" to "Marathi",
-        "ta" to "Tamil", "te" to "Telugu", "kn" to "Kannada", "ml" to "Malayalam",
-        "ar" to "Arabic", "fa" to "Persian", "tr" to "Turkish", "es" to "Spanish",
-        "fr" to "French", "de" to "German", "it" to "Italian", "pt" to "Portuguese",
-        "ru" to "Russian", "zh" to "Chinese (Simplified)", "ja" to "Japanese", "ko" to "Korean"
-    )
+    private val chatMessages = mutableListOf<AiChatMessage>()
+    private val pendingAttachments = mutableListOf<File>()
+    private val uploadedFileCache = mutableMapOf<String, Pair<String, Long>>() // path -> (uri, ts)
+    private val providerCooldownUntil = mutableMapOf<String, Long>()
 
-    fun getRawKey(pid: String): String = (sp.getString("key_$pid", "") ?: "").trim()
-    fun isKeyDisabled(pid: String): Boolean = sp.getBoolean("key_disabled_$pid", false)
-    fun setKeyDisabled(pid: String, dis: Boolean) { sp.edit().putBoolean("key_disabled_$pid", dis).apply() }
-    fun getKey(pid: String): String = if (isKeyDisabled(pid)) "" else getRawKey(pid)
-    fun setKey(pid: String, key: String) { sp.edit().putString("key_$pid", key.trim()).putBoolean("key_disabled_$pid", false).apply() }
-    fun removeKey(pid: String) { sp.edit().remove("key_$pid").remove("key_disabled_$pid").apply() }
-    fun anyKey(): Boolean = providers.any { getKey(it.id).isNotEmpty() }
+    // UI Refs
+    private var aiDlg: AlertDialog? = null
+    private var chatContainer: LinearLayout? = null
+    private var chatScroll: ScrollView? = null
+    private var inputEt: EditText? = null
+    private var sendBtn: Button? = null
+    private var stopBtn: Button? = null
+    private var isBusy = false
 
-    fun getModels(pid: String): List<String> {
-        val saved = sp.getString("models_$pid", "") ?: ""
-        val list = saved.lines().map { it.trim() }.filter { it.isNotEmpty() }
-        return list.ifEmpty { providers.find { it.id == pid }?.defaultModels ?: emptyList() }
+    // Live Mode State
+    @Volatile
+    var isLiveModeActive = false
+        private set
+    @Volatile
+    private var liveGen = 0
+    @Volatile
+    private var liveMicMuted = false
+    @Volatile
+    private var liveIsSpeaking = false
+    private var liveDlg: AlertDialog? = null
+    private var liveStatusTv: TextView? = null
+    private var liveSpeechRecognizer: SpeechRecognizer? = null
+    private var oneShotRecognizer: SpeechRecognizer? = null
+    private var bargeThread: Thread? = null
+
+    // TTS
+    private var ttsObj: TextToSpeech? = null
+    private var ttsReady = false
+    private var currentTtsProfile = "cmd"
+
+    // Commands cache
+    private var cachedCommandsMap: Map<String, List<String>>? = null
+
+    init {
+        initTts("SYSTEM_DEFAULT")
     }
-    fun setModels(pid: String, list: List<String>) { sp.edit().putString("models_$pid", list.joinToString("\n")).apply() }
-    fun getPrefModel(pid: String): String {
-        val ms = getModels(pid)
-        val pref = sp.getString("pref_$pid", "") ?: ""
-        return if (ms.contains(pref)) pref else (ms.firstOrNull() ?: "")
+
+    private fun initTts(enginePkg: String) {
+        runCatching { ttsObj?.stop(); ttsObj?.shutdown() }
+        val listener = TextToSpeech.OnInitListener { status ->
+            ttsReady = (status == TextToSpeech.SUCCESS)
+        }
+        ttsObj = if (enginePkg == "SYSTEM_DEFAULT" || enginePkg.isEmpty()) {
+            TextToSpeech(activity, listener)
+        } else {
+            TextToSpeech(activity, listener, enginePkg)
+        }
     }
-    fun setPrefModel(pid: String, m: String) { sp.edit().putString("pref_$pid", m).apply() }
 
-    fun getEmojiMode(): String = sp.getString("ai_emoji_mode", "default") ?: "default"
-    fun setEmojiMode(v: String) { sp.edit().putString("ai_emoji_mode", v).apply() }
-    fun getToneMode(): String = sp.getString("ai_tone_mode", "default") ?: "default"
-    fun setToneMode(v: String) { sp.edit().putString("ai_tone_mode", v).apply() }
-    fun getCustomInstruction(): String = (sp.getString("ai_custom_instruction", "") ?: "").trim()
-    fun setCustomInstruction(v: String) { sp.edit().putString("ai_custom_instruction", v.trim()).apply() }
-    fun isPersonalAssistantEnabled(): Boolean = sp.getBoolean("ai_personal_assistant_enabled", true)
-    fun setPersonalAssistantEnabled(v: Boolean) { sp.edit().putBoolean("ai_personal_assistant_enabled", v).apply() }
-    fun isBgLiveConversationEnabled(): Boolean = sp.getBoolean("ai_bg_live_conversation", false)
-    fun setBgLiveConversationEnabled(v: Boolean) { sp.edit().putBoolean("ai_bg_live_conversation", v).apply() }
-    fun isTtsReadEmojiEnabled(): Boolean = sp.getBoolean("tts_read_emoji", false)
-    fun setTtsReadEmojiEnabled(v: Boolean) { sp.edit().putBoolean("tts_read_emoji", v).apply() }
-    fun isAutoReadEnabled(): Boolean = sp.getBoolean("tts_auto", false)
-    fun setAutoReadEnabled(v: Boolean) { sp.edit().putBoolean("tts_auto", v).apply() }
-    fun getLangCode(): String = sp.getString("lang_code", "auto") ?: "auto"
-    fun setLangCode(v: String) { sp.edit().putString("lang_code", v).apply() }
+    fun speak(text: String, profile: String = "cmd", onDone: (() -> Unit)? = null) {
+        val clean = cleanForSpeech(text, sp.getBoolean("tts_read_emoji", false))
+        if (clean.isBlank()) {
+            onDone?.invoke()
+            return
+        }
+        currentTtsProfile = profile
+        if (!ttsReady || ttsObj == null) {
+            onDone?.invoke()
+            return
+        }
+        val spd = sp.getInt("tts_prof_${profile}_speed", 100) / 100f
+        val ptc = sp.getInt("tts_prof_${profile}_pitch", 100) / 100f
+        val ch = sp.getString("tts_prof_${profile}_channel", "media") ?: "media"
+        val streamType = when (ch) {
+            "ringtone" -> AudioManager.STREAM_RING
+            "accessibility" -> 10
+            "alarm" -> AudioManager.STREAM_ALARM
+            else -> AudioManager.STREAM_MUSIC
+        }
 
-    fun loadCustomCommands(): MutableList<String> {
-        val out = mutableListOf<String>()
-        val raw = sp.getString("ai_custom_commands_json", "") ?: ""
-        if (raw.isNotEmpty()) {
-            try {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i, "").trim()
-                    if (s.isNotEmpty()) out.add(s)
+        ttsObj?.setSpeechRate(spd.coerceIn(0.5f, 2.0f))
+        ttsObj?.setPitch(ptc.coerceIn(0.5f, 2.0f))
+
+        val langCode = sp.getString("lang_code", "auto") ?: "auto"
+        if (langCode != "auto") {
+            runCatching { ttsObj?.language = Locale.forLanguageTag(langCode) }
+        }
+
+        val chunks = splitSpeechChunks(clean, 600)
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, streamType)
+        }
+        chunks.forEachIndexed { idx, chunk ->
+            val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            ttsObj?.speak(chunk, mode, params, "amp_tts_$idx")
+        }
+
+        if (onDone != null) {
+            val poll = object : Runnable {
+                override fun run() {
+                    if (ttsObj?.isSpeaking == true) {
+                        handler.postDelayed(this, if (profile == "live") 130L else 300L)
+                    } else {
+                        onDone()
+                    }
                 }
-            } catch (_: Exception) {}
+            }
+            handler.postDelayed(poll, 250L)
+        }
+    }
+
+    fun stopSpeaking() {
+        runCatching { ttsObj?.stop() }
+        liveIsSpeaking = false
+    }
+
+    private fun cleanForSpeech(raw: String, readEmoji: Boolean): String {
+        var s = raw
+            .replace(Regex("\\[\\[PLAYER_CMD\\]\\].*?\\[\\[/PLAYER_CMD\\]\\]", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("\\[\\[MEDIA_CMD\\]\\].*?\\[\\[/MEDIA_CMD\\]\\]", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("<think>.*?</think>", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("[*_`#>]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (!readEmoji) {
+            s = s.replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF]+"), "").trim()
+        }
+        return s
+    }
+
+    private fun splitSpeechChunks(text: String, maxChars: Int): List<String> {
+        if (text.length <= maxChars) return listOf(text)
+        val out = mutableListOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            val end = (idx + maxChars).coerceAtMost(text.length)
+            out.add(text.substring(idx, end))
+            idx = end
         }
         return out
     }
-    fun saveCustomCommands(list: List<String>) {
-        val arr = JSONArray()
-        for (s in list) if (s.trim().isNotEmpty()) arr.put(s.trim())
-        sp.edit().putString("ai_custom_commands_json", arr.toString()).apply()
-    }
 
-    private var commandsMap: Map<String, List<String>>? = null
-    private fun getCommandsMap(): Map<String, List<String>> {
-        commandsMap?.let { return it }
-        val map = mutableMapOf<String, List<String>>()
-        try {
+    // --- Commands.txt & Local Personal Command Engine ---
+    fun getCommandsMap(): Map<String, List<String>> {
+        cachedCommandsMap?.let { return it }
+        val map = mutableMapOf<String, MutableList<String>>()
+        runCatching {
             activity.assets.open("commands.txt").bufferedReader().useLines { lines ->
                 lines.forEach { raw ->
-                    val ln = raw.trim()
-                    if (ln.isNotEmpty() && !ln.startsWith("#")) {
-                        val parts = ln.split("|", limit = 2)
-                        if (parts.size == 2) {
-                            map[parts[0].trim()] = parts[1].split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                    val line = raw.trim()
+                    if (line.isNotEmpty() && !line.startsWith("#")) {
+                        val pipe = line.indexOf('|')
+                        if (pipe > 0) {
+                            val key = line.substring(0, pipe).trim()
+                            val phrases = line.substring(pipe + 1).split(",")
+                                .map { it.trim().lowercase() }
+                                .filter { it.isNotEmpty() }
+                            if (phrases.isNotEmpty()) map[key] = phrases.toMutableList()
                         }
                     }
                 }
             }
-        } catch (_: Exception) {}
-        commandsMap = map
+        }
+        if (map.isEmpty()) {
+            map["play"] = mutableListOf("play", "resume", "प्ले", "चलाओ")
+            map["pause"] = mutableListOf("pause", "stop", "पॉज़", "रोको")
+            map["next"] = mutableListOf("next", "अगला")
+            map["previous"] = mutableListOf("previous", "prev", "पिछला")
+            map["rewind"] = mutableListOf("rewind", "पीछे")
+            map["forward"] = mutableListOf("forward", "आगे")
+            map["end_live"] = mutableListOf("live end", "end live", "stop live", "लाइव बंद")
+            map["delete_refuse"] = mutableListOf("delete", "डिलीट", "मिटाओ")
+        }
+        cachedCommandsMap = map
         return map
     }
 
-    private fun matchCmd(low: String, key: String): Boolean {
-        val list = getCommandsMap()[key] ?: return false
-        return list.any { low == it || low.contains(it) }
+    private fun normalizeHindiDigits(s: String): String {
+        val map = mapOf('०' to '0', '१' to '1', '२' to '2', '३' to '3', '४' to '4', '५' to '5', '६' to '6', '७' to '7', '८' to '8', '९' to '9')
+        val sb = StringBuilder()
+        for (c in s) sb.append(map[c] ?: c)
+        return sb.toString()
     }
 
-    private fun isEndLiveRequest(low: String): Boolean {
-        if (matchCmd(low, "end_live")) return true
-        val hasLive = listOf("live", "लाइव", "लाइफ", "लाईव", "लाइभ").any { low.contains(it) }
-        if (hasLive) {
-            val stops = listOf("stop", "end", "close", "exit", "off", "band", "khatam", "rok",
-                "बंद", "बन्द", "स्टॉप", "स्टोप", "खत्म", "खतम", "रोक", "ऑफ", "एंड", "समाप्त")
-            if (stops.any { low.contains(it) }) return true
+    fun parseDurationSec(rawInput: String): Int {
+        val s = normalizeHindiDigits(rawInput.lowercase())
+        if (s.contains("आधा घंट") || s.contains("आधे घंट") || s.contains("half hour")) return 1800
+        if (s.contains("डेढ़ घंट") || s.contains("dedh ghant")) return 5400
+        if (s.contains("ढाई घंट") || s.contains("dhai ghant")) return 9000
+
+        val wordNums = mapOf(
+            "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पांच" to 5, "पाँच" to 5,
+            "छह" to 6, "सात" to 7, "आठ" to 8, "नौ" to 9, "दस" to 10,
+            "पंद्रह" to 15, "बीस" to 20, "तीस" to 30, "पैंतालीस" to 45, "साठ" to 60,
+            "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+            "ten" to 10, "fifteen" to 15, "twenty" to 20, "thirty" to 30, "forty five" to 45, "sixty" to 60,
+            "ek" to 1, "do" to 2, "teen" to 3, "char" to 4, "paanch" to 5, "das" to 10, "bees" to 20, "tees" to 30
+        )
+        var text = s
+        for ((w, n) in wordNums) {
+            text = text.replace(w, " $n ")
         }
-        return false
+
+        var totalSec = 0
+        val hrRegex = Regex("(\\d+)\\s*(?:hours?|hrs?|h|घंटा|घंटे|घंटों|ghanta|ghante)")
+        val minRegex = Regex("(\\d+)\\s*(?:minutes?|mins?|m|मिनट|मिनेट|minat)")
+        val secRegex = Regex("(\\d+)\\s*(?:seconds?|secs?|s|सेकंड|सेकण्ड|sekand)")
+
+        hrRegex.findAll(text).forEach { totalSec += (it.groupValues[1].toIntOrNull() ?: 0) * 3600 }
+        minRegex.findAll(text).forEach { totalSec += (it.groupValues[1].toIntOrNull() ?: 0) * 60 }
+        secRegex.findAll(text).forEach { totalSec += (it.groupValues[1].toIntOrNull() ?: 0) }
+        return totalSec
     }
 
-    private fun isDeleteRequest(low: String): Boolean {
-        return matchCmd(low, "delete_refuse") && !low.contains("favorite") && !low.contains("recent")
-    }
-
-    private var ttsObj: TextToSpeech? = null
-    private var ttsReady = false
-    private var ttsLoadedEngine: String? = null
-    private var speechGen = 0
-    private var speechDoneCb: (() -> Unit)? = null
-    private var activePlayBtn: Button? = null
-
-    private fun ensureTts(cb: (Boolean) -> Unit) {
-        val want = sp.getString("tts_engine", "com.google.android.tts") ?: "com.google.android.tts"
-        if (ttsObj != null && ttsReady && ttsLoadedEngine == want) { cb(true); return }
-        shutdownTts()
-        var called = false
-        val listener = TextToSpeech.OnInitListener { status ->
-            if (called) return@OnInitListener
-            called = true
-            ttsReady = (status == TextToSpeech.SUCCESS)
-            if (ttsReady) ttsLoadedEngine = want
-            mainHandler.post { cb(ttsReady) }
-        }
-        ttsObj = try { TextToSpeech(activity, listener, want) } catch (_: Exception) { TextToSpeech(activity, listener) }
-    }
-
-    fun shutdownTts() {
-        speechGen++
-        speechDoneCb = null
-        try { ttsObj?.stop(); ttsObj?.shutdown() } catch (_: Exception) {}
-        ttsObj = null; ttsReady = false; ttsLoadedEngine = null
-    }
-
-    fun resetSpeaking() {
-        speechGen++
-        speechDoneCb = null
-        try { ttsObj?.stop() } catch (_: Exception) {}
-        activePlayBtn?.let { it.text = "Play"; it.contentDescription = "Play this message" }
-        activePlayBtn = null
-    }
-
-    private fun cleanForSpeech(text: String): String {
-        var s = text.replace("**", "").replace("`", "").replace(Regex("^#+\\s*", RegexOption.MULTILINE), "")
-        if (!isTtsReadEmojiEnabled()) {
-            s = s.replace(Regex("[\\uD83C-\\uDBFF\\uDC00-\\uDFFF]+"), " ")
-        }
-        return s.trim()
-    }
-
-    fun ttsSpeak(text: String, btn: Button? = null, onDone: (() -> Unit)? = null) {
-        val clean = cleanForSpeech(text)
-        if (clean.isEmpty()) { onDone?.invoke(); return }
-        ensureTts { ok ->
-            if (!ok) { onDone?.invoke(); return@ensureTts }
-            if (activePlayBtn != null && activePlayBtn != btn) resetSpeaking()
-            speechGen++
-            val myGen = speechGen
-            speechDoneCb = onDone
-            activePlayBtn = btn
-            btn?.let { it.text = "Pause"; it.contentDescription = "Pause this message" }
-            try {
-                ttsObj?.stop()
-                ttsObj?.setSpeechRate(sp.getInt("tts_speed", 100) / 100f)
-                ttsObj?.setPitch(sp.getInt("tts_pitch", 100) / 100f)
-                val code = getLangCode()
-                val loc = when {
-                    code != "auto" -> Locale(code)
-                    clean.any { it in '\u0900'..'\u097F' } -> Locale("hi", "IN")
-                    else -> Locale.getDefault()
-                }
-                ttsObj?.language = loc
-                val b = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, sp.getInt("tts_volume", 100) / 100f) }
-                val chunks = clean.chunked(650)
-                chunks.forEachIndexed { idx, ch ->
-                    val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-                    ttsObj?.speak(ch, mode, b, "ai_${myGen}_$idx")
-                }
-            } catch (_: Exception) {}
-
-            val startUp = SystemClock.uptimeMillis()
-            var seenSpeaking = false
-            var silentTicks = 0
-            val poll = object : Runnable {
-                override fun run() {
-                    if (myGen != speechGen) return
-                    val speaking = try { ttsObj?.isSpeaking == true } catch (_: Exception) { false }
-                    if (speaking) {
-                        seenSpeaking = true; silentTicks = 0
-                        mainHandler.postDelayed(this, 350)
-                    } else if (!seenSpeaking && (SystemClock.uptimeMillis() - startUp) < 4000) {
-                        mainHandler.postDelayed(this, 350)
-                    } else {
-                        silentTicks++
-                        if (silentTicks >= 3 || !seenSpeaking) {
-                            activePlayBtn?.let { it.text = "Play"; it.contentDescription = "Play this message" }
-                            activePlayBtn = null
-                            val cb = speechDoneCb
-                            speechDoneCb = null
-                            cb?.invoke()
-                        } else {
-                            mainHandler.postDelayed(this, 350)
-                        }
-                    }
-                }
-            }
-            mainHandler.postDelayed(poll, 450)
-        }
-    }
-
-    private fun playToneBurst(toneType: Int, durMs: Int, volPct: Int) {
-        try {
-            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, volPct)
-            tg.startTone(toneType, durMs)
-            mainHandler.postDelayed({ try { tg.stopTone(); tg.release() } catch (_: Exception) {} }, (durMs + 120).toLong())
-        } catch (_: Exception) {}
-    }
-
-    private fun playSoundCue(kind: String) {
-        mainHandler.post {
-            when (kind) {
-                "live_open" -> {
-                    playToneBurst(ToneGenerator.TONE_PROP_ACK, 160, 100)
-                    mainHandler.postDelayed({ playToneBurst(ToneGenerator.TONE_PROP_BEEP, 220, 100) }, 180)
-                }
-                "live_close" -> {
-                    playToneBurst(ToneGenerator.TONE_PROP_NACK, 220, 100)
-                    mainHandler.postDelayed({ playToneBurst(ToneGenerator.TONE_SUP_PIP, 170, 98) }, 190)
-                }
-                "mic_on" -> playToneBurst(ToneGenerator.TONE_SUP_PIP, 95, 72)
-                "mic_off" -> playToneBurst(ToneGenerator.TONE_PROP_NACK, 95, 68)
-                "speech_sent" -> playToneBurst(ToneGenerator.TONE_PROP_ACK, 90, 82)
+    fun tryAnswerApiCreditQuestion(q: String): String? {
+        val low = q.lowercase()
+        val asksCredit = low.contains("credit") || low.contains("token") || low.contains("api usage") ||
+            low.contains("api status") || low.contains("क्रेडिट") || low.contains("टोकन")
+        if (!asksCredit) return null
+        val sb = StringBuilder("API Usage Status:\n")
+        var anyKey = false
+        for (p in providers) {
+            val k = sp.getString("key_${p.id}", "") ?: ""
+            if (k.isNotEmpty()) {
+                anyKey = true
+                val reqs = sp.getInt("ai_total_req_${p.id}", 0)
+                val toks = sp.getLong("ai_total_tok_${p.id}", 0L)
+                sb.append("${p.name}: $reqs requests, $toks tokens\n")
             }
         }
+        return if (anyKey) sb.toString().trim() else "No API keys configured."
     }
 
-    private fun vibrateMs(ms: Long) {
-        try {
-            val vib = activity.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
-            if (Build.VERSION.SDK_INT >= 26) vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
-            else @Suppress("DEPRECATION") vib.vibrate(ms)
-        } catch (_: Exception) {}
-    }
+    fun tryExecuteLocalPersonalCommand(rawInput: String, allowButtonMatch: Boolean = true): String? {
+        val cmdMap = getCommandsMap()
+        val low = normalizeHindiDigits(rawInput.lowercase().trim())
+        if (low.isEmpty()) return null
 
-    private fun isOnline(): Boolean {
-        return try {
-            val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            @Suppress("DEPRECATION")
-            cm.activeNetworkInfo?.isConnected == true
-        } catch (_: Exception) { true }
-    }
+        // Capability guard
+        if (low.contains("सकते हो") || low.contains("can you ") || low.contains("kya tum ")) return null
 
-    @Volatile var isLiveModeActive = false
-    private var liveMicEnabled = true
-    private var liveTurnBusy = false
-    private var liveIsSpeaking = false
-    private var liveSessionGen = 0
-    private var liveListenGen = 0
-    @Volatile private var liveBargeGen = 0
-    private var liveRecognizer: SpeechRecognizer? = null
-    private var oneShotRecognizer: SpeechRecognizer? = null
-    private var oneShotActive = false
-    private var liveDlg: Dialog? = null
-    private var liveStatusTv: TextView? = null
-    private var liveMicBtn: Button? = null
-
-    private fun stopLiveBargeMonitor() { liveBargeGen++ }
-
-    private fun startLiveBargeMonitor() {
-        stopLiveBargeMonitor()
-        if (!isLiveModeActive || !liveMicEnabled || !liveIsSpeaking) return
-        val myGen = liveBargeGen
-        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val isHeadset = try {
-            @Suppress("DEPRECATION")
-            am?.isWiredHeadsetOn == true || am?.isBluetoothA2dpOn == true || am?.isBluetoothScoOn == true
-        } catch (_: Exception) { false }
-
-        Thread {
-            var rec: AudioRecord? = null
-            var aec: AcousticEchoCanceler? = null
-            var ns: NoiseSuppressor? = null
-            var triggered = false
-            try {
-                val sr = 16000
-                val minB = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                val bufBytes = max(5120, minB)
-                val sources = intArrayOf(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    MediaRecorder.AudioSource.MIC
-                )
-                for (src in sources) {
-                    try {
-                        val candidate = AudioRecord(src, sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufBytes)
-                        if (candidate.state == AudioRecord.STATE_INITIALIZED) { rec = candidate; break }
-                        else candidate.release()
-                    } catch (_: Exception) {}
-                }
-                val r = rec ?: return@Thread
-                val sid = r.audioSessionId
-                try { if (AcousticEchoCanceler.isAvailable()) { aec = AcousticEchoCanceler.create(sid); aec?.enabled = true } } catch (_: Exception) {}
-                try { if (NoiseSuppressor.isAvailable()) { ns = NoiseSuppressor.create(sid); ns?.enabled = true } } catch (_: Exception) {}
-
-                r.startRecording()
-                val frameLen = 1280
-                val buf = ShortArray(frameLen)
-                var frames = 0
-                var baseSum = 0.0
-                var baseRms = 600.0
-                var hits = 0
-                val reqHits = if (isHeadset) 2 else 3
-
-                while (frames < 2250 && liveBargeGen == myGen && isLiveModeActive) {
-                    val n = r.read(buf, 0, frameLen)
-                    if (n <= 0) break
-                    var sq = 0.0; var cnt = 0
-                    var i = 0
-                    while (i < n) {
-                        val v = buf[i].toDouble()
-                        sq += v * v; cnt++; i += 8
-                    }
-                    val rms = if (cnt > 0) sqrt(sq / cnt) else 0.0
-                    frames++
-                    if (frames <= 5) {
-                        baseSum += rms; baseRms = baseSum / frames
-                    } else {
-                        val thresh = if (isHeadset) max(baseRms * 1.9 + 320.0, 700.0) else max(baseRms * 2.2 + 600.0, 1450.0)
-                        if (rms > thresh) {
-                            hits++
-                            if (hits >= reqHits) { triggered = true; break }
-                        } else {
-                            hits = 0
-                            baseRms = baseRms * 0.88 + rms * 0.12
-                        }
-                    }
-                }
-            } catch (_: Exception) {}
-            try { rec?.stop() } catch (_: Exception) {}
-            try { aec?.release() } catch (_: Exception) {}
-            try { ns?.release() } catch (_: Exception) {}
-            try { rec?.release() } catch (_: Exception) {}
-
-            if (triggered && liveBargeGen == myGen && isLiveModeActive) {
-                mainHandler.post {
-                    if (liveBargeGen != myGen || !isLiveModeActive || !liveIsSpeaking || liveTurnBusy) return@post
-                    stopLiveBargeMonitor()
-                    liveIsSpeaking = false
-                    resetSpeaking()
-                    updateLiveUi("Listening...")
-                    playSoundCue("mic_on")
-                    val sg = liveSessionGen
-                    mainHandler.postDelayed({
-                        if (sg == liveSessionGen && isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) {
-                            startLiveListeningCycle()
-                        }
-                    }, 140)
+        // Pending media choice disambiguation
+        if (pendingMediaChoices.isNotEmpty()) {
+            if (low.contains("cancel") || low.contains("कैंसल") || low.contains("रद्द") || low.contains("नहीं")) {
+                pendingMediaChoices.clear()
+                return "Cancelled selection."
+            }
+            val idxWords = mapOf(
+                "1" to 1, "one" to 1, "first" to 1, "एक" to 1, "पहला" to 1, "हाँ" to 1, "हा" to 1, "yes" to 1, "ok" to 1, "जी" to 1,
+                "2" to 2, "two" to 2, "second" to 2, "दो" to 2, "दूसरा" to 2,
+                "3" to 3, "three" to 3, "third" to 3, "तीन" to 3, "तीसरा" to 3,
+                "4" to 4, "four" to 4, "चार" to 4, "5" to 5, "five" to 5, "पांच" to 5
+            )
+            for ((w, i) in idxWords) {
+                if (low == w || low.contains("$w नंबर") || low.contains("number $w")) {
+                    return onPlayPendingChoice?.invoke(i) ?: "Playing choice $i"
                 }
             }
-        }.start()
-    }
-
-    private fun stopLiveRecognizerOnly() {
-        liveListenGen++
-        try { liveRecognizer?.cancel(); liveRecognizer?.stopListening(); liveRecognizer?.destroy() } catch (_: Exception) {}
-        liveRecognizer = null
-    }
-
-    private fun updateLiveUi(status: String? = null) {
-        mainHandler.post {
-            val s = status ?: if (liveMicEnabled) "Listening..." else "Microphone OFF"
-            liveStatusTv?.text = s
-            liveStatusTv?.contentDescription = s
-            liveMicBtn?.text = if (liveMicEnabled) "Mic ON" else "Mic OFF"
         }
-    }
 
-    private fun scheduleNextLiveListen(delayMs: Long = 450L) {
-        if (!isLiveModeActive || !liveMicEnabled) { updateLiveUi(); return }
-        val mg = liveListenGen
-        val sg = liveSessionGen
-        mainHandler.postDelayed({
-            if (mg == liveListenGen && sg == liveSessionGen && isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) {
-                startLiveListeningCycle()
+        fun matches(key: String): Boolean {
+            val phrases = cmdMap[key] ?: return false
+            return phrases.any { low.contains(it) }
+        }
+
+        // Delete refuse
+        if (matches("delete_refuse")) return "I cannot delete any file or folder."
+
+        // End live mode
+        if (matches("end_live")) {
+            stopLiveMode(false)
+            return "Live Mode OFF"
+        }
+
+        val isSettingsTarget = low.contains("setting") || low.contains("सेटिंग")
+        val sec = parseDurationSec(low)
+
+        // Sleep timer
+        if (matches("sleep_timer")) {
+            val isOff = low.contains("off") || low.contains("बंद") || low.contains("cancel")
+            if (isOff) {
+                if (isSettingsTarget) player.setGlobalSleepTimer(0) else player.cancelCurrentTrackSleepTimer()
+                return "Sleep timer turned off."
             }
-        }, delayMs)
+            if (sec > 0) {
+                player.setCustomSleepTimerSeconds(sec, isSettingsTarget)
+                return "Sleep timer set for ${sec} seconds."
+            }
+        }
+
+        // Rewind / Forward
+        if (matches("rewind")) {
+            if (isSettingsTarget && sec > 0) {
+                val mins = max(1, sec / 60)
+                if (sec >= 60) config.saveRewindConfig(mins, "minutes") else config.saveRewindConfig(sec, "seconds")
+                player.updateSeekButtonsLabels()
+                return "Settings rewind interval updated."
+            }
+            if (sec > 0) {
+                player.seekToPosition(player.currentPosition - sec * 1000)
+                return "Rewound $sec seconds."
+            }
+            player.rewind10Seconds()
+            return "Rewound."
+        }
+        if (matches("forward")) {
+            if (isSettingsTarget && sec > 0) {
+                val mins = max(1, sec / 60)
+                if (sec >= 60) config.saveForwardConfig(mins, "minutes") else config.saveForwardConfig(sec, "seconds")
+                player.updateSeekButtonsLabels()
+                return "Settings forward interval updated."
+            }
+            if (sec > 0) {
+                player.seekToPosition(player.currentPosition + sec * 1000)
+                return "Forwarded $sec seconds."
+            }
+            player.fastForward10Seconds()
+            return "Forwarded."
+        }
+
+        // Quick UI nav
+        if (matches("close_player")) {
+            onClosePlayer?.invoke()
+            return "Player closed."
+        }
+        if (matches("open_tab")) {
+            val tab = when {
+                low.contains("audio") || low.contains("ऑडियो") -> "audio"
+                low.contains("video") || low.contains("वीडियो") -> "video"
+                low.contains("setting") || low.contains("सेटिंग") -> "settings"
+                low.contains("favorite") || low.contains("फेवरेट") -> "favorites"
+                low.contains("playlist") || low.contains("प्लेलिस्ट") -> "playlists"
+                low.contains("online") || low.contains("ऑनलाइन") -> "online_stream"
+                else -> "home"
+            }
+            onOpenTab?.invoke(tab)
+            return "Opened $tab."
+        }
+        if (matches("open_settings")) {
+            val section = when {
+                low.contains("equalizer") || low.contains("इक्वलाइ") -> "equalizer"
+                low.contains("gesture") || low.contains("जेस्चर") -> "gestures"
+                low.contains("library") -> "library"
+                low.contains("navigation") -> "navigation"
+                else -> "playback"
+            }
+            onOpenSettingsSection?.invoke(section)
+            return "Opened settings."
+        }
+
+        if (matches("play_last_track")) return onPlayLastTrack?.invoke() ?: "Playing last track."
+        if (matches("current_file")) {
+            val p = player.currentSoundFilePath
+            return if (p != null) "Currently ${if (player.isPlaying) "playing" else "paused"}: ${File(p).name}" else "No track is active."
+        }
+        if (matches("next")) { player.playNextTrack(); return "Next track." }
+        if (matches("previous")) { player.playPreviousTrack(); return "Previous track." }
+        if (matches("pause")) { if (player.isPlaying) player.stopPauseButtonClicked(true); return "Paused." }
+        if (matches("bg_play")) {
+            val on = player.togglePlayerBackgroundPlay()
+            return "Background Play ${if (on) "ON" else "OFF"}"
+        }
+        if (matches("auto_play")) {
+            val on = player.toggleSessionAutoPlay()
+            return "Auto Play ${if (on) "ON" else "OFF"}"
+        }
+        if (matches("repeat")) {
+            val on = player.toggleRepeatMode()
+            return "Repeat ${if (on) "ON" else "OFF"}"
+        }
+        if (matches("shuffle")) {
+            val on = player.toggleShuffleMode()
+            return "Shuffle ${if (on) "ON" else "OFF"}"
+        }
+        if (matches("favorite")) return onToggleFavorite?.invoke() ?: "Favorite toggled."
+        if (matches("orientation")) { player.toggleVideoOrientation(); return "Orientation changed." }
+        if (matches("equalizer")) { dsp.showEqualizerDialog("player"); return "Opened Equalizer." }
+        if (matches("reset_equalizer")) { dsp.resetAll(); return "Equalizer reset." }
+        if (matches("ab_loop")) { player.toggleLoopMode(); return "Loop toggled." }
+        if (matches("click_focused")) {
+            if (onClickFocused?.invoke() == true) return "Clicked focused item."
+        }
+
+        // Play media by name
+        if (matches("play")) {
+            val cleaned = low
+                .replace(Regex("(play|चलाओ|चला दो|बजाओ|सुनाओ|प्ले करो|प्ले|song|गाना|वीडियो|video|audio|ऑडियो|please|भाई)"), " ")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (cleaned.length >= 2) {
+                return onPlayMediaByName?.invoke(cleaned, "all")
+            }
+            if (!player.isPlaying && player.currentSoundFilePath != null) {
+                player.stopPauseButtonClicked(true)
+                return "Playing."
+            }
+        }
+
+        if (allowButtonMatch && onClickButtonByName?.invoke(low) == true) {
+            return "Clicked button."
+        }
+        return null
     }
 
-    private fun speakLiveAndResume(reply: String) {
-        stopLiveRecognizerOnly()
-        stopLiveBargeMonitor()
-        if (!isLiveModeActive) return
-        val sg = liveSessionGen
-        liveIsSpeaking = true
-        updateLiveUi("Speaking...")
-        ttsSpeak(reply, null) {
-            stopLiveBargeMonitor()
-            liveIsSpeaking = false
-            if (sg == liveSessionGen && isLiveModeActive && liveMicEnabled && !liveTurnBusy) {
-                scheduleNextLiveListen(380L)
+    // --- Cloud LLM Calls ---
+    private fun getActiveApiKey(pid: String): String {
+        if (sp.getBoolean("key_disabled_$pid", false)) return ""
+        return sp.getString("key_$pid", "") ?: ""
+    }
+
+    private fun callLlmSync(
+        prompt: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>,
+        attachFiles: List<File> = emptyList(),
+        extraBitmap: Bitmap? = null
+    ): Triple<Boolean, String, String> {
+        val enabled = providers.filter { getActiveApiKey(it.id).isNotEmpty() }
+        if (enabled.isEmpty()) {
+            return Triple(false, "No API key configured. Open Settings -> API Keys to add a free Gemini or Groq key.", "")
+        }
+
+        val lastSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
+        val ordered = if (lastSel != "AUTO" && lastSel.contains("|")) {
+            val pid = lastSel.substringBefore("|")
+            val mod = lastSel.substringAfter("|")
+            val p = enabled.firstOrNull { it.id == pid }
+            if (p != null) listOf(p to mod) else enabled.map { it to it.defaultModels.first() }
+        } else {
+            val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
+            val sorted = if (hasMedia) {
+                enabled.sortedByDescending { if (it.id == "gemini") 100 else 0 }
             } else {
-                updateLiveUi()
+                enabled.sortedByDescending { p ->
+                    val cd = providerCooldownUntil[p.id] ?: 0L
+                    if (System.currentTimeMillis() < cd) -100 else if (p.id == "gemini") 10 else 5
+                }
             }
+            sorted.map { it to (sp.getString("pref_${it.id}", null) ?: it.defaultModels.first()) }
         }
-        mainHandler.postDelayed({
-            if (sg == liveSessionGen && isLiveModeActive && liveMicEnabled && liveIsSpeaking && !liveTurnBusy) {
-                startLiveBargeMonitor()
+
+        for ((prov, model) in ordered) {
+            val key = getActiveApiKey(prov.id)
+            val res = if (prov.kind == "gemini") {
+                callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap)
+            } else {
+                callOpenAiCompat(prov, model, key, prompt, systemPrompt, history)
             }
-        }, 280)
+            if (res.first) return Triple(true, res.second, "${prov.name} ($model)")
+        }
+        return Triple(false, "All configured AI providers failed or timed out.", "")
     }
 
-    private fun startLiveListeningCycle() {
-        if (!isLiveModeActive || !liveMicEnabled || liveTurnBusy || liveIsSpeaking) {
-            stopLiveRecognizerOnly(); return
-        }
-        stopLiveBargeMonitor()
-        stopLiveRecognizerOnly()
-        val mg = liveListenGen
-        val sg = liveSessionGen
-        updateLiveUi("Listening...")
-        try {
-            if (!SpeechRecognizer.isRecognitionAvailable(activity)) return
-            val sr = SpeechRecognizer.createSpeechRecognizer(activity)
-            liveRecognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(p: Bundle?) { if (mg == liveListenGen) updateLiveUi("Listening...") }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(v: Float) {}
-                override fun onBufferReceived(b: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onPartialResults(b: Bundle?) {}
-                override fun onEvent(t: Int, b: Bundle?) {}
-                override fun onError(code: Int) {
-                    if (mg != liveListenGen || sg != liveSessionGen) return
-                    stopLiveRecognizerOnly()
-                    if (isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) scheduleNextLiveListen(500L)
+    private fun callGemini(
+        prov: AiProviderDef,
+        model: String,
+        apiKey: String,
+        prompt: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>,
+        attachFiles: List<File>,
+        extraBitmap: Bitmap?
+    ): Pair<Boolean, String> {
+        return runCatching {
+            val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+
+            val contents = JSONArray()
+            for (m in history.takeLast(8)) {
+                contents.put(JSONObject().apply {
+                    put("role", if (m.role == "assistant") "model" else "user")
+                    put("parts", JSONArray().put(JSONObject().put("text", m.text)))
+                })
+            }
+
+            val userParts = JSONArray()
+            extraBitmap?.let { bmp ->
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 82, baos)
+                val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b64)))
+            }
+            for (f in attachFiles) {
+                if (f.exists() && f.length() <= 6 * 1024 * 1024L) {
+                    val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
+                    val mime = guessMime(f.name)
+                    userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", mime).put("data", b64)))
                 }
-                override fun onResults(bundle: Bundle?) {
-                    if (mg != liveListenGen || sg != liveSessionGen) return
-                    val list = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    stopLiveRecognizerOnly()
-                    val spoken = list?.firstOrNull()?.trim() ?: ""
-                    if (spoken.isNotEmpty() && isLiveModeActive) {
-                        sendLiveTurn(spoken, true)
-                    } else if (isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) {
-                        scheduleNextLiveListen(400L)
+            }
+            userParts.put(JSONObject().put("text", prompt))
+            contents.put(JSONObject().put("role", "user").put("parts", userParts))
+
+            val body = JSONObject().apply {
+                put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                put("contents", contents)
+            }
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = conn.responseCode
+            val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                providerCooldownUntil[prov.id] = System.currentTimeMillis() + if (code == 401 || code == 403) 600_000L else 90_000L
+                return false to "HTTP $code"
+            }
+            val json = JSONObject(respText)
+            recordUsage(prov.id, json.optJSONObject("usageMetadata")?.optLong("totalTokenCount", 0L) ?: 0L)
+            val cand = json.optJSONArray("candidates")?.optJSONObject(0)
+            val parts = cand?.optJSONObject("content")?.optJSONArray("parts")
+            val sb = StringBuilder()
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val pObj = parts.getJSONObject(i)
+                    if (!pObj.optBoolean("thought", false)) {
+                        sb.append(pObj.optString("text", ""))
                     }
+                }
+            }
+            val out = sb.toString().trim()
+            if (out.isNotEmpty()) true to out else false to "Empty response"
+        }.getOrElse { false to (it.message ?: "Error") }
+    }
+
+    private fun callOpenAiCompat(
+        prov: AiProviderDef,
+        model: String,
+        apiKey: String,
+        prompt: String,
+        systemPrompt: String,
+        history: List<AiChatMessage>
+    ): Pair<Boolean, String> {
+        return runCatching {
+            val url = URL("${prov.baseUrl}/chat/completions")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Authorization", "Bearer $apiKey")
+                if (prov.id == "openrouter") setRequestProperty("X-Title", "AI Assistant")
+            }
+            val msgs = JSONArray().apply {
+                put(JSONObject().put("role", "system").put("content", systemPrompt))
+                for (m in history.takeLast(8)) {
+                    put(JSONObject().put("role", m.role).put("content", m.text))
+                }
+                put(JSONObject().put("role", "user").put("content", prompt))
+            }
+            val body = JSONObject().put("model", model).put("messages", msgs)
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = conn.responseCode
+            val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) {
+                providerCooldownUntil[prov.id] = System.currentTimeMillis() + 90_000L
+                return false to "HTTP $code"
+            }
+            val json = JSONObject(respText)
+            recordUsage(prov.id, json.optJSONObject("usage")?.optLong("total_tokens", 0L) ?: 0L)
+            var out = json.optJSONArray("choices")?.optJSONObject(0)
+                ?.optJSONObject("message")?.optString("content", "") ?: ""
+            out = out.replace(Regex("<think>.*?</think>", RegexOption.DOT_MATCHES_ALL), "").trim()
+            if (out.isNotEmpty()) true to out else false to "Empty response"
+        }.getOrElse { false to (it.message ?: "Error") }
+    }
+
+    private fun recordUsage(pid: String, tokens: Long) {
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val savedDay = sp.getString("ai_day_$pid", "")
+        val todayReq = if (savedDay == today) sp.getInt("ai_today_req_$pid", 0) + 1 else 1
+        sp.edit()
+            .putString("ai_day_$pid", today)
+            .putInt("ai_today_req_$pid", todayReq)
+            .putInt("ai_total_req_$pid", sp.getInt("ai_total_req_$pid", 0) + 1)
+            .putLong("ai_total_tok_$pid", sp.getLong("ai_total_tok_$pid", 0L) + tokens)
+            .putLong("ai_last_tok_$pid", tokens)
+            .apply()
+    }
+
+    private fun guessMime(name: String): String {
+        val low = name.lowercase()
+        return when {
+            low.endsWith(".mp3") -> "audio/mpeg"
+            low.endsWith(".m4a") -> "audio/mp4"
+            low.endsWith(".wav") -> "audio/wav"
+            low.endsWith(".ogg") -> "audio/ogg"
+            low.endsWith(".mp4") -> "video/mp4"
+            low.endsWith(".mkv") -> "video/x-matroska"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun handleEmbeddedCommands(reply: String): String {
+        var clean = reply
+        // [[MEDIA_CMD]]
+        val mRegex = Regex("\\[\\[MEDIA_CMD\\]\\](.*?)\\[\\[/MEDIA_CMD\\]\\]", RegexOption.DOT_MATCHES_ALL)
+        mRegex.findAll(reply).forEach { m ->
+            runCatching {
+                val obj = JSONObject(m.groupValues[1].trim())
+                val tasks = obj.optJSONArray("tasks") ?: JSONArray()
+                for (i in 0 until tasks.length()) {
+                    val t = tasks.getJSONObject(i)
+                    val action = t.optString("action")
+                    if (action == "play" || action == "play_queue") {
+                        val urls = mutableListOf<String>()
+                        t.optString("url").takeIf { it.isNotEmpty() }?.let { urls.add(it) }
+                        t.optJSONArray("urls")?.let { arr ->
+                            for (j in 0 until arr.length()) urls.add(arr.getString(j))
+                        }
+                        if (urls.isNotEmpty()) {
+                            handler.post {
+                                onlineStream.playLinksFromAi(urls, t.optString("type", "audio"), t.optString("quality", "360p"))
+                            }
+                        }
+                    } else if (action == "download") {
+                        val url = t.optString("url")
+                        val title = t.optString("title", "media_${System.currentTimeMillis()}").replace(Regex("[^a-zA-Z0-9_\\- ]"), "_")
+                        val type = t.optString("type", "audio")
+                        if (url.startsWith("http")) {
+                            val dm = activity.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                            val req = DownloadManager.Request(Uri.parse(url)).apply {
+                                setTitle(title)
+                                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                val dir = if (type == "video") Environment.DIRECTORY_DCIM else Environment.DIRECTORY_MUSIC
+                                setDestinationInExternalPublicDir(dir, "$title.${if (type == "video") "mp4" else "mp3"}")
+                            }
+                            dm?.enqueue(req)
+                        }
+                    }
+                }
+            }
+        }
+        clean = clean.replace(mRegex, "")
+
+        // [[PLAYER_CMD]]
+        val pRegex = Regex("\\[\\[PLAYER_CMD\\]\\](.*?)\\[\\[/PLAYER_CMD\\]\\]", RegexOption.DOT_MATCHES_ALL)
+        pRegex.findAll(reply).forEach { m ->
+            runCatching {
+                val obj = JSONObject(m.groupValues[1].trim())
+                val cmd = obj.optString("command")
+                handler.post { executePlayerCmdJson(cmd, obj) }
+            }
+        }
+        clean = clean.replace(pRegex, "")
+        return clean.trim()
+    }
+
+    private fun executePlayerCmdJson(cmd: String, obj: JSONObject) {
+        when (cmd) {
+            "play" -> if (!player.isPlaying) player.stopPauseButtonClicked(true)
+            "pause" -> if (player.isPlaying) player.stopPauseButtonClicked(true)
+            "next" -> player.playNextTrack()
+            "previous" -> player.playPreviousTrack()
+            "rewind" -> player.seekToPosition(player.currentPosition - obj.optInt("seconds", 10) * 1000)
+            "forward" -> player.seekToPosition(player.currentPosition + obj.optInt("seconds", 10) * 1000)
+            "set_speed", "speed" -> player.applyPlaybackSpeed(obj.optDouble("value", 1.0).toFloat())
+            "repeat" -> player.toggleRepeatMode()
+            "shuffle" -> player.toggleShuffleMode()
+            "favorite" -> onToggleFavorite?.invoke()
+            "close_player" -> onClosePlayer?.invoke()
+            "end_live" -> stopLiveMode(false)
+            "play_media_by_name" -> onPlayMediaByName?.invoke(obj.optString("query"), obj.optString("media_type", "all"))
+            "open_tab" -> onOpenTab?.invoke(obj.optString("tab", "home"))
+            "open_settings" -> onOpenSettingsSection?.invoke(obj.optString("section", "playback"))
+        }
+    }
+
+    // --- UI Entry Points ---
+    fun openHomeAi() {
+        buildAiWindow("home")
+    }
+
+    fun openPlayerAskAi(filePath: String?, currentPositionMs: Long, isVideo: Boolean) {
+        buildAiWindow("player", filePath = filePath, posMs = currentPositionMs, isVideo = isVideo)
+    }
+
+    fun openOnlineStreamAskAi(title: String, url: String, site: String, isVideo: Boolean, currentPositionMs: Long) {
+        buildAiWindow("online", onlineTitle = title, onlineUrl = url, onlineSite = site, posMs = currentPositionMs, isVideo = isVideo)
+    }
+
+    private fun buildAiWindow(
+        mode: String,
+        filePath: String? = null,
+        posMs: Long = 0L,
+        isVideo: Boolean = false,
+        onlineTitle: String = "",
+        onlineUrl: String = "",
+        onlineSite: String = ""
+    ) {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(16, 16, 16, 16)
+        }
+
+        val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false }
+        val tvTitle = TextView(activity).apply {
+            text = when (mode) {
+                "player" -> "Ask AI"
+                "online" -> "Ask AI (Online)"
+                else -> "AI Assistant"
+            }
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            setPadding(12, 0, 12, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnNewChat = Button(activity).apply { text = "New chat"; isAllCaps = false }
+        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false }
+        topBar.addView(btnBack); topBar.addView(tvTitle)
+        if (mode == "home") topBar.addView(btnNewChat)
+        topBar.addView(btnSettings)
+        root.addView(topBar)
+
+        // Quick prompts for player / online mode
+        if (mode == "player" || mode == "online") {
+            val qRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            val prompts = when {
+                mode == "online" -> listOf("Summarize this link", "Key points & details", "Explain in simple words")
+                isVideo -> listOf("Describe current scene", "Summarize the video", "Describe entire video")
+                else -> listOf("Summarize audio", "Transcribe entire audio")
+            }
+            for (pTxt in prompts) {
+                qRow.addView(Button(activity).apply {
+                    text = pTxt
+                    textSize = 11f
+                    isAllCaps = false
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        inputEt?.setText(pTxt)
+                        sendCurrentMessage(mode, filePath, posMs, isVideo, onlineTitle, onlineUrl, onlineSite)
+                    }
+                })
+            }
+            root.addView(qRow)
+        }
+
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        chatScroll = scroll
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(8, 8, 8, 8) }
+        chatContainer = box
+        scroll.addView(box)
+        root.addView(scroll)
+
+        val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnAttach = Button(activity).apply {
+            text = "+"
+            isAllCaps = false
+            visibility = if (mode == "home") View.VISIBLE else View.GONE
+        }
+        val etInput = EditText(activity).apply {
+            hint = "Ask me anything"
+            maxLines = 4
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        inputEt = etInput
+        val btnMic = Button(activity).apply { text = "Mic"; isAllCaps = false }
+        val btnSend = Button(activity).apply { text = "Send"; isAllCaps = false; visibility = View.GONE }
+        sendBtn = btnSend
+        val btnStop = Button(activity).apply { text = "Stop"; isAllCaps = false; visibility = View.GONE }
+        stopBtn = btnStop
+        val btnLive = Button(activity).apply { text = "Live Mode"; isAllCaps = false }
+
+        botBar.addView(btnAttach); botBar.addView(etInput); botBar.addView(btnMic)
+        botBar.addView(btnSend); botBar.addView(btnStop); botBar.addView(btnLive)
+        root.addView(botBar)
+
+        root.addView(TextView(activity).apply {
+            text = "AI can make mistakes. Please double-check responses."
+            setTextColor(Color.GRAY)
+            textSize = 11f
+            gravity = Gravity.CENTER
+        })
+
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        aiDlg = dlg
+        dialogs.registerChildDialog(dlg)
+
+        etInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                if (!isBusy) {
+                    val has = !s.isNullOrBlank() || pendingAttachments.isNotEmpty()
+                    btnSend.visibility = if (has) View.VISIBLE else View.GONE
+                }
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnBack.setOnClickListener { dlg.dismiss() }
+        btnNewChat.setOnClickListener {
+            chatMessages.clear()
+            pendingAttachments.clear()
+            renderChat()
+        }
+        btnSettings.setOnClickListener { openAiSettingsDialog() }
+        btnAttach.setOnClickListener { openAudioVideoAttachmentPicker() }
+        btnMic.setOnClickListener { startVoiceDictation { etInput.append(if (etInput.text.isEmpty()) it else " $it") } }
+        btnSend.setOnClickListener { sendCurrentMessage(mode, filePath, posMs, isVideo, onlineTitle, onlineUrl, onlineSite) }
+        btnStop.setOnClickListener { isBusy = false; btnStop.visibility = View.GONE; btnSend.visibility = View.VISIBLE }
+        btnLive.setOnClickListener { startLiveMode(true) }
+
+        renderChat()
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun renderChat() {
+        val box = chatContainer ?: return
+        box.removeAllViews()
+        if (chatMessages.isEmpty()) {
+            box.addView(TextView(activity).apply {
+                text = "Welcome. How can I help you?"
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                gravity = Gravity.CENTER
+                setPadding(16, 36, 16, 24)
+            })
+            val picks = starterPromptsPool.shuffled().take(3)
+            for (p in picks) {
+                box.addView(Button(activity).apply {
+                    text = p
+                    isAllCaps = false
+                    setOnClickListener {
+                        inputEt?.setText(p)
+                        sendCurrentMessage("home", null, 0L, false, "", "", "")
+                    }
+                })
+            }
+            return
+        }
+        for (msg in chatMessages) {
+            val isUser = msg.role == "user"
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setBackgroundColor(if (isUser) Color.parseColor("#1B3B6F") else Color.parseColor("#1E1E1E"))
+                setPadding(16, 12, 16, 12)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(0, 6, 0, 6)
+                }
+            }
+            if (!isUser && msg.providerInfo.isNotEmpty()) {
+                card.addView(TextView(activity).apply {
+                    text = msg.providerInfo
+                    setTextColor(Color.LTGRAY)
+                    textSize = 11f
+                })
+            }
+            card.addView(TextView(activity).apply {
+                text = msg.text
+                setTextColor(Color.WHITE)
+                textSize = 14f
+            })
+            if (!isUser) {
+                val acts = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                acts.addView(Button(activity).apply {
+                    text = "Copy"
+                    textSize = 11f
+                    isAllCaps = false
+                    setOnClickListener {
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
+                    }
+                })
+                acts.addView(Button(activity).apply {
+                    text = "Play"
+                    textSize = 11f
+                    isAllCaps = false
+                    setOnClickListener { speak(msg.text, "msg") }
+                })
+                card.addView(acts)
+            }
+            box.addView(card)
+        }
+        chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun sendCurrentMessage(
+        mode: String,
+        filePath: String?,
+        posMs: Long,
+        isVideo: Boolean,
+        onlineTitle: String,
+        onlineUrl: String,
+        onlineSite: String
+    ) {
+        val typed = inputEt?.text?.toString()?.trim() ?: ""
+        if (typed.isEmpty() && pendingAttachments.isEmpty()) return
+        inputEt?.setText("")
+
+        chatMessages.add(AiChatMessage("user", typed, attachments = pendingAttachments.map { it.name }))
+        renderChat()
+
+        // 1. Check local API credit question
+        tryAnswerApiCreditQuestion(typed)?.let { ans ->
+            chatMessages.add(AiChatMessage("assistant", ans, "Personal Assistant (Local)"))
+            renderChat()
+            if (sp.getBoolean("tts_auto", false)) speak(ans, "msg")
+            return
+        }
+
+        // 2. Check local personal command
+        tryExecuteLocalPersonalCommand(typed, true)?.let { localReply ->
+            chatMessages.add(AiChatMessage("assistant", localReply, "Personal Assistant (Offline)"))
+            renderChat()
+            if (sp.getBoolean("tts_auto", false)) speak(localReply, "msg")
+            return
+        }
+
+        isBusy = true
+        sendBtn?.visibility = View.GONE
+        stopBtn?.visibility = View.VISIBLE
+
+        val filesCopy = pendingAttachments.toList()
+        pendingAttachments.clear()
+
+        var frameBmp: Bitmap? = null
+        if (mode == "player" && isVideo && filePath != null && typed.lowercase().contains("scene")) {
+            runCatching {
+                val mmr = MediaMetadataRetriever()
+                mmr.setDataSource(filePath)
+                frameBmp = mmr.getFrameAtTime(posMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                mmr.release()
+            }
+        }
+
+        val ctxNote = when (mode) {
+            "player" -> "[Context: Current ${if (isVideo) "video" else "audio"} file is ${filePath ?: "none"}, position ${player.formatTime(posMs.toInt())}.]\n"
+            "online" -> "[Context: Online Stream titled '$onlineTitle' from $onlineSite, link: $onlineUrl, position ${player.formatTime(posMs.toInt())}.]\n"
+            else -> ""
+        }
+        val sysPrompt = buildSystemPrompt()
+        val historySnapshot = chatMessages.dropLast(1).toList()
+
+        executor.execute {
+            val (ok, rawReply, provInfo) = callLlmSync("$ctxNote$typed", sysPrompt, historySnapshot, filesCopy, frameBmp)
+            val displayReply = if (ok) handleEmbeddedCommands(rawReply) else rawReply
+            handler.post {
+                isBusy = false
+                stopBtn?.visibility = View.GONE
+                chatMessages.add(AiChatMessage("assistant", displayReply, provInfo))
+                renderChat()
+                if (ok && sp.getBoolean("tts_auto", false)) speak(displayReply, "msg")
+            }
+        }
+    }
+
+    private fun buildSystemPrompt(): String {
+        val customInstr = sp.getString("ai_custom_instruction", "") ?: ""
+        return """
+            You are an accessible, helpful AI Assistant inside Advance Media Player.
+            Today's date is ${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.
+            Keep answers clear and concise.
+            $customInstr
+        """.trimIndent()
+    }
+
+    private fun openAudioVideoAttachmentPicker() {
+        val folders = config.scanAllDeviceMediaFolders("all", false)
+        val allFiles = mutableListOf<File>()
+        for (fld in folders) {
+            File(fld.path).listFiles()?.forEach { f ->
+                if (f.isFile && config.getMediaTypeByExt(f.name) != null) allFiles.add(f)
+            }
+        }
+        if (allFiles.isEmpty()) {
+            speak("No media files found")
+            return
+        }
+        val shown = allFiles.take(60)
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Attach Audio/Video (max 3)")
+            .setItems(shown.map { it.name }.toTypedArray()) { _, w ->
+                if (pendingAttachments.size < 3) {
+                    pendingAttachments.add(shown[w])
+                    sendBtn?.visibility = View.VISIBLE
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    // --- Settings UI (API Keys, TTS/Voice, Language, Custom Commands) ---
+    private fun openAiSettingsDialog() {
+        val items = arrayOf("API Keys & Models", "Voice & TTS Settings", "Custom Commands", "Auto Read Messages: ${if (sp.getBoolean("tts_auto", false)) "ON" else "OFF"}", "Background Live Conversation: ${if (config.isBgLiveConversationEnabled()) "ON" else "OFF"}")
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("AI Settings")
+            .setItems(items) { _, w ->
+                when (w) {
+                    0 -> openApiKeysDialog()
+                    1 -> openTtsSettingsDialog()
+                    2 -> openCustomCommandsScreen()
+                    3 -> sp.edit().putBoolean("tts_auto", !sp.getBoolean("tts_auto", false)).apply()
+                    4 -> {
+                        val next = !config.isBgLiveConversationEnabled()
+                        config.setBgLiveConversationEnabled(next)
+                        onUpdateBgLivePref?.invoke(next)
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    private fun openApiKeysDialog() {
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
+        for (p in providers) {
+            val hasKey = (sp.getString("key_${p.id}", "") ?: "").isNotEmpty()
+            box.addView(Button(activity).apply {
+                text = "${p.name}: ${if (hasKey) "Configured" else "Not set"}"
+                isAllCaps = false
+                setOnClickListener {
+                    val et = EditText(activity).apply {
+                        hint = p.hint
+                        setText(sp.getString("key_${p.id}", "") ?: "")
+                    }
+                    AlertDialog.Builder(activity)
+                        .setTitle(p.name)
+                        .setView(et)
+                        .setPositiveButton("Save") { _, _ ->
+                            sp.edit().putString("key_${p.id}", et.text.toString().trim()).apply()
+                        }
+                        .setNegativeButton("Remove") { _, _ ->
+                            sp.edit().remove("key_${p.id}").apply()
+                        }
+                        .show()
+                }
+            })
+        }
+        val dlg = AlertDialog.Builder(activity).setTitle("API Keys").setView(ScrollView(activity).apply { addView(box) }).setPositiveButton("Close", null).create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    private fun openTtsSettingsDialog() {
+        val profiles = listOf("live" to "Live TTS Engine", "cmd" to "Voice Command TTS Engine", "msg" to "Auto Read Message TTS Engine")
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("TTS Configuration")
+            .setItems(profiles.map { it.second }.toTypedArray()) { _, w ->
+                val (key, label) = profiles[w]
+                val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
+                val spd = sp.getInt("tts_prof_${key}_speed", 100)
+                val tvSpd = TextView(activity).apply { text = "Speed: $spd%" }
+                val sbSpd = SeekBar(activity).apply {
+                    max = 150; progress = (spd - 50).coerceIn(0, 150)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                            val v = p + 50; tvSpd.text = "Speed: $v%"
+                            if (f) sp.edit().putInt("tts_prof_${key}_speed", v).apply()
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                }
+                root.addView(tvSpd); root.addView(sbSpd)
+                AlertDialog.Builder(activity).setTitle(label).setView(root)
+                    .setPositiveButton("Test") { _, _ -> speak("This is a test of $label", key) }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    private fun openCustomCommandsScreen() {
+        val et = EditText(activity).apply {
+            hint = "trigger = action (one per line)"
+            minLines = 5
+            setText(sp.getString("ai_custom_commands_text", "") ?: "")
+        }
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Custom Commands")
+            .setView(et)
+            .setPositiveButton("Save") { _, _ ->
+                sp.edit().putString("ai_custom_commands_text", et.text.toString()).apply()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    // --- Live Mode, One-Shot Voice Command & Dictation ---
+    fun toggleLiveModeFromOutside() {
+        if (isLiveModeActive) stopLiveMode(false) else startLiveMode(true)
+    }
+
+    fun startLiveMode(showWindow: Boolean) {
+        if (isLiveModeActive) {
+            if (showWindow && liveDlg?.isShowing != true) openLiveModeWindow()
+            return
+        }
+        isLiveModeActive = true
+        liveGen++
+        liveMicMuted = false
+        playToneChime(true)
+        if (showWindow) openLiveModeWindow()
+        speak("Live Mode ON", "live") {
+            if (isLiveModeActive && !liveMicMuted) startLiveListeningCycle(liveGen)
+        }
+    }
+
+    fun stopLiveMode(silent: Boolean) {
+        if (!isLiveModeActive) return
+        isLiveModeActive = false
+        liveGen++
+        stopSpeaking()
+        runCatching { liveSpeechRecognizer?.destroy() }; liveSpeechRecognizer = null
+        runCatching { bargeThread?.interrupt() }; bargeThread = null
+        liveDlg?.dismiss(); liveDlg = null
+        if (!silent) {
+            playToneChime(false)
+            speak("Live Mode OFF", "live")
+        }
+    }
+
+    private fun playToneChime(open: Boolean) {
+        runCatching {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tg.startTone(if (open) ToneGenerator.TONE_PROP_ACK else ToneGenerator.TONE_PROP_NACK, 150)
+            handler.postDelayed({ runCatching { tg.release() } }, 300L)
+        }
+    }
+
+    private fun openLiveModeWindow() {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(24, 24, 24, 24)
+        }
+        val tv = TextView(activity).apply {
+            text = "Listening..."
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            setOnClickListener {
+                if (liveIsSpeaking) {
+                    stopSpeaking()
+                    startLiveListeningCycle(liveGen)
+                }
+            }
+        }
+        liveStatusTv = tv
+        root.addView(tv)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnMic = Button(activity).apply {
+            text = "Mic ON"
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                liveMicMuted = !liveMicMuted
+                text = if (liveMicMuted) "Mic OFF" else "Mic ON"
+                if (liveMicMuted) {
+                    runCatching { liveSpeechRecognizer?.cancel() }
+                    tv.text = "Microphone OFF"
+                } else {
+                    startLiveListeningCycle(liveGen)
+                }
+            }
+        }
+        val btnEnd = Button(activity).apply {
+            text = "End Live"
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { stopLiveMode(false) }
+        }
+        btnRow.addView(btnMic); btnRow.addView(btnEnd)
+        root.addView(btnRow)
+
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        liveDlg = dlg
+        dialogs.registerChildDialog(dlg)
+        dlg.setOnDismissListener {
+            if (!config.isBgLiveConversationEnabled()) stopLiveMode(true)
+        }
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun startLiveListeningCycle(gen: Int) {
+        if (!isLiveModeActive || gen != liveGen || liveMicMuted) return
+        handler.post {
+            if (!isLiveModeActive || gen != liveGen) return@post
+            liveStatusTv?.text = "Listening..."
+            runCatching { liveSpeechRecognizer?.destroy() }
+            val sr = SpeechRecognizer.createSpeechRecognizer(activity)
+            liveSpeechRecognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onError(error: Int) {
+                    if (isLiveModeActive && gen == liveGen && !liveMicMuted) {
+                        handler.postDelayed({ startLiveListeningCycle(gen) }, 240L)
+                    }
+                }
+                override fun onResults(results: Bundle?) {
+                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                    if (text.isEmpty()) {
+                        if (isLiveModeActive && gen == liveGen && !liveMicMuted) {
+                            handler.postDelayed({ startLiveListeningCycle(gen) }, 220L)
+                        }
+                        return
+                    }
+                    handleLiveTurn(text, gen)
                 }
             })
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                val lc = getLangCode()
-                if (lc != "auto") putExtra(RecognizerIntent.EXTRA_LANGUAGE, lc)
+                putExtra("android.speech.extra.BEEP_ENABLED", false)
             }
             sr.startListening(intent)
-        } catch (_: Exception) {
-            stopLiveRecognizerOnly()
         }
     }
 
-    private fun sendLiveTurn(qText: String, fromVoice: Boolean) {
-        stopLiveBargeMonitor()
-        if (qText.isBlank()) { liveTurnBusy = false; scheduleNextLiveListen(450L); return }
-        if (fromVoice) playSoundCue("speech_sent")
-        liveTurnBusy = true
-        updateLiveUi("Thinking...")
-        chatHistory.add(ChatMsg("user", qText))
+    private fun handleLiveTurn(spoken: String, gen: Int) {
+        if (!isLiveModeActive || gen != liveGen) return
+        chatMessages.add(AiChatMessage("user", spoken))
 
-        val (handledLocal, localReply) = tryExecuteLocalCommand(qText, false)
-        if (handledLocal && !localReply.isNullOrEmpty()) {
-            chatHistory.add(ChatMsg("assistant", localReply, "Personal Assistant", "Live"))
-            liveTurnBusy = false
-            if (isLiveModeActive) speakLiveAndResume(localReply)
+        tryAnswerApiCreditQuestion(spoken)?.let { ans ->
+            speakLiveAndResume(ans, gen)
+            return
+        }
+        tryExecuteLocalPersonalCommand(spoken, true)?.let { localReply ->
+            speakLiveAndResume(localReply, gen)
             return
         }
 
-        if (!anyKey()) {
-            val msg = "मुझे समझ में नहीं आया, क्या आप दोबारा रिपीट कर सकते हैं? ओपन बातचीत के लिए AI Settings में API key जोड़ें।"
-            chatHistory.add(ChatMsg("assistant", msg, "Live Mode", "Offline"))
-            liveTurnBusy = false
-            speakLiveAndResume(msg)
-            return
-        }
-        if (!isOnline()) {
-            liveTurnBusy = false
-            speakLiveAndResume("No internet connection")
-            return
-        }
-
-        val sg = liveSessionGen
-        callAiProvidersAsync(qText, emptyList()) { ok, reply, aiName, modelName ->
-            if (sg != liveSessionGen || !isLiveModeActive) { liveTurnBusy = false; return@callAiProvidersAsync }
-            liveTurnBusy = false
-            if (ok && reply.isNotEmpty()) {
-                val cleaned = processAiCommands(reply, qText)
-                chatHistory.add(ChatMsg("assistant", cleaned, aiName, modelName))
-                if (isLiveModeActive) speakLiveAndResume(cleaned)
-            } else {
-                speakLiveAndResume(reply.ifEmpty { "Could not get a response right now. Please try again." })
-            }
-        }
-    }
-
-    fun startLiveMode(showWindow: Boolean) {
-        stopLiveBargeMonitor()
-        stopLiveRecognizerOnly()
-        liveSessionGen++
-        val mySg = liveSessionGen
-        isLiveModeActive = true
-        liveTurnBusy = false
-        liveIsSpeaking = false
-        liveMicEnabled = true
-        vibrateMs(30)
-        Toast.makeText(activity, "Live Mode ON", Toast.LENGTH_SHORT).show()
-        playSoundCue("live_open")
-        if (showWindow) {
-            openLiveWindow(mySg)
-        } else {
-            mainHandler.postDelayed({
-                if (mySg == liveSessionGen && isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) {
-                    startLiveListeningCycle()
-                }
-            }, 620)
-        }
-    }
-
-    fun stopLiveMode(silent: Boolean) {
-        val wasActive = isLiveModeActive
-        liveSessionGen++
-        isLiveModeActive = false
-        liveTurnBusy = false
-        liveIsSpeaking = false
-        stopLiveBargeMonitor()
-        stopLiveRecognizerOnly()
-        resetSpeaking()
-        try { liveDlg?.dismiss() } catch (_: Exception) {}
-        liveDlg = null; liveStatusTv = null; liveMicBtn = null
-        if (wasActive) {
-            vibrateMs(30)
-            Toast.makeText(activity, "Live Mode OFF", Toast.LENGTH_SHORT).show()
-            playSoundCue("live_close")
-        }
-    }
-
-    fun toggleLiveModeFromOutside() {
-        if (isLiveModeActive) stopLiveMode(false) else startLiveMode(false)
-    }
-
-    private fun openLiveWindow(mySg: Int) {
-        try { liveDlg?.dismiss() } catch (_: Exception) {}
-        val d = Dialog(activity)
-        liveDlg = d
-        val root = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); setPadding(dp(10), dp(10), dp(10), dp(10))
-        }
-        val stTv = TextView(activity).apply {
-            text = "Listening..."; setTextColor(Color.WHITE); textSize = 24f; gravity = Gravity.CENTER
-            setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(12), dp(8), dp(12))
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        liveStatusTv = stTv
-        root.addView(stTv, lp(-1, -2))
-
-        val spacer = View(activity).apply {
-            isClickable = true; contentDescription = "Tap to interrupt and speak"
-            setOnClickListener {
-                if (liveIsSpeaking) {
-                    stopLiveBargeMonitor(); liveIsSpeaking = false; resetSpeaking()
-                    updateLiveUi("Listening...")
-                    mainHandler.postDelayed({ if (isLiveModeActive && liveMicEnabled) startLiveListeningCycle() }, 150)
+        liveStatusTv?.text = "Thinking..."
+        val hist = chatMessages.dropLast(1).takeLast(6)
+        executor.execute {
+            val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt() + "\nReply in 1-2 short spoken sentences.", hist)
+            val reply = if (ok) handleEmbeddedCommands(raw) else raw
+            handler.post {
+                if (isLiveModeActive && gen == liveGen) {
+                    chatMessages.add(AiChatMessage("assistant", reply))
+                    speakLiveAndResume(reply, gen)
                 }
             }
         }
-        root.addView(spacer, lp(-1, 0, 1f))
+    }
 
-        val bottomRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val micToggle = Button(activity).apply {
-            setAllCaps(false); text = "Mic ON"; textSize = 11f
-            setOnClickListener {
-                liveMicEnabled = !liveMicEnabled
-                updateLiveUi()
-                if (liveMicEnabled) {
-                    playSoundCue("mic_on")
-                    mainHandler.postDelayed({ if (isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) startLiveListeningCycle() }, 320)
-                } else {
-                    stopLiveBargeMonitor(); stopLiveRecognizerOnly(); playSoundCue("mic_off")
+    private fun speakLiveAndResume(text: String, gen: Int) {
+        if (!isLiveModeActive || gen != liveGen) return
+        liveIsSpeaking = true
+        liveStatusTv?.text = "Speaking..."
+        startLiveBargeMonitor(gen)
+        speak(text, "live") {
+            liveIsSpeaking = false
+            if (isLiveModeActive && gen == liveGen && !liveMicMuted) {
+                handler.postDelayed({ startLiveListeningCycle(gen) }, 130L)
+            }
+        }
+    }
+
+    private fun startLiveBargeMonitor(gen: Int) {
+        bargeThread?.interrupt()
+        bargeThread = Thread {
+            runCatching { Thread.sleep(220L) }
+            val minBuf = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(2560)
+            var rec: AudioRecord? = null
+            var aec: AcousticEchoCanceler? = null
+            var ns: NoiseSuppressor? = null
+            try {
+                rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, 16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
+                if (rec.state != AudioRecord.STATE_INITIALIZED) return
+                if (AcousticEchoCanceler.isAvailable()) aec = AcousticEchoCanceler.create(rec.audioSessionId)?.apply { enabled = true }
+                if (NoiseSuppressor.isAvailable()) ns = NoiseSuppressor.create(rec.audioSessionId)?.apply { enabled = true }
+                rec.startRecording()
+                val buf = ShortArray(1280)
+                var baseRms = 0.0
+                var calCount = 0
+                var hits = 0
+                while (isLiveModeActive && liveIsSpeaking && gen == liveGen && !Thread.currentThread().isInterrupted) {
+                    val n = rec.read(buf, 0, buf.size)
+                    if (n <= 0) continue
+                    var sum = 0.0
+                    for (i in 0 until n) sum += buf[i].toDouble() * buf[i].toDouble()
+                    val rms = sqrt(sum / n)
+                    if (calCount < 5) {
+                        baseRms += rms
+                        calCount++
+                        if (calCount == 5) baseRms /= 5.0
+                        continue
+                    }
+                    val thresh = maxOf(baseRms * 2.2 + 600.0, 1450.0)
+                    if (rms > thresh) {
+                        hits++
+                        if (hits >= 3) {
+                            handler.post {
+                                if (isLiveModeActive && gen == liveGen && liveIsSpeaking) {
+                                    stopSpeaking()
+                                    startLiveListeningCycle(gen)
+                                }
+                            }
+                            break
+                        }
+                    } else hits = 0
                 }
+            } catch (_: Throwable) {
+            } finally {
+                runCatching { aec?.release() }
+                runCatching { ns?.release() }
+                runCatching { rec?.stop(); rec?.release() }
             }
-        }
-        liveMicBtn = micToggle
-        val typeBox = EditText(activity).apply { hint = "Type message"; setSingleLine(true); setTextColor(Color.WHITE) }
-        val sendBtn = Button(activity).apply {
-            setAllCaps(false); text = "Send"; textSize = 11f; visibility = View.GONE
-            setOnClickListener {
-                val txt = typeBox.text.toString().trim()
-                if (txt.isEmpty()) return@setOnClickListener
-                typeBox.setText("")
-                stopLiveBargeMonitor(); stopLiveRecognizerOnly()
-                sendLiveTurn(txt, false)
-            }
-        }
-        typeBox.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
-            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(e: Editable?) { sendBtn.visibility = if (e?.toString()?.trim()?.isNotEmpty() == true) View.VISIBLE else View.GONE }
-        })
-        val endBtn = Button(activity).apply {
-            setAllCaps(false); text = "End Live"; textSize = 11f
-            setOnClickListener { stopLiveMode(false) }
-        }
-        bottomRow.addView(micToggle, lp(-2, -2))
-        bottomRow.addView(typeBox, lp(0, -2, 1f))
-        bottomRow.addView(sendBtn, lp(-2, -2))
-        bottomRow.addView(endBtn, lp(-2, -2))
-        root.addView(bottomRow, lp(-1, -2))
-
-        d.setOnDismissListener {
-            liveDlg = null; liveStatusTv = null; liveMicBtn = null
-            if (!isBgLiveConversationEnabled()) stopLiveMode(true)
-        }
-        d.setContentView(root)
-        d.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.BLACK))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
-        d.show()
-        mainHandler.postDelayed({
-            if (mySg == liveSessionGen && isLiveModeActive && liveMicEnabled && !liveTurnBusy && !liveIsSpeaking) {
-                startLiveListeningCycle()
-            }
-        }, 620)
+        }.apply { start() }
     }
 
     fun startOneShotVoiceCommand() {
-        if (oneShotActive) {
-            try { oneShotRecognizer?.stopListening(); oneShotRecognizer?.destroy() } catch (_: Exception) {}
-            oneShotRecognizer = null; oneShotActive = false; return
-        }
-        try {
-            if (!SpeechRecognizer.isRecognitionAvailable(activity)) return
-            val sr = SpeechRecognizer.createSpeechRecognizer(activity)
-            oneShotRecognizer = sr
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(p: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(v: Float) {}
-                override fun onBufferReceived(b: ByteArray?) {}
-                override fun onEndOfSpeech() {}
-                override fun onPartialResults(b: Bundle?) {}
-                override fun onEvent(t: Int, b: Bundle?) {}
-                override fun onError(code: Int) {
-                    oneShotActive = false; try { oneShotRecognizer?.destroy() } catch (_: Exception) {}; oneShotRecognizer = null
+        runCatching { oneShotRecognizer?.destroy() }
+        val sr = SpeechRecognizer.createSpeechRecognizer(activity)
+        oneShotRecognizer = sr
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onError(error: Int) { runCatching { sr.destroy() } }
+            override fun onResults(results: Bundle?) {
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                runCatching { sr.destroy() }
+                if (spoken.isEmpty()) return
+                tryExecuteLocalPersonalCommand(spoken, true)?.let {
+                    speak(it, "cmd")
+                    return
                 }
-                override fun onResults(bundle: Bundle?) {
-                    val spoken = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
-                    oneShotActive = false; try { oneShotRecognizer?.destroy() } catch (_: Exception) {}; oneShotRecognizer = null
-                    if (spoken.isEmpty()) return
-                    val (handled, reply) = tryExecuteLocalCommand(spoken, true)
-                    if (handled) {
-                        if (!reply.isNullOrEmpty()) Toast.makeText(activity, reply, Toast.LENGTH_SHORT).show()
-                        return
-                    }
-                    if (anyKey() && isOnline()) {
-                        callAiProvidersAsync(spoken, emptyList()) { ok, rep, _, _ ->
-                            if (ok && rep.contains("[[PLAYER_CMD]]")) {
-                                val res = processAiCommands(rep, spoken)
-                                if (res.isNotEmpty()) Toast.makeText(activity, res, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                }
-            })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            }
-            sr.startListening(intent)
-            oneShotActive = true
-        } catch (_: Exception) {
-            oneShotActive = false; oneShotRecognizer = null
-        }
-    }
-
-    private fun tryExecuteLocalCommand(rawText: String, isOneShot: Boolean): Pair<Boolean, String?> {
-        val t = rawText.trim()
-        if (t.isEmpty()) return false to null
-        val low = t.lowercase()
-        if (isDeleteRequest(low)) return true to "Main kisi bhi file ya folder ko delete nahi kar sakta."
-        if (isEndLiveRequest(low)) {
-            stopLiveMode(false)
-            return true to "Live mode band kar diya gaya hai."
-        }
-        if (!isOneShot && anyKey()) return false to null
-        if (!isPersonalAssistantEnabled() && !isOneShot) return false to null
-
-        val mentionsSettings = low.contains("setting") || low.contains("सेटिंग")
-        val hasOn = listOf("turn on", "enable", " on", "ऑन", "चालू", "शुरू").any { low.contains(it) }
-        val hasOff = listOf("turn off", "disable", " off", "ऑफ", "बंद").any { low.contains(it) }
-        val wantOn: Boolean? = when { hasOn && !hasOff -> true; hasOff && !hasOn -> false; else -> null }
-
-        fun runAct(act: String, block: JSONObject.() -> Unit = {}): Pair<Boolean, String?> {
-            val o = JSONObject().apply { put("action", act); block() }
-            return bridge.executeAction(act, o)
-        }
-
-        if (matchCmd(low, "next")) return runAct("next")
-        if (matchCmd(low, "previous")) return runAct("previous")
-        if (matchCmd(low, "rewind")) return runAct("rewind")
-        if (matchCmd(low, "forward")) return runAct("forward")
-        if (matchCmd(low, "bg_play")) return runAct(if (mentionsSettings) "settings_bg_play" else "player_bg_play") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "auto_play")) return runAct(if (mentionsSettings) "settings_auto_play" else "player_auto_play") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "repeat")) return runAct("repeat") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "shuffle")) return runAct("shuffle") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "favorite")) return runAct("favorite") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "orientation")) return runAct("orientation")
-        if (matchCmd(low, "equalizer")) return runAct(if (mentionsSettings && wantOn != null) "settings_equalizer" else "equalizer") { wantOn?.let { put("enabled", it) } }
-        if (matchCmd(low, "open_settings")) return runAct("open_settings") { put("section", low) }
-        val safePlay = low.replace("प्लेलिस्ट", " ").replace("प्लेबैक", " ").replace("playlist", " ").replace("playback", " ")
-        if (matchCmd(safePlay, "pause")) return runAct("pause")
-        if (matchCmd(safePlay, "play")) return runAct("play")
-        return false to null
-    }
-
-    private fun processAiCommands(replyText: String, origUserText: String): String {
-        var work = replyText.replace(Regex("<think>[\\s\\S]*?</think>\\s*"), "")
-        val mediaRegex = Regex("\\[\\[MEDIA_CMD\\]\\]([\\s\\S]*?)\\[\\[/MEDIA_CMD\\]\\]")
-        mediaRegex.findAll(work).forEach { m ->
-            val raw = m.groupValues[1].trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            try {
-                val arr = JSONObject(raw).optJSONArray("tasks")
-                if (arr != null) {
-                    val playUrls = mutableListOf<String>()
-                    var playMode = "audio"; var playQ = ""
-                    for (i in 0 until arr.length()) {
-                        val tk = arr.optJSONObject(i) ?: continue
-                        val act = tk.optString("action", "").lowercase()
-                        if (act == "download") {
-                            val u = tk.optString("url", "")
-                            if (u.startsWith("http")) {
-                                onlineStream.startDownloadFromAi(u, tk.optString("type", "video"), tk.optString("quality", ""), tk.optString("format", ""), tk.optString("title", ""))
-                            }
-                        } else if (act == "play" || act == "play_queue") {
-                            playMode = if (tk.optString("type", "audio").lowercase() == "video") "video" else "audio"
-                            playQ = tk.optString("quality", "")
-                            val uArr = tk.optJSONArray("urls")
-                            if (uArr != null) {
-                                for (j in 0 until uArr.length()) {
-                                    val u = uArr.optString(j, "")
-                                    if (u.startsWith("http")) playUrls.add(u)
-                                }
-                            }
-                            val su = tk.optString("url", "")
-                            if (su.startsWith("http") && playUrls.isEmpty()) playUrls.add(su)
-                        }
-                    }
-                    if (playUrls.isNotEmpty()) {
-                        mainHandler.postDelayed({ onlineStream.playLinksFromAi(playUrls, playMode, playQ) }, 200)
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        work = work.replace(mediaRegex, "").trim()
-
-        val playerRegex = Regex("\\[\\[PLAYER_CMD\\]\\]([\\s\\S]*?)\\[\\[/PLAYER_CMD\\]\\]")
-        val results = mutableListOf<String>()
-        playerRegex.findAll(work).forEach { m ->
-            val raw = m.groupValues[1].trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-            try {
-                val obj = JSONObject(raw)
-                val list = mutableListOf<JSONObject>()
-                val arr = obj.optJSONArray("actions")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) arr.optJSONObject(i)?.let { list.add(it) }
-                } else if (obj.has("action")) {
-                    list.add(obj)
-                }
-                if (isPersonalAssistantEnabled()) {
-                    for (cmd in list) {
-                        val act = cmd.optString("action", "").lowercase()
-                        val (_, resMsg) = if (act == "end_live" || act == "stop_live") {
-                            stopLiveMode(false); true to "Live mode ended."
-                        } else {
-                            bridge.executeAction(act, cmd)
-                        }
-                        if (!resMsg.isNullOrEmpty()) results.add(resMsg)
-                    }
-                }
-            } catch (_: Exception) {}
-        }
-        work = work.replace(playerRegex, "").trim()
-        if (work.isEmpty() && results.isNotEmpty()) work = results.joinToString(" ")
-        return work
-    }
-
-    private fun buildSystemPrompt(): String {
-        val sb = StringBuilder()
-        sb.append("You are a helpful AI assistant inside Advance Media Player, built for blind users using TalkBack/Jieshuo screen readers. Keep answers clear, well organized, and avoid tables. ")
-        sb.append("You ONLY accept Audio and Video files up to 1 GB (max 3 files). ")
-        sb.append("For media link download/play requests, append [[MEDIA_CMD]]{\"tasks\":[{\"action\":\"download\",\"url\":\"...\",\"type\":\"video\",\"quality\":\"720p\",\"format\":\"MP4\"},{\"action\":\"play_queue\",\"urls\":[\"...\"],\"type\":\"audio\"}]}[[/MEDIA_CMD]]. ")
-        when (getEmojiMode()) {
-            "more" -> sb.append("Use plenty of relevant emojis. ")
-            "less" -> sb.append("Use almost no emojis. ")
-        }
-        val tone = getToneMode()
-        if (tone != "default") sb.append("Speak in a $tone tone. ")
-        val ci = getCustomInstruction()
-        if (ci.isNotEmpty()) sb.append("User custom instructions: $ci. ")
-        if (isPersonalAssistantEnabled()) {
-            sb.append(bridge.getStatusSnapshot()).append(" ")
-            sb.append("You can control the player, folders, playlists, equalizer, rename files, and settings via [[PLAYER_CMD]]{\"actions\":[{\"action\":\"...\"}]}[[/PLAYER_CMD]]. Never delete files or folders. Valid actions: end_live, play, pause, play_pause, next, previous, rewind (seconds), forward (seconds), seek_to (time), ab_loop (start, end), loop_toggle, speed (value), pitch (value), set_volume (percent), repeat, shuffle, favorite, orientation, equalizer, apply_effect (effect), reset_equalizer, player_bg_play, player_sleep_timer (seconds), player_auto_play, settings_bg_play, settings_auto_play, open_settings (section), open_folder (folder), rename_file (target, new_name), create_playlist (name), play_media_by_name (query), play_last_track, file_info (target). ")
-            val cmds = loadCustomCommands()
-            if (cmds.isNotEmpty()) sb.append("Custom voice commands: ${cmds.joinToString(" | ")}. ")
-        }
-        val lc = getLangCode()
-        if (lc == "auto") sb.append("Reply in the same language the user uses.")
-        else sb.append("Reply only in ${languages.find { it.first == lc }?.second ?: lc}.")
-        return sb.toString()
-    }
-
-    private val chatHistory = mutableListOf<ChatMsg>()
-    private var selectedModelKey: String
-        get() = sp.getString("last_selection", "AUTO") ?: "AUTO"
-        set(v) { sp.edit().putString("last_selection", v).apply() }
-
-    private fun callAiProvidersAsync(
-        userText: String,
-        atts: List<ChatAttachment>,
-        cb: (ok: Boolean, reply: String, aiName: String, model: String) -> Unit
-    ) {
-        Thread {
-            val needGemini = atts.any { it.kind == "audio" || it.kind == "video" }
-            val plan = mutableListOf<Pair<AiProvider, String>>()
-            val sel = selectedModelKey
-            if (sel != "AUTO" && sel.contains("|")) {
-                val (pid, mod) = sel.split("|", limit = 2)
-                val p = providers.find { it.id == pid }
-                if (p != null && getKey(p.id).isNotEmpty()) plan.add(p to mod)
-            }
-            if (plan.isEmpty()) {
-                for (p in providers) {
-                    if (getKey(p.id).isNotEmpty() && (!needGemini || p.kind == "gemini")) {
-                        val m = getPrefModel(p.id)
-                        if (m.isNotEmpty()) plan.add(p to m)
+                executor.execute {
+                    val (ok, raw, _) = callLlmSync(spoken, "Output only [[PLAYER_CMD]]{\"command\":\"...\"}[[/PLAYER_CMD]] or [[CANCEL_CMD]].", emptyList())
+                    if (ok && !raw.contains("[[CANCEL_CMD]]")) {
+                        val rep = handleEmbeddedCommands(raw)
+                        if (rep.isNotEmpty()) handler.post { speak(rep, "cmd") }
                     }
                 }
             }
-            if (plan.isEmpty()) {
-                mainHandler.post { cb(false, "Please add a valid API key in AI Settings first.", "", "") }
-                return@Thread
-            }
-
-            val gKey = getKey("gemini")
-            for (a in atts) {
-                if (a.rawBytes != null) {
-                    a.b64 = Base64.encodeToString(a.rawBytes, Base64.NO_WRAP)
-                } else if (a.path != null) {
-                    val f = File(a.path)
-                    if (f.length() <= 4 * 1024 * 1024) {
-                        a.b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
-                    } else if (gKey.isNotEmpty()) {
-                        a.fileUri = uploadToGeminiFilesApi(f, a.mime, gKey)
-                    }
-                }
-            }
-
-            val sysPrompt = buildSystemPrompt()
-            val hist = chatHistory.filter { (it.role == "user" || it.role == "assistant") && !it.skip }.takeLast(12)
-            val errors = mutableListOf<String>()
-
-            for ((prov, model) in plan) {
-                val key = getKey(prov.id)
-                try {
-                    val urlStr: String
-                    val body: String
-                    val headers = mutableMapOf("Content-Type" to "application/json")
-                    if (prov.kind == "gemini") {
-                        urlStr = "${prov.base}/models/$model:generateContent?key=$key"
-                        val contents = JSONArray()
-                        val msgsToUse = if (hist.isEmpty()) listOf(ChatMsg("user", userText)) else hist
-                        msgsToUse.forEachIndexed { idx, m ->
-                            val parts = JSONArray().apply { put(JSONObject().put("text", m.text)) }
-                            if (idx == msgsToUse.lastIndex) {
-                                for (a in atts) {
-                                    if (a.fileUri != null) {
-                                        parts.put(JSONObject().put("file_data", JSONObject().put("mime_type", a.mime).put("file_uri", a.fileUri)))
-                                    } else if (a.b64 != null) {
-                                        parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", a.mime).put("data", a.b64)))
-                                    }
-                                }
-                            }
-                            contents.put(JSONObject().put("role", if (m.role == "assistant") "model" else "user").put("parts", parts))
-                        }
-                        body = JSONObject().apply {
-                            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))))
-                            put("contents", contents)
-                        }.toString()
-                    } else {
-                        urlStr = "${prov.base}/chat/completions"
-                        headers["Authorization"] = "Bearer $key"
-                        val messages = JSONArray().apply { put(JSONObject().put("role", "system").put("content", sysPrompt)) }
-                        val msgsToUse = if (hist.isEmpty()) listOf(ChatMsg("user", userText)) else hist
-                        for (m in msgsToUse) messages.put(JSONObject().put("role", m.role).put("content", m.text))
-                        body = JSONObject().put("model", model).put("messages", messages).toString()
-                    }
-
-                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"; connectTimeout = 20000; readTimeout = 120000; doOutput = true
-                        for ((hk, hv) in headers) setRequestProperty(hk, hv)
-                    }
-                    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-                    val code = conn.responseCode
-                    val stream = if (code >= 400) conn.errorStream else conn.inputStream
-                    val respText = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                    conn.disconnect()
-
-                    if (code in 200..299) {
-                        val reply = parseProviderReply(prov.kind, respText)
-                        if (!reply.isNullOrBlank()) {
-                            mainHandler.post { cb(true, reply, prov.name, model) }
-                            return@Thread
-                        }
-                    } else {
-                        errors.add("${prov.name} ($code)")
-                    }
-                } catch (e: Exception) {
-                    errors.add("${prov.name}: ${e.message}")
-                }
-            }
-            mainHandler.post { cb(false, "Could not get an answer.\n${errors.joinToString("\n")}", "", "") }
-        }.start()
-    }
-
-    private fun uploadToGeminiFilesApi(file: File, mime: String, gKey: String): String? {
-        return try {
-            val conn = (URL("https://generativelanguage.googleapis.com/upload/v1beta/files?uploadType=media&key=$gKey").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"; connectTimeout = 20000; readTimeout = 300000; doOutput = true
-                setRequestProperty("Content-Type", mime)
-                setFixedLengthStreamingMode(file.length())
-            }
-            BufferedOutputStream(conn.outputStream, 65536).use { out ->
-                BufferedInputStream(FileInputStream(file), 65536).use { ins ->
-                    ins.copyTo(out, 65536)
-                }
-            }
-            val code = conn.responseCode
-            val txt = (if (code >= 400) conn.errorStream else conn.inputStream)?.bufferedReader()?.use { it.readText() } ?: ""
-            conn.disconnect()
-            if (code in 200..299) {
-                val obj = JSONObject(txt)
-                val fObj = obj.optJSONObject("file") ?: obj
-                fObj.optString("uri", "").ifEmpty { null }
-            } else null
-        } catch (_: Exception) { null }
-    }
-
-    private fun parseProviderReply(kind: String, jsonText: String): String? {
-        return try {
-            val obj = JSONObject(jsonText)
-            if (kind == "gemini") {
-                val parts = obj.optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")
-                val acc = StringBuilder()
-                if (parts != null) {
-                    for (i in 0 until parts.length()) {
-                        val p = parts.optJSONObject(i) ?: continue
-                        if (!p.optBoolean("thought", false)) acc.append(p.optString("text", ""))
-                    }
-                }
-                acc.toString().trim().ifEmpty { null }
-            } else {
-                obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("message")?.optString("content", "")?.trim()?.ifEmpty { null }
-            }
-        } catch (_: Exception) { null }
-    }
-
-    fun openHomeAi() = openAiWindow("home", null, null, null, false, 0)
-
-    fun openPlayerAskAi(filePath: String, posMs: Int, isVideo: Boolean) =
-        openAiWindow("player", filePath, null, null, isVideo, posMs)
-
-    fun openOnlineStreamAskAi(title: String, url: String, site: String, isVideo: Boolean, posMs: Int) =
-        openAiWindow("online", null, url, "$title|$site", isVideo, posMs)
-
-    private fun openAiWindow(mode: String, filePath: String?, onlineUrl: String?, onlineMeta: String?, isVideo: Boolean, posMs: Int) {
-        val dlg = Dialog(activity)
-        val pendingAtts = mutableListOf<ChatAttachment>()
-        var isBusy = false
-        chatHistory.clear()
-
-        val root = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); setPadding(dp(8), dp(8), dp(8), dp(8))
-        }
-        fun mkBtn(txt: String, sz: Float = 12f, fn: () -> Unit): Button = Button(activity).apply {
-            setAllCaps(false); text = txt; contentDescription = txt; textSize = sz
-            setTextColor(Color.WHITE); setBackgroundColor(Color.parseColor("#2A3441"))
-            setSingleLine(true); minHeight = dp(36); minimumHeight = dp(36)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-            setOnClickListener { fn() }
-        }
-
-        val chatBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val chatScroll = ScrollView(activity).apply { addView(chatBox) }
-        val attachBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
-        lateinit var modelBtn: Button
-        lateinit var sendBtn: Button
-        lateinit var inputBox: EditText
-        lateinit var renderAll: () -> Unit
-        lateinit var sendPrompt: (String, List<ChatAttachment>) -> Unit
-
-        fun refreshModelBtn() {
-            val k = selectedModelKey
-            modelBtn.text = if (k == "AUTO") "Auto" else k.substringAfter("|").take(12)
-        }
-
-        val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        topBar.addView(mkBtn("Back") {
-            if (mode == "home" && chatHistory.isNotEmpty()) { chatHistory.clear(); renderAll() } else dlg.dismiss()
         })
-        topBar.addView(mkBtn("Settings") { openAiSettingsDialog { refreshModelBtn() } })
-        topBar.addView(TextView(activity).apply {
-            text = if (mode == "home") "AI Assistant" else "Ask AI"
-            setTextColor(Color.WHITE); textSize = 16f; setTypeface(null, Typeface.BOLD); gravity = Gravity.CENTER
-        }, lp(0, -2, 1f))
-        modelBtn = mkBtn("Auto") { openModelPickerDialog { refreshModelBtn() } }
-        if (mode == "home") {
-            topBar.addView(modelBtn)
-            topBar.addView(mkBtn("More") {
-                AlertDialog.Builder(activity).setTitle("More options")
-                    .setItems(arrayOf("New chat", "Settings")) { _, w ->
-                        if (w == 0) { chatHistory.clear(); renderAll() } else openAiSettingsDialog { refreshModelBtn() }
-                    }.show()
-            })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         }
-        root.addView(topBar, lp(-1, -2))
-        root.addView(chatScroll, lp(-1, 0, 1f))
-        root.addView(attachBox, lp(-1, -2))
-
-        fun refreshAttachBox() {
-            attachBox.removeAllViews()
-            pendingAtts.forEachIndexed { idx, a ->
-                val r = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                r.addView(TextView(activity).apply { text = "Attached: ${a.name}"; setTextColor(Color.WHITE); textSize = 13f }, lp(0, -2, 1f))
-                r.addView(mkBtn("Remove", 11f) { pendingAtts.removeAt(idx); refreshAttachBox() })
-                attachBox.addView(r, lp(-1, -2))
-            }
-            attachBox.visibility = if (pendingAtts.isEmpty()) View.GONE else View.VISIBLE
-        }
-
-        val inputRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        if (mode == "home") {
-            inputRow.addView(mkBtn("+", 13f) {
-                openAttachmentPickerDialog(pendingAtts) { refreshAttachBox() }
-            })
-        } else {
-            inputRow.addView(modelBtn)
-        }
-        inputBox = EditText(activity).apply {
-            hint = "Ask me anything"; maxLines = 4; setTextColor(Color.WHITE); setHintTextColor(Color.parseColor("#90A4AE"))
-        }
-        inputRow.addView(inputBox, lp(0, -2, 1f))
-
-        var chatMicRec: SpeechRecognizer? = null
-        val micBtn = mkBtn("Mic", 11f) {
-            if (chatMicRec != null) {
-                try { chatMicRec?.stopListening(); chatMicRec?.destroy() } catch (_: Exception) {}
-                chatMicRec = null
-                return@mkBtn
-            }
-            try {
-                val sr = SpeechRecognizer.createSpeechRecognizer(activity)
-                chatMicRec = sr
-                sr.setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(p: Bundle?) {}
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(v: Float) {}
-                    override fun onBufferReceived(b: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
-                    override fun onPartialResults(b: Bundle?) {}
-                    override fun onEvent(t: Int, b: Bundle?) {}
-                    override fun onError(code: Int) { chatMicRec = null }
-                    override fun onResults(b: Bundle?) {
-                        val spk = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
-                        chatMicRec = null
-                        if (spk.isNotEmpty()) {
-                            val old = inputBox.text.toString()
-                            inputBox.setText(if (old.isEmpty()) spk else "$old $spk")
-                            inputBox.setSelection(inputBox.text.length)
-                        }
-                    }
-                })
-                sr.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                })
-            } catch (_: Exception) {}
-        }
-        inputRow.addView(micBtn)
-
-        sendBtn = mkBtn("Send", 11f) {
-            val txt = inputBox.text.toString().trim()
-            if (txt.isEmpty() && pendingAtts.isEmpty()) return@mkBtn
-            inputBox.setText("")
-            val sendAtts = pendingAtts.toMutableList()
-            if (mode == "player" && sendAtts.isEmpty() && filePath != null && File(filePath).exists()) {
-                val f = File(filePath)
-                sendAtts.add(ChatAttachment(f.name, filePath, null, if (isVideo) "video/mp4" else "audio/mpeg", if (isVideo) "video" else "audio", f.length()))
-            }
-            pendingAtts.clear(); refreshAttachBox()
-            sendPrompt(txt, sendAtts)
-        }
-        inputRow.addView(sendBtn)
-        inputRow.addView(mkBtn("Live Mode", 11f) { startLiveMode(true) })
-        root.addView(inputRow, lp(-1, -2))
-
-        fun buildFrameAttachment(): ChatAttachment? {
-            if (filePath == null || !File(filePath).exists()) return null
-            return try {
-                val ret = MediaMetadataRetriever()
-                ret.setDataSource(filePath)
-                val bmp = ret.getFrameAtTime(max(0L, posMs.toLong() * 1000L), MediaMetadataRetriever.OPTION_CLOSEST)
-                    ?: ret.getFrameAtTime(0)
-                ret.release()
-                if (bmp != null) {
-                    val bos = ByteArrayOutputStream()
-                    bmp.compress(Bitmap.CompressFormat.JPEG, 82, bos)
-                    val bytes = bos.toByteArray()
-                    bmp.recycle()
-                    ChatAttachment("scene.jpg", null, bytes, "image/jpeg", "image", bytes.size.toLong())
-                } else null
-            } catch (_: Exception) { null }
-        }
-
-        renderAll = {
-            chatBox.removeAllViews()
-            if (chatHistory.isEmpty()) {
-                val h = TextView(activity).apply {
-                    text = when (mode) {
-                        "player" -> "Ask AI: ${File(filePath ?: "").name}"
-                        "online" -> "Ask AI: ${onlineMeta?.substringBefore("|") ?: "Online Stream"}"
-                        else -> "Welcome. How can I help you?"
-                    }
-                    setTextColor(Color.WHITE); textSize = 18f; setTypeface(null, Typeface.BOLD); setPadding(dp(8), dp(10), dp(8), dp(8))
-                }
-                chatBox.addView(h, lp(-1, -2))
-                if (mode == "player") {
-                    val f = File(filePath ?: "")
-                    val fullAtt = if (f.exists()) listOf(ChatAttachment(f.name, filePath, null, if (isVideo) "video/mp4" else "audio/mpeg", if (isVideo) "video" else "audio", f.length())) else emptyList()
-                    if (isVideo) {
-                        chatBox.addView(mkBtn("Describe current scene", 14f) {
-                            val fr = buildFrameAttachment()
-                            sendPrompt("Describe this current video scene in clear detail for a blind user.", if (fr != null) listOf(fr) else fullAtt)
-                        }, lp(-1, -2))
-                        chatBox.addView(mkBtn("Summarize the video", 14f) { sendPrompt("Provide a clear summary of this video.", fullAtt) }, lp(-1, -2))
-                        chatBox.addView(mkBtn("Describe entire video", 14f) { sendPrompt("Describe this entire video from start to end.", fullAtt) }, lp(-1, -2))
-                    } else {
-                        chatBox.addView(mkBtn("Summarize audio", 14f) { sendPrompt("Provide a clear summary of this audio.", fullAtt) }, lp(-1, -2))
-                        chatBox.addView(mkBtn("Transcribe entire audio", 14f) { sendPrompt("Transcribe this entire audio accurately.", fullAtt) }, lp(-1, -2))
-                    }
-                } else if (mode == "online") {
-                    chatBox.addView(mkBtn("Summarize this link", 14f) { sendPrompt("Summarize this media: $onlineMeta ($onlineUrl)", emptyList()) }, lp(-1, -2))
-                    chatBox.addView(mkBtn("Key points & details", 14f) { sendPrompt("List key points of this media: $onlineMeta ($onlineUrl)", emptyList()) }, lp(-1, -2))
-                } else {
-                    for (p in starterPool.shuffled().take(3)) {
-                        chatBox.addView(mkBtn(p, 14f) { sendPrompt(p, emptyList()) }, lp(-1, -2).apply { topMargin = dp(4) })
-                    }
-                }
-            } else {
-                for (m in chatHistory) {
-                    chatBox.addView(TextView(activity).apply {
-                        text = if (m.role == "user") "You" else "Answered by ${m.ai} (${m.model})"
-                        setTextColor(Color.parseColor("#90CAF9")); textSize = 14f; setTypeface(null, Typeface.BOLD)
-                        setPadding(dp(8), dp(10), dp(8), dp(2))
-                    })
-                    chatBox.addView(TextView(activity).apply {
-                        text = m.text; setTextColor(Color.WHITE); textSize = 16f; setTextIsSelectable(true)
-                        setPadding(dp(8), dp(2), dp(8), dp(6))
-                    })
-                    if (m.role == "assistant") {
-                        val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                        actRow.addView(mkBtn("Copy", 11f) {
-                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("AI", m.text))
-                            Toast.makeText(activity, "Copied", Toast.LENGTH_SHORT).show()
-                        }, lp(0, -2, 1f))
-                        lateinit var playBtn: Button
-                        playBtn = mkBtn("Play", 11f) {
-                            if (activePlayBtn == playBtn) resetSpeaking() else ttsSpeak(m.text, playBtn)
-                        }
-                        actRow.addView(playBtn, lp(0, -2, 1f))
-                        chatBox.addView(actRow, lp(-1, -2))
-                    }
-                }
-            }
-            mainHandler.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
-        }
-
-        sendPrompt = { promptText, atts ->
-            if (!isBusy) {
-                chatHistory.add(ChatMsg("user", promptText, att = atts.joinToString(", ") { it.name }))
-                renderAll()
-                if (!anyKey()) {
-                    val (handled, offReply) = tryExecuteLocalCommand(promptText, true)
-                    if (handled && !offReply.isNullOrEmpty()) {
-                        chatHistory.add(ChatMsg("assistant", offReply, "Personal Assistant", "Offline"))
-                        renderAll()
-                    } else {
-                        Toast.makeText(activity, "Please add an API key in AI Settings first", Toast.LENGTH_LONG).show()
-                    }
-                } else {
-                    isBusy = true
-                    chatBox.addView(TextView(activity).apply { text = "Processing..."; setTextColor(Color.YELLOW); setPadding(dp(8), dp(8), dp(8), dp(8)) })
-                    callAiProvidersAsync(promptText, atts) { ok, rep, aiName, modName ->
-                        isBusy = false
-                        val finalRep = if (ok) processAiCommands(rep, promptText) else rep
-                        chatHistory.add(ChatMsg("assistant", finalRep, aiName.ifEmpty { "AI" }, modName))
-                        renderAll()
-                        if (ok && isAutoReadEnabled()) ttsSpeak(finalRep, null)
-                    }
-                }
-            }
-        }
-
-        refreshModelBtn()
-        renderAll()
-        dlg.setOnDismissListener {
-            if (isLiveModeActive && !isBgLiveConversationEnabled()) stopLiveMode(true)
-            resetSpeaking()
-        }
-        dlg.setContentView(root)
-        dlg.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.BLACK))
-            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
-        dlg.show()
+        sr.startListening(intent)
     }
 
-    private fun openAttachmentPickerDialog(targetList: MutableList<ChatAttachment>, onDone: () -> Unit) {
-        val folders = config.scanAllDeviceMediaFolders("all")
-        val files = mutableListOf<File>()
-        for (fld in folders) {
-            File(fld.path).listFiles()?.forEach { f ->
-                if (f.isFile && config.getMediaTypeByExt(f.name) != null) files.add(f)
+    private fun startVoiceDictation(onResult: (String) -> Unit) {
+        val sr = SpeechRecognizer.createSpeechRecognizer(activity)
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+            override fun onError(error: Int) { runCatching { sr.destroy() } }
+            override fun onResults(results: Bundle?) {
+                val text = results?.getStringArrayList(RecognizerIntent.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                runCatching { sr.destroy() }
+                if (text.isNotEmpty()) onResult(text)
             }
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
         }
-        files.sortByDescending { it.lastModified() }
-        val names = files.take(80).map { it.name }.toTypedArray()
-        val checked = BooleanArray(names.size)
-        AlertDialog.Builder(activity)
-            .setTitle("Attach Audio / Video (Max 3)")
-            .setMultiChoiceItems(names, checked) { _, which, isChecked -> checked[which] = isChecked }
-            .setPositiveButton("Done") { _, _ ->
-                targetList.clear()
-                for (i in checked.indices) {
-                    if (checked[i] && targetList.size < 3) {
-                        val f = files[i]
-                        val mType = config.getMediaTypeByExt(f.name) ?: "audio"
-                        targetList.add(ChatAttachment(f.name, f.absolutePath, null, if (mType == "video") "video/mp4" else "audio/mpeg", mType, f.length()))
-                    }
-                }
-                onDone()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openModelPickerDialog(onPicked: () -> Unit) {
-        val opts = mutableListOf("AUTO" to "Auto - best AI for each message")
-        for (p in providers) {
-            if (getKey(p.id).isNotEmpty()) {
-                for (m in getModels(p.id)) opts.add("${p.id}|$m" to "${p.name} - $m")
-            }
-        }
-        val labels = opts.map { (k, lbl) -> (if (k == selectedModelKey) "Selected: " else "") + lbl }.toTypedArray()
-        AlertDialog.Builder(activity)
-            .setTitle("Select Model (Personal Assistant: ${if (isPersonalAssistantEnabled()) "ON" else "OFF"})")
-            .setNeutralButton("Toggle Assistant") { _, _ ->
-                setPersonalAssistantEnabled(!isPersonalAssistantEnabled())
-                Toast.makeText(activity, "Personal Assistant: ${if (isPersonalAssistantEnabled()) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
-            }
-            .setItems(labels) { _, w ->
-                val (k, _) = opts[w]
-                selectedModelKey = k
-                if (k.contains("|")) setPrefModel(k.substringBefore("|"), k.substringAfter("|"))
-                onPicked()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun openAiSettingsDialog(onChanged: () -> Unit) {
-        val items = arrayOf(
-            "API Settings (Add / Manage Keys)",
-            "Customise AI (Emoji / Tone / Custom Instruction)",
-            "Voice Settings (TTS / Custom Commands / Background Live)",
-            "Language: ${languages.find { it.first == getLangCode() }?.second ?: "Auto"}"
-        )
-        AlertDialog.Builder(activity)
-            .setTitle("AI Settings")
-            .setItems(items) { _, w ->
-                when (w) {
-                    0 -> openApiSettingsDialog(onChanged)
-                    1 -> openCustomiseAiDialog()
-                    2 -> openVoiceSettingsDialog()
-                    3 -> {
-                        val labels = languages.map { (c, n) -> (if (c == getLangCode()) "Selected: " else "") + n }.toTypedArray()
-                        AlertDialog.Builder(activity).setTitle("Language").setItems(labels) { _, li ->
-                            setLangCode(languages[li].first)
-                        }.show()
-                    }
-                }
-            }
-            .setNegativeButton("Back", null)
-            .show()
-    }
-
-    private fun openApiSettingsDialog(onChanged: () -> Unit) {
-        val provNames = providers.map { p ->
-            val k = getRawKey(p.id)
-            val status = when { k.isEmpty() -> "No Key"; isKeyDisabled(p.id) -> "Disabled"; else -> "Saved" }
-            "${p.name} ($status)"
-        }.toTypedArray()
-        AlertDialog.Builder(activity)
-            .setTitle("API Settings")
-            .setItems(provNames) { _, idx ->
-                val p = providers[idx]
-                val et = EditText(activity).apply { setText(getRawKey(p.id)); hint = p.hint }
-                AlertDialog.Builder(activity)
-                    .setTitle(p.name)
-                    .setView(et)
-                    .setPositiveButton("Save") { _, _ ->
-                        val k = et.text.toString().trim()
-                        if (k.isNotEmpty()) { setKey(p.id, k); Toast.makeText(activity, "API key saved", Toast.LENGTH_SHORT).show() }
-                        onChanged()
-                    }
-                    .setNeutralButton(if (isKeyDisabled(p.id)) "Enable" else "Disable") { _, _ ->
-                        setKeyDisabled(p.id, !isKeyDisabled(p.id)); onChanged()
-                    }
-                    .setNegativeButton("Remove") { _, _ -> removeKey(p.id); onChanged() }
-                    .show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun openCustomiseAiDialog() {
-        val et = EditText(activity).apply { setText(getCustomInstruction()); hint = "Write custom instruction" }
-        AlertDialog.Builder(activity)
-            .setTitle("Customise AI (Emoji: ${getEmojiMode()}, Tone: ${getToneMode()})")
-            .setView(et)
-            .setPositiveButton("Save Instruction") { _, _ -> setCustomInstruction(et.text.toString()) }
-            .setNeutralButton("Emoji / Tone") { _, _ ->
-                AlertDialog.Builder(activity).setTitle("Tone")
-                    .setItems(arrayOf("default", "friendly", "aggressive", "formal", "casual")) { _, w ->
-                        setToneMode(arrayOf("default", "friendly", "aggressive", "formal", "casual")[w])
-                    }.show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openVoiceSettingsDialog() {
-        val items = arrayOf(
-            "Custom Command",
-            "Read emojis in TTS: ${if (isTtsReadEmojiEnabled()) "ON" else "OFF"}",
-            "Auto read messages: ${if (isAutoReadEnabled()) "ON" else "OFF"}",
-            "Background Live Conversation: ${if (isBgLiveConversationEnabled()) "ON" else "OFF"}",
-            "Test Voice"
-        )
-        AlertDialog.Builder(activity)
-            .setTitle("Voice Settings")
-            .setItems(items) { _, w ->
-                when (w) {
-                    0 -> {
-                        val et = EditText(activity).apply { hint = "e.g. next song = next" }
-                        AlertDialog.Builder(activity).setTitle("Add Custom Command").setView(et)
-                            .setPositiveButton("Save") { _, _ ->
-                                val v = et.text.toString().trim()
-                                if (v.isNotEmpty()) { val l = loadCustomCommands(); l.add(v); saveCustomCommands(l) }
-                            }.setNegativeButton("Cancel", null).show()
-                    }
-                    1 -> setTtsReadEmojiEnabled(!isTtsReadEmojiEnabled())
-                    2 -> setAutoReadEnabled(!isAutoReadEnabled())
-                    3 -> setBgLiveConversationEnabled(!isBgLiveConversationEnabled())
-                    4 -> ttsSpeak("This is a test of the selected text to speech engine.")
-                }
-            }
-            .setNegativeButton("Back", null)
-            .show()
+        sr.startListening(intent)
     }
 }

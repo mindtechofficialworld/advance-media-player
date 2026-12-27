@@ -1,4 +1,4 @@
-name: Build Advance Media Player APK
+name: Build Signed Release APK
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  build-apk:
+  build-release-apk:
     runs-on: ubuntu-latest
 
     steps:
@@ -22,32 +22,44 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Gradle 8.7
+      - name: Setup Gradle 8.8
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.8'
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Decode Release Keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > "${{ github.workspace }}/release.keystore"
 
-      - name: Copy APK with clean name
+      - name: Build Signed Release APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ github.workspace }}/release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Copy & Verify Signed Release APK
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/AdvanceMediaPlayer-v1.0.0.apk
+          APK_NAME="AdvanceMediaPlayer-v1.0.${{ github.run_number }}-signed.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+          rm -f "${{ github.workspace }}/release.keystore"
+          echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
 
-      - name: Upload APK Artifact
+      - name: Upload Signed APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AdvanceMediaPlayer-APK
-          path: dist/AdvanceMediaPlayer-v1.0.0.apk
+          name: AdvanceMediaPlayer-Signed-Release-APK
+          path: dist/${{ env.APK_NAME }}
           retention-days: 90
 
-      - name: Publish GitHub Release with APK
+      - name: Publish GitHub Release with Signed APK
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.0.${{ github.run_number }}
-          name: Advance Media Player v1.0.${{ github.run_number }}
+          name: Advance Media Player v1.0.${{ github.run_number }} (Signed Release)
           body: |
-            Automatic APK build of **Advance Media Player** (Kotlin / Android).
-            Download `AdvanceMediaPlayer-v1.0.0.apk` below and install on your Android phone.
-          files: dist/AdvanceMediaPlayer-v1.0.0.apk
+            Signed Release APK build of **Advance Media Player** (Kotlin / Android).
+            Download `${{ env.APK_NAME }}` below and install on your Android device.
+          files: dist/${{ env.APK_NAME }}
