@@ -1527,7 +1527,7 @@ class AiAssistantManager(
             override fun onEvent(eventType: Int, params: Bundle?) {}
             override fun onError(error: Int) { runCatching { sr.destroy() } }
             override fun onResults(results: Bundle?) {
-                val text = results?.getStringArrayList(RecognizerIntent.RESULTS_RECOGNITION)?.firstOrNull()?.trim() ?: ""
+                val text = results?.getStringArrayList("results_recognition")?.firstOrNull()?.trim() ?: ""
                 runCatching { sr.destroy() }
                 if (text.isNotEmpty()) onResult(text)
             }
