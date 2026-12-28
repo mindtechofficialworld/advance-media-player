@@ -1169,6 +1169,90 @@ class DialogsManager(
         return null
     }
 
+    fun createBookmarkMergedClip(
+        segments: List<BookmarkSegment>,
+        baseName: String,
+        isAudioOnly: Boolean
+    ): String? {
+        if (segments.isEmpty()) return null
+        if (segments.size == 1) {
+            val s = segments[0]
+            return createBookmarkTrimmedClip(s.filePath, baseName, s.startMs, s.endMs, isAudioOnly)
+        }
+        val dir = config.getBookmarksStorageDir()
+        val ext = if (isAudioOnly) "m4a" else "mp4"
+        val cleanName = baseName.replace(Regex("[^a-zA-Z0-9_\\- ]"), "_").trim().ifEmpty { "bookmark" }
+        val dstFile = File(dir, "${cleanName}_${System.currentTimeMillis()}.$ext")
+        return runCatching {
+            val firstEx = MediaExtractor().apply { setDataSource(segments[0].filePath) }
+            val muxer = MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var audioTrackIdx = -1
+            var videoTrackIdx = -1
+            var muxAudioIdx = -1
+            var muxVideoIdx = -1
+            var maxBuf = 256 * 1024
+            for (i in 0 until firstEx.trackCount) {
+                val fmt = firstEx.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/") && muxAudioIdx == -1) {
+                    audioTrackIdx = i
+                    muxAudioIdx = muxer.addTrack(fmt)
+                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = max(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                } else if (!isAudioOnly && mime.startsWith("video/") && muxVideoIdx == -1) {
+                    videoTrackIdx = i
+                    muxVideoIdx = muxer.addTrack(fmt)
+                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = max(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+            }
+            firstEx.release()
+            if (muxAudioIdx == -1 && muxVideoIdx == -1) {
+                muxer.release(); return null
+            }
+            muxer.start()
+            val buf = ByteBuffer.allocate(maxBuf)
+            val info = MediaCodec.BufferInfo()
+            var timelineOffsetUs = 0L
+
+            for (seg in segments) {
+                if (!File(seg.filePath).exists() || seg.endMs <= seg.startMs) continue
+                val ex = MediaExtractor().apply { setDataSource(seg.filePath) }
+                val segMap = mutableMapOf<Int, Int>()
+                for (i in 0 until ex.trackCount) {
+                    val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("audio/") && muxAudioIdx != -1 && !segMap.containsValue(muxAudioIdx)) {
+                        ex.selectTrack(i); segMap[i] = muxAudioIdx
+                    } else if (!isAudioOnly && mime.startsWith("video/") && muxVideoIdx != -1 && !segMap.containsValue(muxVideoIdx)) {
+                        ex.selectTrack(i); segMap[i] = muxVideoIdx
+                    }
+                }
+                if (segMap.isEmpty()) { ex.release(); continue }
+                ex.seekTo(seg.startMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                var maxWrittenPtsUs = 0L
+                while (true) {
+                    val sz = ex.readSampleData(buf, 0)
+                    if (sz < 0) break
+                    val pts = ex.sampleTime
+                    if (pts > seg.endMs * 1000L) break
+                    val mIdx = segMap[ex.sampleTrackIndex]
+                    if (mIdx != null && pts >= seg.startMs * 1000L) {
+                        val relPts = (pts - seg.startMs * 1000L).coerceAtLeast(0L)
+                        info.offset = 0
+                        info.size = sz
+                        info.presentationTimeUs = timelineOffsetUs + relPts
+                        info.flags = ex.sampleFlags
+                        muxer.writeSampleData(mIdx, buf, info)
+                        if (relPts > maxWrittenPtsUs) maxWrittenPtsUs = relPts
+                    }
+                    ex.advance()
+                }
+                timelineOffsetUs += maxWrittenPtsUs + 20_000L
+                ex.release()
+            }
+            muxer.stop(); muxer.release()
+            if (dstFile.exists() && dstFile.length() > 1024L) dstFile.absolutePath else null
+        }.getOrNull()
+    }
+
     fun saveBookmarkFileToDevice(bm: BookmarkItem) {
         if (bm.filePath.startsWith("http") && bm.clipPath.isEmpty()) {
             onSaveOnlineBookmarkToDevice?.invoke(bm)

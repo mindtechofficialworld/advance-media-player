@@ -609,8 +609,9 @@ class AiAssistantManager(
         }
         return runCatching {
             val totalBytes = file.length().coerceAtLeast(1L)
+            val progVerb = if (currentAiMode == "home") "Uploading" else "Processing"
             handler.post {
-                uploadProgressTv?.text = "Uploading 0%"
+                uploadProgressTv?.text = "$progVerb 0%"
                 uploadProgressTv?.visibility = View.VISIBLE
             }
             val initUrl = URL("https://generativelanguage.googleapis.com/upload/v1beta/files?key=$apiKey")
@@ -653,7 +654,7 @@ class AiAssistantManager(
                         val pct = ((sent * 100L) / totalBytes).toInt().coerceIn(0, 100)
                         if (pct != lastPct && (pct - lastPct >= 3 || pct == 100)) {
                             lastPct = pct
-                            handler.post { uploadProgressTv?.text = "Uploading $pct%" }
+                            handler.post { uploadProgressTv?.text = "$progVerb $pct%" }
                         }
                     }
                     outs.flush()
@@ -1107,10 +1108,34 @@ class AiAssistantManager(
         val dlg = AlertDialog.Builder(activity)
             .setTitle("Ask AI Help")
             .setView(ScrollView(activity).apply { addView(box) })
-            .setPositiveButton("Close", null)
+            .setPositiveButton("OK", null)
             .create()
         dialogs.registerChildDialog(dlg)
         dlg.show()
+    }
+
+    private var quickPromptRow: LinearLayout? = null
+    private var topRightBtn: Button? = null
+    private var titleTopTv: TextView? = null
+
+    private fun shareChatAsTxt() {
+        if (chatMessages.isEmpty()) return
+        val sb = StringBuilder()
+        for (m in chatMessages) {
+            sb.append(if (m.role == "user") "You: " else "AI (${m.providerInfo}): ")
+            sb.append(m.text).append("\n\n")
+        }
+        runCatching {
+            val f = File(activity.cacheDir, "ai_chat_${System.currentTimeMillis()}.txt")
+            f.writeText(sb.toString())
+            val uri = androidx.core.content.FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", f)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Share Chat"))
+        }
     }
 
     private fun buildAiWindow(
@@ -1143,6 +1168,7 @@ class AiAssistantManager(
             setPadding(12, 0, 12, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        titleTopTv = tvTitle
         val btnNewChat = Button(activity).apply {
             text = "New chat"
             isAllCaps = false
@@ -1161,11 +1187,12 @@ class AiAssistantManager(
         }
         modelTopBtn = btnModelTop
         val btnTopRight = Button(activity).apply {
-            text = if (mode == "home") "Settings" else "Help"
+            text = if (mode == "home") (if (chatMessages.isNotEmpty()) "More Options" else "Settings") else "Help"
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
         }
+        topRightBtn = btnTopRight
         topBar.addView(btnBack)
         topBar.addView(tvTitle)
         if (mode == "home") {
@@ -1176,6 +1203,7 @@ class AiAssistantManager(
         root.addView(topBar)
 
         // Quick prompts for player / online mode
+        quickPromptRow = null
         if (mode == "player" || mode == "online") {
             val qRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
             val prompts = when {
@@ -1195,6 +1223,7 @@ class AiAssistantManager(
                     }
                 })
             }
+            quickPromptRow = qRow
             root.addView(qRow)
         }
 
@@ -1288,7 +1317,7 @@ class AiAssistantManager(
         root.addView(botBar)
 
         val tvDisc = TextView(activity).apply {
-            text = "AI can make mistakes. Please double-check responses."
+            text = "AI can make mistakes. So double check it."
             setTextColor(Color.GRAY)
             textSize = 11f
             gravity = Gravity.CENTER
@@ -1314,12 +1343,35 @@ class AiAssistantManager(
 
         btnBack.setOnClickListener { dlg.dismiss() }
         btnNewChat.setOnClickListener {
-            chatMessages.clear()
-            pendingAttachments.clear()
-            renderChat()
+            AlertDialog.Builder(activity)
+                .setTitle("New chat")
+                .setMessage("Do you want to really start new chat?")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Switch to new chat") { _, _ ->
+                    chatMessages.clear()
+                    pendingAttachments.clear()
+                    refreshAttachmentPreview()
+                    renderChat()
+                }
+                .show()
         }
         btnTopRight.setOnClickListener {
-            if (mode == "home") openAiSettingsDialog() else openPlayerAskAiHelp()
+            if (mode == "home") {
+                if (chatMessages.isNotEmpty()) {
+                    val opts = arrayOf("Share Chat", "Settings", "Help")
+                    AlertDialog.Builder(activity).setTitle("More options").setItems(opts) { _, w ->
+                        when (w) {
+                            0 -> shareChatAsTxt()
+                            1 -> openAiSettingsDialog()
+                            2 -> openAiHelpScreen()
+                        }
+                    }.show()
+                } else {
+                    openAiSettingsDialog()
+                }
+            } else {
+                openPlayerAskAiHelp()
+            }
         }
         btnLeftAction.setOnClickListener {
             if (mode == "home") openAudioVideoAttachmentPicker() else openModelSelectorDialog()
@@ -1337,10 +1389,13 @@ class AiAssistantManager(
     private fun renderChat() {
         val box = chatContainer ?: return
         box.removeAllViews()
-        disclaimerTv?.visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
-        newChatBtn?.visibility = if (currentAiMode == "home" && chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        val hasMsgs = chatMessages.isNotEmpty()
+        disclaimerTv?.visibility = if (hasMsgs) View.VISIBLE else View.GONE
+        newChatBtn?.visibility = if (currentAiMode == "home" && hasMsgs) View.VISIBLE else View.GONE
+        quickPromptRow?.visibility = if (hasMsgs) View.GONE else View.VISIBLE
+        if (currentAiMode == "home") topRightBtn?.text = if (hasMsgs) "More Options" else "Settings"
 
-        if (chatMessages.isEmpty()) {
+        if (!hasMsgs) {
             if (currentAiMode == "home") {
                 box.addView(TextView(activity).apply {
                     text = "Welcome. How can I help you?"
@@ -1371,7 +1426,7 @@ class AiAssistantManager(
             }
             return
         }
-        for (msg in chatMessages) {
+        for ((idx, msg) in chatMessages.withIndex()) {
             val isUser = msg.role == "user"
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1381,36 +1436,87 @@ class AiAssistantManager(
                     setMargins(0, 6, 0, 6)
                 }
             }
-            if (!isUser && msg.providerInfo.isNotEmpty()) {
-                card.addView(TextView(activity).apply {
-                    text = msg.providerInfo
-                    setTextColor(Color.LTGRAY)
-                    textSize = 11f
-                })
-            }
-            card.addView(TextView(activity).apply {
-                text = msg.text
-                setTextColor(Color.WHITE)
-                textSize = 14f
-            })
-            if (!isUser) {
-                val acts = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                acts.addView(Button(activity).apply {
-                    text = "Copy"
-                    textSize = 11f
-                    isAllCaps = false
-                    setOnClickListener {
-                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
+            if (isUser) {
+                val lbl = if (msg.attachments.isNotEmpty() && currentAiMode == "home") {
+                    "You (${msg.attachments.joinToString(", ")})"
+                } else "You"
+                card.addView(TextView(activity).apply { text = lbl; setTextColor(Color.LTGRAY); textSize = 11f })
+                if (msg.text.isNotEmpty()) {
+                    card.addView(TextView(activity).apply { text = msg.text; setTextColor(Color.WHITE); textSize = 14f })
+                }
+            } else {
+                if (msg.providerInfo.isNotEmpty()) {
+                    card.addView(TextView(activity).apply {
+                        text = msg.providerInfo
+                        setTextColor(Color.parseColor("#80CBC4"))
+                        textSize = 11f
+                        setPadding(0, 0, 0, 4)
+                    })
+                }
+                if (msg.text.isNotEmpty()) {
+                    val codeRegex = Regex("```(?:[a-zA-Z0-9_+-]*\\n)?([\\s\\S]*?)```")
+                    var lastEnd = 0
+                    for (m in codeRegex.findAll(msg.text)) {
+                        val before = msg.text.substring(lastEnd, m.range.first).trim()
+                        if (before.isNotEmpty()) {
+                            card.addView(TextView(activity).apply { text = before; setTextColor(Color.WHITE); textSize = 14f })
+                        }
+                        val codeTxt = m.groupValues[1].trim()
+                        val codeBox = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setBackgroundColor(Color.parseColor("#111318"))
+                            setPadding(12, 10, 12, 10)
+                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, 6, 0, 6) }
+                        }
+                        codeBox.addView(TextView(activity).apply {
+                            text = codeTxt; setTextColor(Color.parseColor("#A5D6A7")); textSize = 13f
+                            typeface = android.graphics.Typeface.MONOSPACE
+                        })
+                        codeBox.addView(Button(activity).apply {
+                            text = "Copy Code"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            setOnClickListener {
+                                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("code", codeTxt))
+                            }
+                        })
+                        card.addView(codeBox)
+                        lastEnd = m.range.last + 1
                     }
-                })
-                acts.addView(Button(activity).apply {
-                    text = "Play"
-                    textSize = 11f
-                    isAllCaps = false
-                    setOnClickListener { speak(msg.text, "msg") }
-                })
-                card.addView(acts)
+                    val tail = msg.text.substring(lastEnd).trim()
+                    if (tail.isNotEmpty()) {
+                        card.addView(TextView(activity).apply { text = tail; setTextColor(Color.WHITE); textSize = 14f })
+                    }
+
+                    val acts = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 0) }
+                    acts.addView(Button(activity).apply {
+                        text = "Copy"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        setOnClickListener {
+                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
+                        }
+                    })
+                    acts.addView(Button(activity).apply {
+                        text = "Good Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        setOnClickListener { text = "Good ✓" }
+                    })
+                    acts.addView(Button(activity).apply {
+                        text = "Bad Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        setOnClickListener { text = "Bad ✓" }
+                    })
+                    acts.addView(Button(activity).apply {
+                        text = "Play"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        setOnClickListener {
+                            if (text == "Pause") {
+                                stopSpeaking()
+                                text = "Play"
+                            } else {
+                                text = "Pause"
+                                speak(msg.text, "msg") { handler.post { text = "Play" } }
+                            }
+                        }
+                    })
+                    card.addView(acts)
+                }
             }
             box.addView(card)
         }
@@ -1433,17 +1539,15 @@ class AiAssistantManager(
         chatMessages.add(AiChatMessage("user", typed, attachments = pendingAttachments.map { it.name }))
         renderChat()
 
-        // 1. Check local API credit question
         tryAnswerApiCreditQuestion(typed)?.let { ans ->
-            chatMessages.add(AiChatMessage("assistant", ans, "Personal Assistant (Local)"))
+            chatMessages.add(AiChatMessage("assistant", ans, "Answer by Personal Assistant (Local)"))
             renderChat()
             if (sp.getBoolean("tts_auto", false)) speak(ans, "msg")
             return
         }
 
-        // 2. Check local personal command
         tryExecuteLocalPersonalCommand(typed, true)?.let { localReply ->
-            chatMessages.add(AiChatMessage("assistant", localReply, "Personal Assistant (Offline)"))
+            chatMessages.add(AiChatMessage("assistant", localReply, "Answer by Personal Assistant (Offline)"))
             renderChat()
             if (sp.getBoolean("tts_auto", false)) speak(localReply, "msg")
             return
@@ -1456,6 +1560,11 @@ class AiAssistantManager(
         val filesCopy = pendingAttachments.toList()
         pendingAttachments.clear()
         refreshAttachmentPreview()
+
+        val waitIdx = chatMessages.size
+        val firstActiveProv = providers.firstOrNull { getActiveApiKey(it.id).isNotEmpty() }?.name ?: "AI"
+        chatMessages.add(AiChatMessage("assistant", "", "Processing $firstActiveProv (Waiting...)"))
+        renderChat()
 
         var frameBmp: Bitmap? = null
         if (mode == "player" && isVideo && filePath != null && typed.lowercase().contains("scene")) {
@@ -1473,15 +1582,22 @@ class AiAssistantManager(
             else -> ""
         }
         val sysPrompt = buildSystemPrompt()
-        val historySnapshot = chatMessages.dropLast(1).toList()
+        val historySnapshot = chatMessages.dropLast(2).toList()
+        val startedAtMs = System.currentTimeMillis()
 
         executor.execute {
             val (ok, rawReply, provInfo) = callLlmSync("$ctxNote$typed", sysPrompt, historySnapshot, filesCopy, frameBmp)
             val displayReply = if (ok) handleEmbeddedCommands(rawReply) else rawReply
+            val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startedAtMs) / 1000.0)
             handler.post {
                 isBusy = false
                 stopBtn?.visibility = View.GONE
-                chatMessages.add(AiChatMessage("assistant", displayReply, provInfo))
+                val header = if (ok) "Answer by $provInfo ($elapsedSec)" else "Error ($elapsedSec)"
+                if (waitIdx in chatMessages.indices) {
+                    chatMessages[waitIdx] = AiChatMessage("assistant", displayReply, header)
+                } else {
+                    chatMessages.add(AiChatMessage("assistant", displayReply, header))
+                }
                 renderChat()
                 if (ok && sp.getBoolean("tts_auto", false)) speak(displayReply, "msg")
             }
@@ -1588,7 +1704,7 @@ class AiAssistantManager(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnDone = Button(activity).apply {
-            text = "DONE (${pendingAttachments.size})"
+            text = "Attach Selected Files"
             isAllCaps = false
             setOnClickListener {
                 refreshAttachmentPreview()
@@ -1604,7 +1720,7 @@ class AiAssistantManager(
             btnAud.text = if (filterType == "audio") "AUDIO (SELECTED)" else "AUDIO"
             btnVid.text = if (filterType == "video") "VIDEO (SELECTED)" else "VIDEO"
             tvSel.text = "Selected: ${pendingAttachments.size} / 3"
-            btnDone.text = "DONE (${pendingAttachments.size})"
+            btnDone.text = "Attach Selected Files"
             btnDone.visibility = if (pendingAttachments.isNotEmpty()) View.VISIBLE else View.GONE
 
             listBox.removeAllViews()
@@ -1650,13 +1766,19 @@ class AiAssistantManager(
                         refresh()
                     }
                 })
+                val isThisPlaying = player.currentSoundFilePath == f.absolutePath && player.isPlaying
                 row.addView(Button(activity).apply {
-                    text = "PLAY"
+                    text = if (isThisPlaying) "PAUSE" else "PLAY"
                     isAllCaps = false
                     minWidth = 0
                     minimumWidth = 0
                     setOnClickListener {
-                        player.playSound(f.absolutePath, 0)
+                        if (player.currentSoundFilePath == f.absolutePath && player.isPrepared) {
+                            player.stopPauseButtonClicked(true)
+                        } else {
+                            player.playSound(f.absolutePath, 0)
+                        }
+                        refresh()
                     }
                 })
                 listBox.addView(row)
@@ -1881,7 +2003,48 @@ class AiAssistantManager(
             text = "1. Overview & Supported AI Providers\n\nAI Assistant is an accessible AI assistant built for screen reader users inside the media player.\n\nIt supports 5 AI providers: Google Gemini, Groq, OpenRouter, OpenAI (ChatGPT), and xAI Grok.\n\nFree API keys can be created from Google AI Studio (aistudio.google.com/apikey), Groq Console (console.groq.com/keys), or OpenRouter (openrouter.ai/keys for :free models).\n\n2. API Settings\nOpen Settings -> API Settings and tap Add New API Key.\n\n3. Media & Player Control\nYou can ask AI to play songs/videos, rename or move files, change speed/pitch/equalizer, or start/stop bookmarks. File deletion is strictly blocked."
             setTextColor(Color.WHITE); textSize = 15f; setPadding(8, 16, 8, 16)
         }
-        root.addView(ScrollView(activity).apply { addView(tv) })
+        root.addView(ScrollView(activity).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f); addView(tv) })
+        root.addView(Button(activity).apply { text = "OK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openAddNewApiKeyScreen(onSaved: () -> Unit) {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Add new API key"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val spProv = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, providers.map { it.name })
+        }
+        root.addView(spProv)
+
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 12, 0, 12) }
+        val etKey = EditText(activity).apply {
+            hint = "Enter API key"
+            setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnCancel = Button(activity).apply { text = "CANCEL"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val btnSave = Button(activity).apply {
+            text = "SAVE"; isAllCaps = false
+            setOnClickListener {
+                val p = providers[spProv.selectedItemPosition]
+                val k = etKey.text.toString().trim()
+                if (k.isNotEmpty()) {
+                    sp.edit().putString("key_${p.id}", k).putBoolean("key_disabled_${p.id}", false).apply()
+                    onSaved()
+                    dlg.dismiss()
+                }
+            }
+        }
+        row.addView(etKey); row.addView(btnCancel); row.addView(btnSave)
+        root.addView(row)
         dlg.show()
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
@@ -1904,26 +2067,29 @@ class AiAssistantManager(
             box.addView(Button(activity).apply {
                 text = "ADD NEW API KEY"
                 isAllCaps = false
-                setOnClickListener { openProviderDetailsScreen(providers[0]) { refreshList() } }
+                setOnClickListener { openAddNewApiKeyScreen { refreshList() } }
             })
             box.addView(TextView(activity).apply { text = "Your API keys"; setTextColor(Color.LTGRAY); textSize = 16f; setPadding(4, 16, 4, 8) })
-            for (p in providers) {
-                val key = sp.getString("key_${p.id}", "") ?: ""
-                val disabled = sp.getBoolean("key_disabled_${p.id}", false)
-                val status = when {
-                    key.isEmpty() -> "Not set"
-                    disabled -> "Disabled"
-                    else -> "Enabled"
-                }
-                val reqs = sp.getInt("ai_total_req_${p.id}", 0)
-                val toks = sp.getLong("ai_total_tok_${p.id}", 0L)
-                box.addView(Button(activity).apply {
-                    text = "${p.name} ($status) | Tokens: $toks | Req: $reqs"
-                    isAllCaps = false
-                    setOnClickListener {
-                        openProviderDetailsScreen(p) { refreshList() }
-                    }
+            val savedProvs = providers.filter { !sp.getString("key_${it.id}", "").isNullOrEmpty() }
+            if (savedProvs.isEmpty()) {
+                box.addView(TextView(activity).apply {
+                    text = "No API keys saved yet."
+                    setTextColor(Color.GRAY)
+                    textSize = 15f
+                    setPadding(8, 12, 8, 12)
                 })
+            } else {
+                for (p in savedProvs) {
+                    val disabled = sp.getBoolean("key_disabled_${p.id}", false)
+                    val status = if (disabled) "Disabled" else "Enabled"
+                    val reqs = sp.getInt("ai_total_req_${p.id}", 0)
+                    val toks = sp.getLong("ai_total_tok_${p.id}", 0L)
+                    box.addView(Button(activity).apply {
+                        text = "${p.name} ($status) | Tokens: $toks | Req: $reqs"
+                        isAllCaps = false
+                        setOnClickListener { openProviderDetailsScreen(p) { refreshList() } }
+                    })
+                }
             }
         }
         refreshList()
@@ -1934,27 +2100,27 @@ class AiAssistantManager(
     private fun openProviderDetailsScreen(p: AiProviderDef, onUpdated: () -> Unit) {
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            setPadding(24, 24, 24, 24)
+            setBackgroundColor(Color.parseColor("#2B2B2B"))
+            setPadding(20, 20, 20, 20)
         }
-        val infoTv = TextView(activity).apply {
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            setPadding(0, 8, 0, 16)
-        }
-        root.addView(infoTv)
-
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle(p.name)
-            .setView(ScrollView(activity).apply { addView(root) })
-            .setNegativeButton("Close", null)
-            .create()
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
 
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = p.name; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val bodyBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 0) }
         val btnToggle = Button(activity).apply { isAllCaps = false }
-        val btnSelectModel = Button(activity).apply { text = "Select Preferred Model"; isAllCaps = false }
-        val btnEdit = Button(activity).apply { isAllCaps = false }
-        val btnRemove = Button(activity).apply { text = "Remove Key"; isAllCaps = false }
+        val btnSelectModel = Button(activity).apply { text = "SELECT MODEL"; isAllCaps = false }
+        val btnEdit = Button(activity).apply { text = "EDIT"; isAllCaps = false }
+        val btnRemove = Button(activity).apply { text = "REMOVE"; isAllCaps = false }
+        val infoTv = TextView(activity).apply {
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(8, 16, 8, 16)
+        }
 
         fun refreshDetails() {
             val key = sp.getString("key_${p.id}", "") ?: ""
@@ -1964,35 +2130,27 @@ class AiAssistantManager(
             val totalReq = sp.getInt("ai_total_req_${p.id}", 0)
             val totalTok = sp.getLong("ai_total_tok_${p.id}", 0L)
             val lastTok = sp.getLong("ai_last_tok_${p.id}", 0L)
-            val masked = if (key.length > 8) "${key.take(4)}...${key.takeLast(4)}" else if (key.isEmpty()) "None" else "Set"
             val status = when {
                 key.isEmpty() -> "Not Set"
                 disabled -> "Disabled"
                 else -> "Enabled"
             }
+            btnToggle.text = if (disabled) "Status: Disabled (Tap to Enable)" else "Status: Enabled (Tap to Disable)"
             infoTv.text = """
+                Provider: ${p.name}
                 Status: $status
-                API Key: $masked
-                Preferred Model: $prefModel
-                Today's Requests: $todayReq
-                Total Requests: $totalReq
-                Total Tokens: $totalTok
-                Last Request Tokens: $lastTok
-                Hint: ${p.hint}
+                Selected Model: $prefModel (${p.defaultModels.size} models)
+                Credit Balance: Account balance API not provided; tracked via Tokens & Requests
+                Total Tokens Used: $totalTok (Last request: $lastTok)
+                Requests Today: $todayReq | Total Requests: $totalReq
+                Key Saved: ${if (key.isEmpty()) "No" else "Yes"}
             """.trimIndent()
-
-            btnToggle.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
-            btnToggle.text = if (disabled) "Enable Provider" else "Disable Provider"
-            btnSelectModel.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
-            btnEdit.text = if (key.isEmpty()) "Add API Key" else "Edit API Key"
-            btnRemove.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
         }
 
         btnToggle.setOnClickListener {
             val next = !sp.getBoolean("key_disabled_${p.id}", false)
             sp.edit().putBoolean("key_disabled_${p.id}", next).apply()
-            refreshDetails()
-            onUpdated()
+            refreshDetails(); onUpdated()
         }
         btnSelectModel.setOnClickListener {
             val cur = sp.getString("pref_${p.id}", p.defaultModels.first())
@@ -2003,64 +2161,169 @@ class AiAssistantManager(
             }.setNegativeButton("Cancel", null).show()
         }
         btnEdit.setOnClickListener {
-            val et = EditText(activity).apply {
-                hint = p.hint
-                setText(sp.getString("key_${p.id}", "") ?: "")
-            }
+            val et = EditText(activity).apply { hint = p.hint; setText(sp.getString("key_${p.id}", "") ?: "") }
             AlertDialog.Builder(activity)
                 .setTitle("Edit ${p.name} Key")
                 .setView(et)
                 .setPositiveButton("Save") { _, _ ->
                     sp.edit().putString("key_${p.id}", et.text.toString().trim()).putBoolean("key_disabled_${p.id}", false).apply()
-                    refreshDetails()
-                    onUpdated()
+                    refreshDetails(); onUpdated()
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
         btnRemove.setOnClickListener {
             sp.edit().remove("key_${p.id}").remove("key_disabled_${p.id}").apply()
-            refreshDetails()
-            onUpdated()
+            onUpdated(); dlg.dismiss()
         }
 
-        root.addView(btnSelectModel)
-        root.addView(btnToggle)
-        root.addView(btnEdit)
-        root.addView(btnRemove)
+        bodyBox.addView(btnToggle); bodyBox.addView(btnSelectModel); bodyBox.addView(btnEdit); bodyBox.addView(btnRemove); bodyBox.addView(infoTv)
+        root.addView(ScrollView(activity).apply { addView(bodyBox) })
         refreshDetails()
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     private fun openTtsSettingsDialog() {
-        val profiles = listOf("live" to "Live TTS Engine", "cmd" to "Voice Command TTS Engine", "msg" to "Auto Read Message TTS Engine")
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("TTS Configuration")
-            .setItems(profiles.map { it.second }.toTypedArray()) { _, w ->
-                val (key, label) = profiles[w]
-                val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
-                val spd = sp.getInt("tts_prof_${key}_speed", 100)
-                val tvSpd = TextView(activity).apply { text = "Speed: $spd%" }
-                val sbSpd = SeekBar(activity).apply {
-                    max = 150; progress = (spd - 50).coerceIn(0, 150)
-                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                        override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
-                            val v = p + 50; tvSpd.text = "Speed: $v%"
-                            if (f) sp.edit().putInt("tts_prof_${key}_speed", v).apply()
-                        }
-                        override fun onStartTrackingTouch(s: SeekBar?) {}
-                        override fun onStopTrackingTouch(s: SeekBar?) {}
-                    })
-                }
-                root.addView(tvSpd); root.addView(sbSpd)
-                AlertDialog.Builder(activity).setTitle(label).setView(root)
-                    .setPositiveButton("Test") { _, _ -> speak("This is a test of $label", key) }
-                    .setNegativeButton("Close", null)
-                    .show()
-            }
-            .setNegativeButton("Close", null)
-            .create()
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
+
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Voice Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 0) }
+        box.addView(Button(activity).apply { text = "CUSTOM COMMAND"; isAllCaps = false; setOnClickListener { openCustomCommandsScreen() } })
+        box.addView(Button(activity).apply {
+            text = "READ EMOJIS IN TTS: ${if (sp.getBoolean("tts_emojis", false)) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val n = !sp.getBoolean("tts_emojis", false); sp.edit().putBoolean("tts_emojis", n).apply()
+                text = "READ EMOJIS IN TTS: ${if (n) "ON" else "OFF"}"
+            }
+        })
+        box.addView(Button(activity).apply {
+            text = "AUTO READ MESSAGES: ${if (sp.getBoolean("tts_auto", false)) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val n = !sp.getBoolean("tts_auto", false); sp.edit().putBoolean("tts_auto", n).apply()
+                text = "AUTO READ MESSAGES: ${if (n) "ON" else "OFF"}"
+            }
+        })
+        box.addView(Button(activity).apply {
+            text = "BACKGROUND LIVE CONVERSATION: ${if (config.isBgLiveConversationEnabled()) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val n = !config.isBgLiveConversationEnabled(); config.setBgLiveConversationEnabled(n); onUpdateBgLivePref?.invoke(n)
+                text = "BACKGROUND LIVE CONVERSATION: ${if (n) "ON" else "OFF"}"
+            }
+        })
+        box.addView(Button(activity).apply {
+            text = "TTS CONFIGURATION"
+            isAllCaps = false
+            setOnClickListener { openTtsConfigScreen() }
+        })
+        root.addView(ScrollView(activity).apply { addView(box) })
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openTtsConfigScreen() {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "TTS Configuration"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val profiles = listOf("live" to "LIVE TTS ENGINE", "cmd" to "VOICE COMMAND TTS ENGINE", "msg" to "MESSAGE READING TTS ENGINE")
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 0) }
+        for ((k, lbl) in profiles) {
+            box.addView(Button(activity).apply {
+                text = lbl; isAllCaps = false
+                setOnClickListener { openSingleTtsEngineDialog(k, lbl) }
+            })
+        }
+        root.addView(ScrollView(activity).apply { addView(box) })
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openSingleTtsEngineDialog(key: String, title: String) {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(24, 20, 24, 20) }
+        val dlg = AlertDialog.Builder(activity).setTitle(title).setView(ScrollView(activity).apply { addView(root) }).create()
+        dialogs.registerChildDialog(dlg)
+
+        val engines = runCatching { tts?.engines?.map { it.label to it.name } ?: emptyList() }.getOrDefault(emptyList())
+        val engNames = listOf("System TTS" to "") + engines
+        root.addView(TextView(activity).apply { text = "TTS Engine"; setTextColor(Color.LTGRAY) })
+        val spEng = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, engNames.map { it.first })
+            val curE = sp.getString("tts_prof_${key}_engine", "") ?: ""
+            setSelection(engNames.indexOfFirst { it.second == curE }.coerceAtLeast(0))
+        }
+        root.addView(spEng)
+
+        val channels = listOf("Media" to AudioManager.STREAM_MUSIC, "Accessibility" to 10, "Notification" to AudioManager.STREAM_NOTIFICATION, "Alarm" to AudioManager.STREAM_ALARM, "Ringtone" to AudioManager.STREAM_RING)
+        root.addView(TextView(activity).apply { text = "Audio Channel"; setTextColor(Color.LTGRAY); setPadding(0, 10, 0, 0) })
+        val spCh = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, channels.map { it.first })
+            setSelection(sp.getInt("tts_prof_${key}_ch_idx", 0).coerceIn(0, channels.lastIndex))
+        }
+        root.addView(spCh)
+
+        fun addSlider(label: String, prefKey: String, defVal: Int, minVal: Int, maxVal: Int) {
+            var cur = sp.getInt(prefKey, defVal).coerceIn(minVal, maxVal)
+            val tv = TextView(activity).apply { text = "$label: $cur%"; setTextColor(Color.WHITE); setPadding(0, 10, 0, 2) }
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            lateinit var sb: SeekBar
+            fun applyVal(v: Int) {
+                cur = v.coerceIn(minVal, maxVal)
+                sp.edit().putInt(prefKey, cur).apply()
+                tv.text = "$label: $cur%"
+                sb.progress = cur - minVal
+            }
+            val bMinus = Button(activity).apply { text = "-"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur - 1) } }
+            sb = SeekBar(activity).apply {
+                max = maxVal - minVal; progress = cur - minVal
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) { if (f) applyVal(p + minVal) }
+                    override fun onStartTrackingTouch(s: SeekBar?) {}
+                    override fun onStopTrackingTouch(s: SeekBar?) {}
+                })
+            }
+            val bPlus = Button(activity).apply { text = "+"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur + 1) } }
+            row.addView(bMinus); row.addView(sb); row.addView(bPlus)
+            root.addView(tv); root.addView(row)
+        }
+
+        addSlider("Speed", "tts_prof_${key}_speed", 100, 50, 200)
+        addSlider("Pitch", "tts_prof_${key}_pitch", 100, 50, 200)
+        addSlider("Volume", "tts_prof_${key}_vol", 100, 10, 100)
+
+        val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 14, 0, 0) }
+        actRow.addView(Button(activity).apply {
+            text = "TEST"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                sp.edit().putString("tts_prof_${key}_engine", engNames[spEng.selectedItemPosition].second)
+                    .putInt("tts_prof_${key}_ch_idx", spCh.selectedItemPosition).apply()
+                speak("This is a test of $title", key)
+            }
+        })
+        actRow.addView(Button(activity).apply {
+            text = "CANCEL"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                sp.edit().putString("tts_prof_${key}_engine", engNames[spEng.selectedItemPosition].second)
+                    .putInt("tts_prof_${key}_ch_idx", spCh.selectedItemPosition).apply()
+                dlg.dismiss()
+            }
+        })
+        root.addView(actRow)
         dlg.show()
     }
 
@@ -2104,14 +2367,22 @@ class AiAssistantManager(
     }
 
     fun stopLiveMode(silent: Boolean) {
-        if (!isLiveModeActive) return
+        val wasActive = isLiveModeActive
         isLiveModeActive = false
         liveGen++
+        liveIsSpeaking = false
+        liveMicMuted = true
+        suppressRecognizerBeepTemporarily()
         stopSpeaking()
-        runCatching { liveSpeechRecognizer?.destroy() }; liveSpeechRecognizer = null
-        runCatching { bargeThread?.interrupt() }; bargeThread = null
-        liveDlg?.dismiss(); liveDlg = null
-        if (!silent) {
+        runCatching { liveSpeechRecognizer?.stopListening() }
+        runCatching { liveSpeechRecognizer?.cancel() }
+        runCatching { liveSpeechRecognizer?.destroy() }
+        liveSpeechRecognizer = null
+        runCatching { bargeThread?.interrupt() }
+        bargeThread = null
+        runCatching { liveDlg?.dismiss() }
+        liveDlg = null
+        if (wasActive && !silent) {
             player.safeVibrate(260L)
             playModernTone("close")
             handler.postDelayed({ speak("Live Mode OFF", "live") }, 80L)
@@ -2330,8 +2601,9 @@ class AiAssistantManager(
 
         liveStatusTv?.text = "Thinking..."
         val hist = chatMessages.dropLast(1).takeLast(6)
+        val attachments = pendingAttachments.toList()
         executor.execute {
-            val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt() + "\nReply in 1-2 short spoken sentences.", hist)
+            val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt() + "\nReply in 1-2 short spoken sentences.", hist, attachFiles = attachments)
             val reply = if (ok) handleEmbeddedCommands(raw) else raw
             handler.post {
                 if (isLiveModeActive && gen == liveGen) {

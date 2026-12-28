@@ -71,6 +71,8 @@ object PlaybackRuntime {
     val playbackQueueItems = mutableListOf<TrackQueueItem>()
 }
 
+data class BookmarkSegment(val filePath: String, val startMs: Long, val endMs: Long)
+
 class PlayerController(
     private val activity: Activity,
     val config: ConfigManager,
@@ -183,7 +185,7 @@ class PlayerController(
     var isBookmarkRecording = false
     var isBookmarkPaused = false
     private var bmRecordStartMs = 0L
-    private val bmSegments = mutableListOf<Pair<Long, Long>>()
+    private val bmSegments = mutableListOf<BookmarkSegment>()
 
     // UI References (bound by MainActivity)
     var layoutPlayerView: View? = null
@@ -231,6 +233,7 @@ class PlayerController(
     var onOnlineStreamMediaKey: ((Int) -> Boolean)? = null
     var isOnlineStreamActive: () -> Boolean = { false }
     var onBookmarkTrimRequested: ((String, String, Long, Long) -> Unit)? = null
+    var onBookmarkSegmentsTrimRequested: ((String, List<BookmarkSegment>) -> Unit)? = null
 
     // Receivers & MediaSession
     private var mediaSession: MediaSession? = null
@@ -677,7 +680,7 @@ class PlayerController(
                 if (!isBookmarkPaused) {
                     val prevCur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
                     if (prevCur > bmRecordStartMs + 150L) {
-                        bmSegments.add(bmRecordStartMs to prevCur)
+                        bmSegments.add(BookmarkSegment(prevPath, bmRecordStartMs, prevCur))
                     }
                 }
             } else {
@@ -809,7 +812,6 @@ class PlayerController(
             runCatching { if (mp.isPlaying) mp.pause() }
             dsp.stopBackgroundAmbient()
             isPlaying = false
-            if (!fromSystemEvent) safeSpeak("Paused")
         } else {
             if (dsp.isEngineMode) {
                 dsp.resumeEngine()
@@ -824,7 +826,6 @@ class PlayerController(
             pausedByPhoneCall = false
             pausedByScreenLock = false
             pausedByToolBackground = false
-            if (!fromSystemEvent) safeSpeak("Playing")
         }
         syncToRuntime()
         updatePlayerUIAll()
@@ -1094,16 +1095,21 @@ class PlayerController(
             safeSpeak("Bookmark recording started")
         } else {
             if (!isBookmarkPaused && cur > bmRecordStartMs + 150L) {
-                bmSegments.add(bmRecordStartMs to cur)
+                bmSegments.add(BookmarkSegment(path, bmRecordStartMs, cur))
             }
             isBookmarkRecording = false
             isBookmarkPaused = false
             btnPlayerBookmark?.text = "Start Bookmark"
-            val startMs = bmSegments.firstOrNull()?.first ?: bmRecordStartMs
-            val endMs = bmSegments.lastOrNull()?.second ?: cur
+            val segs = bmSegments.toList()
+            val startMs = segs.firstOrNull()?.startMs ?: bmRecordStartMs
+            val endMs = segs.lastOrNull()?.endMs ?: cur
             val baseName = File(path).nameWithoutExtension + " BM " + formatTime(startMs.toInt())
-            if (config.getBookmarkMode() == "advance" && endMs > startMs + 150L) {
-                onBookmarkTrimRequested?.invoke(baseName, path, startMs, endMs)
+            if (config.getBookmarkMode() == "advance" && segs.isNotEmpty()) {
+                if (onBookmarkSegmentsTrimRequested != null) {
+                    onBookmarkSegmentsTrimRequested?.invoke(baseName, segs)
+                } else {
+                    onBookmarkTrimRequested?.invoke(baseName, path, startMs, endMs)
+                }
             } else {
                 config.addBookmark(baseName, path, startMs, endMs, "")
                 safeSpeak("Bookmark saved")
@@ -1114,7 +1120,7 @@ class PlayerController(
     fun showActiveBookmarkControlDialog() {
         fun calcDurationText(): String {
             val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
-            val totalSegMs = bmSegments.sumOf { (s, e) -> (e - s).coerceAtLeast(0L) } +
+            val totalSegMs = bmSegments.sumOf { (it.endMs - it.startMs).coerceAtLeast(0L) } +
                 if (!isBookmarkPaused && cur > bmRecordStartMs) (cur - bmRecordStartMs) else 0L
             val stateLabel = when {
                 isBookmarkPaused -> "Paused"
@@ -1141,9 +1147,10 @@ class PlayerController(
             isAllCaps = false
             setOnClickListener {
                 val nowPos = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+                val curPath = currentSoundFilePath
                 if (!isBookmarkPaused) {
-                    if (nowPos > bmRecordStartMs + 150L) {
-                        bmSegments.add(bmRecordStartMs to nowPos)
+                    if (curPath != null && nowPos > bmRecordStartMs + 150L) {
+                        bmSegments.add(BookmarkSegment(curPath, bmRecordStartMs, nowPos))
                     }
                     isBookmarkPaused = true
                     btnPlayerBookmark?.text = "Stop Bookmark (Paused)"
@@ -1611,17 +1618,6 @@ class PlayerController(
                             }
                             return@setOnTouchListener true
                         }
-                        val dt = System.currentTimeMillis() - downAt
-                        val dx = ev.x - downX
-                        val dy = ev.y - downY
-                        if (dt < 550L && abs(dy) > 40f * density && abs(dy) > abs(dx) * 1.3f) {
-                            onExecuteGestureAction?.invoke(if (dy < 0) "swipe_up" else "swipe_down")
-                            return@setOnTouchListener true
-                        }
-                        if (dt < 550L && abs(dx) > 40f * density && abs(dx) > abs(dy) * 1.3f) {
-                            onExecuteGestureAction?.invoke(if (dx > 0) "swipe_right" else "swipe_left")
-                            return@setOnTouchListener true
-                        }
                         val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
                         val isTouchExplore = am?.isTouchExplorationEnabled == true
                         val now = System.currentTimeMillis()
@@ -1689,10 +1685,88 @@ class PlayerController(
             }
         }
 
-        // Speed button long-press slide or tap
-        speedToggleButton?.setOnLongClickListener {
-            onShowSpeedDialog?.invoke()
-            true
+        // Speed button: tap = toggle/cycle, hold & slide L/R = permanent Speed, U/D = permanent Pitch, hold & release = Speed/Pitch dialog
+        speedToggleButton?.let { sBtn ->
+            val density = activity.resources.displayMetrics.density
+            var sDownX = 0f
+            var sDownY = 0f
+            var sHold = false
+            var sDragged = false
+            var sStartSpd = 1.0f
+            var sStartPtc = 1.0f
+            var sLastVibSpd = 1.0f
+            var sLastVibPtc = 1.0f
+            var sHoldRun: Runnable? = null
+
+            fun applyPermRate() {
+                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching { mediaPlayer?.playbackParams = PlaybackParams().setSpeed(playbackSpeed).setPitch(playbackPitch) }
+                } else {
+                    dsp.applyRateToActiveTarget()
+                }
+                currentSoundFilePath?.let { p ->
+                    config.saveTrackSpeed(p, playbackSpeed)
+                    config.saveTrackPitch(p, playbackPitch)
+                }
+                updateSpeedAndPitchButtonText()
+            }
+
+            sBtn.setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        sDownX = ev.rawX; sDownY = ev.rawY
+                        sHold = false; sDragged = false
+                        val hr = Runnable {
+                            sHold = true
+                            sStartSpd = playbackSpeed
+                            sStartPtc = playbackPitch
+                            sLastVibSpd = sStartSpd
+                            sLastVibPtc = sStartPtc
+                            safeVibrate(25L)
+                        }
+                        sHoldRun = hr
+                        handler.postDelayed(hr, 260L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - sDownX; val dy = ev.rawY - sDownY
+                        if (sHold && sqrt(dx * dx + dy * dy) / density > 10f) {
+                            sDragged = true
+                            if (abs(dx) >= abs(dy)) {
+                                playbackSpeed = (sStartSpd + (dx / density) * 0.008f).coerceIn(0.25f, 3.0f)
+                                applyPermRate()
+                                if (abs(playbackSpeed - sLastVibSpd) >= 0.08f) {
+                                    sLastVibSpd = playbackSpeed; safeVibrate(25L)
+                                }
+                            } else {
+                                playbackPitch = (sStartPtc + (-dy / density) * 0.005f).coerceIn(0.5f, 2.0f)
+                                applyPermRate()
+                                if (abs(playbackPitch - sLastVibPtc) >= 0.04f) {
+                                    sLastVibPtc = playbackPitch; safeVibrate(25L)
+                                }
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        sHoldRun?.let { handler.removeCallbacks(it) }
+                        if (sHold) {
+                            sHold = false
+                            if (!sDragged && ev.actionMasked == MotionEvent.ACTION_UP) {
+                                onShowSpeedDialog?.invoke()
+                            } else {
+                                safeVibrate(25L)
+                            }
+                            return@setOnTouchListener true
+                        }
+                        if (!sDragged && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            sBtn.performClick()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
         idRewindButton?.setOnLongClickListener {
             onShowSingleSeekDialog?.invoke("rewind")
@@ -1769,8 +1843,7 @@ class PlayerController(
                                 val deltaSpd = (dx / density) * 0.008f
                                 playbackSpeed = (bStartSpd + deltaSpd).coerceIn(0.25f, 3.0f)
                                 config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
-                                dsp.applyRateToActiveTarget()
-                                updateSpeedAndPitchButtonText()
+                                applyImmediateRate()
                                 if (abs(playbackSpeed - bLastVibSpd) >= 0.08f) {
                                     bLastVibSpd = playbackSpeed
                                     safeVibrate(25L)
@@ -1779,9 +1852,8 @@ class PlayerController(
                                 val deltaPtc = (-dy / density) * 0.005f
                                 playbackPitch = (bStartPtc + deltaPtc).coerceIn(0.5f, 2.0f)
                                 config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
-                                dsp.applyRateToActiveTarget()
-                                updateSpeedAndPitchButtonText()
-                                if (abs(playbackPitch - bLastVibPtc) >= 0.05f) {
+                                applyImmediateRate()
+                                if (abs(playbackPitch - bLastVibPtc) >= 0.04f) {
                                     bLastVibPtc = playbackPitch
                                     safeVibrate(25L)
                                 }
@@ -1795,8 +1867,7 @@ class PlayerController(
                             bHold = false
                             playbackSpeed = bBaseSpd
                             playbackPitch = bBasePtc
-                            dsp.applyRateToActiveTarget()
-                            updateSpeedAndPitchButtonText()
+                            applyImmediateRate()
                             safeVibrate(25L)
                             return@setOnTouchListener true
                         }

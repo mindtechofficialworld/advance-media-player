@@ -341,6 +341,16 @@ class MainActivity : AppCompatActivity() {
                 handler.post { player.safeSpeak("Advance bookmark saved") }
             }.start()
         }
+        player.onBookmarkSegmentsTrimRequested = { baseName, segs ->
+            Thread {
+                val first = segs.first()
+                val isAud = segs.all { config.getMediaTypeByExt(File(it.filePath).name) != "video" }
+                val clip = dialogs.createBookmarkMergedClip(segs, baseName, isAud)
+                val totalDur = segs.sumOf { (it.endMs - it.startMs).coerceAtLeast(0L) }
+                config.addBookmark(baseName, first.filePath, first.startMs, first.startMs + totalDur, clip ?: "")
+                handler.post { player.safeSpeak("Advance bookmark saved") }
+            }.start()
+        }
 
         dialogs.currentTabProvider = { currentTab }
         dialogs.currentPlaylistFilterProvider = { currentPlaylistFilter }
@@ -1487,6 +1497,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     fun handleGoBack() {
+        val prevFocus = currentFocus
         when {
             player.isDedicatedPlayerVisible() -> closeDedicatedPlayerScreen(true)
             isFileSelectionMode -> exitFileSelectionMode()
@@ -1510,6 +1521,11 @@ class MainActivity : AppCompatActivity() {
             }
             else -> finish()
         }
+        handler.postDelayed({
+            val target: View = if (btnGoBack.visibility == View.VISIBLE) btnGoBack else appTitleHeading
+            target.requestFocus()
+            target.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+        }, 120L)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {

@@ -156,15 +156,38 @@ class OnlineStreamManager(
             if (!isOnlineStreamActive) return
             if (!useWeb && mp != null) {
                 runCatching {
-                    if (mp!!.isPlaying) {
-                        currentPosMs = mp!!.currentPosition
-                        totalDurMs = mp!!.duration.coerceAtLeast(1)
+                    val pos = mp!!.currentPosition
+                    val dur = mp!!.duration.coerceAtLeast(1)
+                    currentPosMs = pos
+                    totalDurMs = dur
+                    pSeekBar?.max = totalDurMs
+                    pSeekBar?.progress = currentPosMs
+                    pStartTv?.text = player.formatTime(currentPosMs)
+                    pEndTv?.text = player.formatTime(totalDurMs)
+                    if (loopState == "active" && loopB > loopA && currentPosMs >= loopB) {
+                        mp!!.seekTo(loopA)
+                    }
+                }
+            } else if (useWeb && webPlayer != null) {
+                webPlayer?.evaluateJavascript(
+                    "(function(){var v=document.querySelector('video,audio');if(!v)return '';return Math.floor((v.currentTime||0)*1000)+'|'+Math.floor((v.duration||0)*1000)+'|'+(v.paused?0:1);})()"
+                ) { raw ->
+                    val clean = raw?.trim()?.trim('"') ?: return@evaluateJavascript
+                    val parts = clean.split("|")
+                    if (parts.size >= 3) {
+                        val pos = parts[0].toIntOrNull() ?: currentPosMs
+                        val dur = (parts[1].toIntOrNull() ?: totalDurMs).coerceAtLeast(1)
+                        val playing = parts[2] == "1"
+                        currentPosMs = pos
+                        totalDurMs = dur
+                        isPlaying = playing
                         pSeekBar?.max = totalDurMs
-                        pSeekBar?.progress = currentPosMs
+                        pSeekBar?.progress = currentPosMs.coerceIn(0, totalDurMs)
                         pStartTv?.text = player.formatTime(currentPosMs)
                         pEndTv?.text = player.formatTime(totalDurMs)
+                        pPlayBtn?.text = if (playing) "Pause" else "Play"
                         if (loopState == "active" && loopB > loopA && currentPosMs >= loopB) {
-                            mp!!.seekTo(loopA)
+                            webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${loopA / 1000.0};", null)
                         }
                     }
                 }
@@ -639,6 +662,9 @@ class OnlineStreamManager(
             minWidth = 0
             minimumWidth = 0
             setOnClickListener {
+                etSearch.requestFocus()
+                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
                 searchQuery = etSearch.text.toString()
                 refreshSavedList()
             }
@@ -1366,9 +1392,31 @@ class OnlineStreamManager(
                 ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         }
 
+        sb.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                when (action) {
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> { seekBy(5000); return true }
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> { seekBy(-5000); return true }
+                    android.R.id.accessibilityActionSetProgress -> {
+                        val p = args?.getFloat(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)?.toInt()
+                        if (p != null) {
+                            currentPosMs = p
+                            if (!useWeb) runCatching { mp?.seekTo(p) }
+                            else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${p / 1000.0};", null)
+                            return true
+                        }
+                    }
+                }
+                return super.performAccessibilityAction(host, action, args)
+            }
+        }
         sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                if (fromUser && !useWeb) runCatching { mp?.seekTo(p) }
+                if (fromUser) {
+                    currentPosMs = p
+                    if (!useWeb) runCatching { mp?.seekTo(p) }
+                    else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${p / 1000.0};", null)
+                }
             }
             override fun onStartTrackingTouch(s: SeekBar?) {}
             override fun onStopTrackingTouch(s: SeekBar?) {}
@@ -1640,10 +1688,12 @@ class OnlineStreamManager(
     }
 
     fun seekBy(deltaMs: Int) {
+        val target = (currentPosMs + deltaMs).coerceIn(0, max(1, totalDurMs))
+        currentPosMs = target
         if (!useWeb && mp != null) {
-            val target = (currentPosMs + deltaMs).coerceIn(0, max(1, totalDurMs))
             runCatching { mp?.seekTo(target) }
-            currentPosMs = target
+        } else if (useWeb) {
+            webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${target / 1000.0};", null)
         }
     }
 
