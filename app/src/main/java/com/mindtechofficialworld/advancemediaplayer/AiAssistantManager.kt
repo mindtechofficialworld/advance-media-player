@@ -52,7 +52,9 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class AiProviderDef(
@@ -913,17 +915,33 @@ class AiAssistantManager(
             "set_equalizer" -> {
                 val preset = obj.optString("preset")
                 val match = dsp.eqPresets.firstOrNull { it.name.equals(preset, true) }
-                if (match != null) dsp.selectEqPreset(match.name)
+                if (match != null) {
+                    dsp.state.enabled = true
+                    dsp.state.eqPreset = match.name
+                    dsp.state.bands = match.bands.copyOf()
+                    dsp.applyAudioFxToSession(0)
+                    dsp.applyRateToActiveTarget()
+                }
             }
             "set_audio_effect" -> {
                 val fx = obj.optString("effect")
-                val match = dsp.audioEffects.firstOrNull { it.name.equals(fx, true) || it.id.equals(fx, true) }
-                if (match != null) dsp.toggleAudioEffect(match.id)
+                val match = dsp.audioEffects.firstOrNull { it.label.equals(fx, true) || it.id.equals(fx, true) }
+                if (match != null) {
+                    dsp.state.enabled = true
+                    if (!dsp.state.effects.contains(match.id)) dsp.state.effects.add(match.id)
+                    dsp.applyAudioFxToSession(0)
+                    dsp.applyRateToActiveTarget()
+                }
             }
             "set_voice_changer" -> {
                 val vc = obj.optString("voice")
-                val match = dsp.voicePresets.firstOrNull { it.name.equals(vc, true) || it.id.equals(vc, true) }
-                if (match != null) dsp.selectVoicePreset(match.id)
+                val match = dsp.voicePresets.firstOrNull { it.label.equals(vc, true) || it.id.equals(vc, true) }
+                if (match != null) {
+                    dsp.state.enabled = true
+                    dsp.state.voiceId = match.id
+                    dsp.applyAudioFxToSession(0)
+                    dsp.applyRateToActiveTarget()
+                }
             }
             "rename_file" -> {
                 val q = obj.optString("query").trim()
@@ -965,10 +983,10 @@ class AiAssistantManager(
                 val on = obj.optBoolean("value", true)
                 when {
                     key.contains("bg") || key.contains("background") -> config.sp.edit().putBoolean("bg_play_enabled", on).apply()
-                    key.contains("auto_play") -> config.saveAutoPlay(on)
-                    key.contains("fade") -> config.saveFadeInOut(on)
-                    key.contains("keep_screen") -> config.saveVideoKeepScreenOn(on)
-                    key.contains("mute") -> config.saveVideoMuteOnStart(on)
+                    key.contains("auto_play") -> config.setAutoPlayEnabled(on)
+                    key.contains("fade") -> config.setFadeInOutEnabled(on)
+                    key.contains("keep_screen") -> config.setVideoKeepScreenOnEnabled(on)
+                    key.contains("mute") -> config.setVideoMuteOnStartEnabled(on)
                 }
             }
             "close_player" -> onClosePlayer?.invoke()
