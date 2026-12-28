@@ -836,7 +836,6 @@ class DialogsManager(
         }
         val dlg = AlertDialog.Builder(activity)
             .setView(ScrollView(activity).apply { addView(box) })
-            .setNegativeButton("Cancel", null)
             .create()
         registerChildDialog(dlg)
 

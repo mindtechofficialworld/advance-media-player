@@ -57,6 +57,7 @@ class SettingsManager(
     var onApplyThemeMode: ((String) -> Unit)? = null
     var onLoadHomeScreen: (() -> Unit)? = null
     var onSetBottomBarVisible: ((Boolean) -> Unit)? = null
+    var onSetSubHeadingVisible: ((Boolean) -> Unit)? = null
 
     val currentDisplayedRows = mutableListOf<SettingsRowItem>()
 
@@ -74,6 +75,7 @@ class SettingsManager(
         onShowFolderPickerBars?.invoke(false)
         onSetSortSearchVisible?.invoke(false, false)
         onSetBottomBarVisible?.invoke(true)
+        onSetSubHeadingVisible?.invoke(true)
         onSetGoBackText?.invoke("Exit")
         onSetTitleAndSubHeading?.invoke("Advance Media Player", "Settings")
         onUpdateTabButtons?.invoke()
@@ -105,6 +107,7 @@ class SettingsManager(
         onShowFolderPickerBars?.invoke(false)
         onSetSortSearchVisible?.invoke(false, false)
         onSetBottomBarVisible?.invoke(false)
+        onSetSubHeadingVisible?.invoke(false)
         onSetGoBackText?.invoke("Navigate up")
 
         val title = when (sectionId) {
@@ -115,7 +118,7 @@ class SettingsManager(
             "navigation" -> "Navigation"
             else -> "Settings"
         }
-        onSetTitleAndSubHeading?.invoke("Settings", title)
+        onSetTitleAndSubHeading?.invoke(title, "")
 
         val rows = buildSectionRows(sectionId)
         currentDisplayedRows.clear()
@@ -688,8 +691,10 @@ class SettingsManager(
         isInsideFolderPicker = true
         onShowFolderPickerBars?.invoke(true)
         onSetSortSearchVisible?.invoke(true, true)
+        onSetBottomBarVisible?.invoke(false)
+        onSetSubHeadingVisible?.invoke(false)
         onSetGoBackText?.invoke("Navigate up")
-        onSetTitleAndSubHeading?.invoke("Library", "Select Folders to Show")
+        onSetTitleAndSubHeading?.invoke("Select Folders to Show", "")
         pickerAllFolders = config.scanAllDeviceMediaFolders("all", true)
         pickerSearchQuery = ""
         refreshFolderPickerList()
@@ -796,7 +801,9 @@ class SettingsManager(
 
     private fun openHistorySubScreen() {
         currentSettingsSubPage = "history"
-        onSetTitleAndSubHeading?.invoke("Library", "History")
+        onSetBottomBarVisible?.invoke(false)
+        onSetSubHeadingVisible?.invoke(false)
+        onSetTitleAndSubHeading?.invoke("History", "")
         val saveOn = config.isSaveHistoryEnabled()
         val lim = config.getRecentHistoryLimit()
         val rows = listOf(
@@ -1057,7 +1064,8 @@ class SettingsManager(
     private fun showThemeSelectorPage() {
         currentSettingsSubPage = "theme"
         onSetBottomBarVisible?.invoke(false)
-        onSetTitleAndSubHeading?.invoke("Settings", "Theme")
+        onSetSubHeadingVisible?.invoke(false)
+        onSetTitleAndSubHeading?.invoke("Theme", "")
         onSetGoBackText?.invoke("Navigate up")
         val cur = config.getAppTheme()
         val opts = listOf("System" to "system", "Light" to "light", "Dark" to "dark")

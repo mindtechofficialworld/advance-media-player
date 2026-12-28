@@ -1086,7 +1086,20 @@ class OnlineStreamManager(
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 webChromeClient = WebChromeClient()
                 webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val u = request?.url?.toString() ?: return false
+                        if (u.startsWith("http://") || u.startsWith("https://")) return false
+                        if (u.startsWith("intent://")) {
+                            val fb = Regex("S\\.browser_fallback_url=([^;]+)").find(u)?.groupValues?.getOrNull(1)
+                            if (!fb.isNullOrBlank()) {
+                                val decoded = runCatching { java.net.URLDecoder.decode(fb, "UTF-8") }.getOrNull()
+                                if (!decoded.isNullOrBlank() && (decoded.startsWith("http://") || decoded.startsWith("https://"))) {
+                                    view?.loadUrl(decoded)
+                                }
+                            }
+                        }
+                        return true
+                    }
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         injectCleanJs(view)
@@ -1273,7 +1286,7 @@ class OnlineStreamManager(
 
     private fun openMoreMenu() {
         val r = currentResolved ?: return
-        val items = mutableListOf("Choose Quality", "File Details", "Sleep Timer", "Auto Play: ${if (autoPlay) "ON" else "OFF"}", "Repeat: ${if (repeatOn) "ON" else "OFF"}", if (isLinkSaved(r.originalUrl)) "Remove from Saved" else "Save Link", "Download", "Copy Link", "Share", "Cancel")
+        val items = mutableListOf("Choose Quality", "File Details", "Sleep Timer", "Auto Play: ${if (autoPlay) "ON" else "OFF"}", "Repeat: ${if (repeatOn) "ON" else "OFF"}", if (isLinkSaved(r.originalUrl)) "Remove from Saved" else "Save Link", "Download", "Copy Link", "Share")
         val dlg = AlertDialog.Builder(activity)
             .setItems(items.toTypedArray()) { _, w ->
                 when (items[w]) {

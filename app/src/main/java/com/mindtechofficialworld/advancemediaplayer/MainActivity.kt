@@ -410,6 +410,7 @@ class MainActivity : AppCompatActivity() {
         settings.onApplyThemeMode = { applyThemeMode(it) }
         settings.onLoadHomeScreen = { loadHomeScreen() }
         settings.onSetBottomBarVisible = { vis -> layoutBottomBar.visibility = if (vis) View.VISIBLE else View.GONE }
+        settings.onSetSubHeadingVisible = { vis -> layoutSubHeading.visibility = if (vis) View.VISIBLE else View.GONE }
 
         onlineStream.onOpenAskAi = { title, url, site, isVid, pos ->
             aiAssistant.openOnlineStreamAskAi(title, url, site, isVid, pos)
@@ -694,6 +695,7 @@ class MainActivity : AppCompatActivity() {
 
         btnGoBack.text = "Exit"
         appTitleHeading.text = "Advance Media Player"
+        layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = "Recently Played"
         btnSortBy.visibility = View.GONE
         btnTopMoreOptions.visibility = View.GONE
@@ -732,6 +734,7 @@ class MainActivity : AppCompatActivity() {
 
         btnGoBack.text = "Exit"
         appTitleHeading.text = "Advance Media Player"
+        layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = if (type == "audio") "Audio Folders" else "Video Folders"
         btnSortBy.visibility = View.VISIBLE
         btnTopMoreOptions.visibility = View.GONE
@@ -827,7 +830,6 @@ class MainActivity : AppCompatActivity() {
             "__ALL_MEDIA__" -> "All Media"
             else -> File(folderPath).name
         }
-        layoutSubHeading.text = name
 
         val items = player.scanFolderMedia(folderPath)
         val filtered = if (currentTab == "video") {
@@ -837,6 +839,8 @@ class MainActivity : AppCompatActivity() {
         } else items
 
         currentFileListItems = filtered.toMutableList()
+        appTitleHeading.text = "$name (${currentFileListItems.size})"
+        layoutSubHeading.visibility = View.GONE
         player.playbackQueueItems.clear()
         player.playbackQueueItems.addAll(currentFileListItems)
         player.rebuildPlaybackQueueCache(folderPath)
@@ -848,6 +852,7 @@ class MainActivity : AppCompatActivity() {
         isInsideFolder = false
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Recent History"
+        layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = "Recently Played"
         btnTopMoreOptions.visibility = View.VISIBLE
         btnSortBy.visibility = View.GONE
@@ -871,6 +876,7 @@ class MainActivity : AppCompatActivity() {
         isInsideFolder = false
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Favorites"
+        layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = "Favorites"
         btnTopMoreOptions.visibility = View.VISIBLE
         btnSortBy.visibility = View.GONE
@@ -894,6 +900,7 @@ class MainActivity : AppCompatActivity() {
         isInsideFolder = false
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Playlists"
+        layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = "Playlists"
         btnTopMoreOptions.visibility = View.GONE
         btnSortBy.visibility = View.GONE
@@ -1340,7 +1347,7 @@ class MainActivity : AppCompatActivity() {
         val paths = getSelectedFilePathsList()
         if (paths.isEmpty()) return
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
-        val dlg = AlertDialog.Builder(this).setTitle("More Actions (${paths.size})").setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Cancel", null).create()
+        val dlg = AlertDialog.Builder(this).setTitle("More Actions (${paths.size})").setView(ScrollView(this).apply { addView(box) }).create()
         dialogs.registerChildDialog(dlg)
         fun addBtn(lbl: String, act: () -> Unit) {
             box.addView(Button(this).apply { text = lbl; isAllCaps = false; setOnClickListener { dlg.dismiss(); act() } })
@@ -1529,8 +1536,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTopMoreOptionsDialog() {
-        val opts = if (currentTab == "favorites") arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All", "Cancel")
-        else arrayOf("Sort By", "Clear All", "Cancel")
+        val opts = if (currentTab == "favorites") arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All")
+        else arrayOf("Sort By", "Clear All")
         AlertDialog.Builder(this)
             .setItems(opts) { _, w ->
                 when (opts[w]) {
