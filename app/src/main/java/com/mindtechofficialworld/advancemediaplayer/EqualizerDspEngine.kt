@@ -192,26 +192,26 @@ class EqualizerDspEngine(
         EqPreset("Headphones", intArrayOf(350, 200, 100, 250, 400))
     )
 
-    // --- 18 RVP Plans ---
+    // --- 18 RVP Plans (High Reverb & Room Size) ---
     val rvpPlans = mapOf(
-        "studio_mic_singer" to ReverbPlan(wet = 0.25f, room = 0.35f, damp = 0.3f, cmp = 0.65f, exc = 0.45f),
-        "autotune_studio_vocal" to ReverbPlan(wet = 0.28f, room = 0.4f, damp = 0.25f, cho = 0.3f, cmp = 0.7f, exc = 0.55f),
-        "autotune" to ReverbPlan(wet = 0.18f, room = 0.3f, damp = 0.3f, cho = 0.4f, cmp = 0.5f, exc = 0.35f),
-        "autotune_studio" to ReverbPlan(wet = 0.32f, room = 0.45f, damp = 0.25f, cho = 0.35f, cmp = 0.7f, exc = 0.5f),
-        "karaoke" to ReverbPlan(wet = 0.35f, room = 0.5f, damp = 0.35f, echoWet = 0.22f, echoDelayMs = 180, echoFb = 0.25f),
-        "karaoke_stage" to ReverbPlan(wet = 0.45f, room = 0.65f, damp = 0.3f, echoWet = 0.28f, echoDelayMs = 240, echoFb = 0.3f),
-        "studio" to ReverbPlan(wet = 0.18f, room = 0.28f, damp = 0.4f, cmp = 0.4f),
-        "small_room" to ReverbPlan(wet = 0.22f, room = 0.25f, damp = 0.5f, predelayMs = 5),
-        "medium_room" to ReverbPlan(wet = 0.32f, room = 0.45f, damp = 0.45f, predelayMs = 12),
-        "large_room" to ReverbPlan(wet = 0.42f, room = 0.65f, damp = 0.4f, predelayMs = 18),
-        "small_hall" to ReverbPlan(wet = 0.45f, room = 0.7f, damp = 0.35f, predelayMs = 22),
-        "medium_hall" to ReverbPlan(wet = 0.55f, room = 0.8f, damp = 0.32f, predelayMs = 28),
-        "large_hall" to ReverbPlan(wet = 0.65f, room = 0.9f, damp = 0.28f, predelayMs = 35),
-        "palace" to ReverbPlan(wet = 0.7f, room = 0.92f, damp = 0.22f, predelayMs = 40),
-        "cathedral" to ReverbPlan(wet = 0.78f, room = 0.96f, damp = 0.2f, predelayMs = 45),
-        "stadium" to ReverbPlan(wet = 0.6f, room = 0.9f, damp = 0.3f, echoWet = 0.32f, echoDelayMs = 350, echoFb = 0.35f, predelayMs = 40),
-        "cave" to ReverbPlan(wet = 0.72f, room = 0.95f, damp = 0.55f, echoWet = 0.4f, echoDelayMs = 290, echoFb = 0.45f),
-        "bathroom" to ReverbPlan(wet = 0.5f, room = 0.35f, damp = 0.15f, predelayMs = 6)
+        "studio_mic_singer" to ReverbPlan(wet = 0.40f, room = 0.50f, damp = 0.25f, cmp = 0.70f, exc = 0.50f),
+        "autotune_studio_vocal" to ReverbPlan(wet = 0.42f, room = 0.55f, damp = 0.22f, cho = 0.35f, cmp = 0.72f, exc = 0.58f),
+        "autotune" to ReverbPlan(wet = 0.32f, room = 0.45f, damp = 0.25f, cho = 0.45f, cmp = 0.55f, exc = 0.40f),
+        "autotune_studio" to ReverbPlan(wet = 0.46f, room = 0.58f, damp = 0.22f, cho = 0.38f, cmp = 0.72f, exc = 0.52f),
+        "karaoke" to ReverbPlan(wet = 0.55f, room = 0.68f, damp = 0.28f, echoWet = 0.32f, echoDelayMs = 180, echoFb = 0.35f),
+        "karaoke_stage" to ReverbPlan(wet = 0.68f, room = 0.80f, damp = 0.22f, echoWet = 0.38f, echoDelayMs = 240, echoFb = 0.42f),
+        "studio" to ReverbPlan(wet = 0.34f, room = 0.42f, damp = 0.32f, cmp = 0.45f),
+        "small_room" to ReverbPlan(wet = 0.48f, room = 0.45f, damp = 0.38f, predelayMs = 8),
+        "medium_room" to ReverbPlan(wet = 0.64f, room = 0.68f, damp = 0.30f, echoWet = 0.16f, echoDelayMs = 75, echoFb = 0.22f, predelayMs = 14),
+        "large_room" to ReverbPlan(wet = 0.82f, room = 0.90f, damp = 0.22f, echoWet = 0.28f, echoDelayMs = 115, echoFb = 0.34f, predelayMs = 20),
+        "small_hall" to ReverbPlan(wet = 0.72f, room = 0.82f, damp = 0.25f, echoWet = 0.22f, echoDelayMs = 130, echoFb = 0.28f, predelayMs = 24),
+        "medium_hall" to ReverbPlan(wet = 0.84f, room = 0.92f, damp = 0.20f, echoWet = 0.32f, echoDelayMs = 165, echoFb = 0.38f, predelayMs = 30),
+        "large_hall" to ReverbPlan(wet = 0.95f, room = 1.00f, damp = 0.15f, echoWet = 0.44f, echoDelayMs = 210, echoFb = 0.48f, predelayMs = 38),
+        "palace" to ReverbPlan(wet = 0.94f, room = 1.00f, damp = 0.15f, echoWet = 0.42f, echoDelayMs = 230, echoFb = 0.46f, predelayMs = 42),
+        "cathedral" to ReverbPlan(wet = 0.98f, room = 1.00f, damp = 0.12f, echoWet = 0.48f, echoDelayMs = 260, echoFb = 0.52f, predelayMs = 48),
+        "stadium" to ReverbPlan(wet = 0.88f, room = 0.98f, damp = 0.20f, echoWet = 0.46f, echoDelayMs = 350, echoFb = 0.48f, predelayMs = 42),
+        "cave" to ReverbPlan(wet = 0.94f, room = 1.00f, damp = 0.40f, echoWet = 0.52f, echoDelayMs = 290, echoFb = 0.55f),
+        "bathroom" to ReverbPlan(wet = 0.76f, room = 0.55f, damp = 0.10f, echoWet = 0.24f, echoDelayMs = 60, echoFb = 0.30f, predelayMs = 8)
     )
 
     // --- 21 Voice Changer Presets ---

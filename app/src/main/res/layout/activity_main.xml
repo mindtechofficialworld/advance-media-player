@@ -939,8 +939,8 @@
     <LinearLayout
         android:id="@+id/layout_bottomBar"
         android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:background="#1A1A1A"
+        android:layout_height="56dp"
+        android:background="#121620"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingTop="3dp"
@@ -949,58 +949,62 @@
         <Button
             android:id="@+id/tab_home"
             android:layout_width="0dp"
-            android:layout_height="46dp"
+            android:layout_height="50dp"
             android:layout_weight="1"
-            android:minHeight="44dp"
+            android:drawableTop="@android:drawable/ic_menu_compass"
+            android:minHeight="48dp"
             android:paddingLeft="2dp"
-            android:paddingTop="2dp"
+            android:paddingTop="4dp"
             android:paddingRight="2dp"
             android:paddingBottom="2dp"
             android:text="Home tab selected"
             android:textAllCaps="false"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/tab_audio"
             android:layout_width="0dp"
-            android:layout_height="46dp"
+            android:layout_height="50dp"
             android:layout_weight="1"
-            android:minHeight="44dp"
+            android:drawableTop="@android:drawable/ic_lock_silent_mode_off"
+            android:minHeight="48dp"
             android:paddingLeft="2dp"
-            android:paddingTop="2dp"
+            android:paddingTop="4dp"
             android:paddingRight="2dp"
             android:paddingBottom="2dp"
             android:text="Audio tab"
             android:textAllCaps="false"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/tab_video"
             android:layout_width="0dp"
-            android:layout_height="46dp"
+            android:layout_height="50dp"
             android:layout_weight="1"
-            android:minHeight="44dp"
+            android:drawableTop="@android:drawable/ic_media_play"
+            android:minHeight="48dp"
             android:paddingLeft="2dp"
-            android:paddingTop="2dp"
+            android:paddingTop="4dp"
             android:paddingRight="2dp"
             android:paddingBottom="2dp"
             android:text="Video tab"
             android:textAllCaps="false"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
 
         <Button
             android:id="@+id/tab_settings"
             android:layout_width="0dp"
-            android:layout_height="46dp"
+            android:layout_height="50dp"
             android:layout_weight="1"
-            android:minHeight="44dp"
+            android:drawableTop="@android:drawable/ic_menu_preferences"
+            android:minHeight="48dp"
             android:paddingLeft="2dp"
-            android:paddingTop="2dp"
+            android:paddingTop="4dp"
             android:paddingRight="2dp"
             android:paddingBottom="2dp"
             android:text="Settings tab"
             android:textAllCaps="false"
-            android:textSize="12sp" />
+            android:textSize="11sp" />
     </LinearLayout>
 
 </LinearLayout>

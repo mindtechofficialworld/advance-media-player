@@ -620,6 +620,20 @@ class PlayerController(
         resetLoopMode(true)
         cancelCurrentTrackSleepTimer()
 
+        val prevPath = currentSoundFilePath
+        if (isBookmarkRecording && prevPath != null && prevPath != soundFilePath) {
+            if (config.isBookmarkMultiFileEnabled()) {
+                if (!isBookmarkPaused) {
+                    val prevCur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+                    if (prevCur > bmRecordStartMs + 150L) {
+                        bmSegments.add(bmRecordStartMs to prevCur)
+                    }
+                }
+            } else {
+                toggleBookmarkRecording()
+            }
+        }
+
         currentSoundFilePath = soundFilePath
         globalIsPlayerActive = true
         currentSoundIndex = queueIndexByPath[soundFilePath] ?: playbackQueueItems.indexOfFirst { it.filePath == soundFilePath }
@@ -662,6 +676,9 @@ class PlayerController(
             val seekTarget = if (resumePos > 0 && resumePos < totalDuration - 1000) resumePos else 0
             if (seekTarget > 0) mediaPlayer?.seekTo(seekTarget)
             currentPosition = seekTarget
+            if (isBookmarkRecording && !isBookmarkPaused && config.isBookmarkMultiFileEnabled()) {
+                bmRecordStartMs = seekTarget.toLong()
+            }
 
             configureMediaVisualForTrack(soundFilePath)
             if (isCurrentTrackVideo) {
@@ -1041,6 +1058,79 @@ class PlayerController(
         }
     }
 
+    fun showActiveBookmarkControlDialog() {
+        val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+        val totalSegMs = bmSegments.sumOf { (s, e) -> (e - s).coerceAtLeast(0L) } +
+            if (!isBookmarkPaused && cur > bmRecordStartMs) (cur - bmRecordStartMs) else 0L
+        val stateLabel = when {
+            isBookmarkPaused -> "Paused"
+            isPlaying -> "Recording"
+            else -> "Waiting for Play"
+        }
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 24, 36, 24)
+        }
+        val tvDur = TextView(activity).apply {
+            text = "Duration: ${formatTime(totalSegMs.toInt())} ($stateLabel)"
+            textSize = 16f
+            setPadding(0, 0, 0, 18)
+        }
+        root.addView(tvDur)
+
+        lateinit var dlg: AlertDialog
+        val btnPauseResume = Button(activity).apply {
+            text = if (isBookmarkPaused) "RESUME" else "PAUSE"
+            isAllCaps = false
+            setOnClickListener {
+                val nowPos = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+                if (!isBookmarkPaused) {
+                    if (nowPos > bmRecordStartMs + 150L) {
+                        bmSegments.add(bmRecordStartMs to nowPos)
+                    }
+                    isBookmarkPaused = true
+                    btnPlayerBookmark?.text = "Stop BM (Paused)"
+                    safeSpeak("Bookmark paused")
+                } else {
+                    bmRecordStartMs = nowPos
+                    isBookmarkPaused = false
+                    btnPlayerBookmark?.text = "Stop BM"
+                    safeSpeak("Bookmark resumed")
+                }
+                dlg.dismiss()
+            }
+        }
+        val btnStop = Button(activity).apply {
+            text = "STOP"
+            isAllCaps = false
+            setOnClickListener {
+                dlg.dismiss()
+                if (isBookmarkRecording) toggleBookmarkRecording()
+            }
+        }
+        val btnMulti = Button(activity).apply {
+            text = "ALLOW BOOKMARK ON OTHER FILES: ${if (config.isBookmarkMultiFileEnabled()) "ON" else "OFF"}"
+            isAllCaps = false
+            setOnClickListener {
+                val next = !config.isBookmarkMultiFileEnabled()
+                config.setBookmarkMultiFileEnabled(next)
+                text = "ALLOW BOOKMARK ON OTHER FILES: ${if (next) "ON" else "OFF"}"
+            }
+        }
+        root.addView(btnPauseResume)
+        root.addView(btnStop)
+        root.addView(btnMulti)
+
+        dlg = AlertDialog.Builder(activity)
+            .setTitle("Bookmark")
+            .setView(root)
+            .setNegativeButton("CLOSE", null)
+            .create()
+        onRegisterChildDialog?.invoke(dlg)
+        dlg.show()
+    }
+
     fun showBookmarkOptionsDialog() {
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -1115,7 +1205,8 @@ class PlayerController(
         if (showMini) {
             layoutHomeMiniPlayer?.visibility = View.VISIBLE
             layoutPlayLastBar?.visibility = View.GONE
-            idMiniPlayerTitle?.text = File(currentSoundFilePath!!).name
+            val fn = File(currentSoundFilePath!!).name
+            idMiniPlayerTitle?.text = if (isPlaying) "Playing: $fn" else "Paused: $fn"
             miniPlayPauseBtn?.text = if (isPlaying) "Pause" else "Play"
         } else {
             layoutHomeMiniPlayer?.visibility = View.GONE
@@ -1503,8 +1594,101 @@ class PlayerController(
             true
         }
         btnPlayerBookmark?.setOnLongClickListener {
-            showBookmarkOptionsDialog()
+            if (isBookmarkRecording) showActiveBookmarkControlDialog() else showBookmarkOptionsDialog()
             true
+        }
+
+        // Hold & drag Play/Pause button for temporary Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
+        playPauseButton?.let { btn ->
+            val density = activity.resources.displayMetrics.density
+            var bDownX = 0f
+            var bDownY = 0f
+            var bHold = false
+            var bMoved = false
+            var bBaseSpd = 1.0f
+            var bBasePtc = 1.0f
+            var bStartSpd = 2.0f
+            var bStartPtc = 1.0f
+            var bLastVibSpd = 2.0f
+            var bLastVibPtc = 1.0f
+            var bHoldRun: Runnable? = null
+
+            btn.setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        bDownX = ev.rawX
+                        bDownY = ev.rawY
+                        bHold = false
+                        bMoved = false
+                        val hr = Runnable {
+                            bHold = true
+                            bBaseSpd = playbackSpeed
+                            bBasePtc = playbackPitch
+                            bStartSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
+                            bStartPtc = config.sp.getFloat("playing_hold_pitch", 1.0f)
+                            bLastVibSpd = bStartSpd
+                            bLastVibPtc = bStartPtc
+                            playbackSpeed = bStartSpd
+                            playbackPitch = bStartPtc
+                            dsp.applyRateToActiveTarget()
+                            updateSpeedAndPitchButtonText()
+                            safeVibrate(25L)
+                        }
+                        bHoldRun = hr
+                        handler.postDelayed(hr, 320L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - bDownX
+                        val dy = ev.rawY - bDownY
+                        val distDp = sqrt(dx * dx + dy * dy) / density
+                        if (!bHold && distDp > 16f) {
+                            bMoved = true
+                            bHoldRun?.let { handler.removeCallbacks(it) }
+                        } else if (bHold) {
+                            if (abs(dx) >= abs(dy)) {
+                                val deltaSpd = (dx / density) * 0.008f
+                                playbackSpeed = (bStartSpd + deltaSpd).coerceIn(0.25f, 3.0f)
+                                config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
+                                dsp.applyRateToActiveTarget()
+                                updateSpeedAndPitchButtonText()
+                                if (abs(playbackSpeed - bLastVibSpd) >= 0.08f) {
+                                    bLastVibSpd = playbackSpeed
+                                    safeVibrate(25L)
+                                }
+                            } else {
+                                val deltaPtc = (-dy / density) * 0.005f
+                                playbackPitch = (bStartPtc + deltaPtc).coerceIn(0.5f, 2.0f)
+                                config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
+                                dsp.applyRateToActiveTarget()
+                                updateSpeedAndPitchButtonText()
+                                if (abs(playbackPitch - bLastVibPtc) >= 0.05f) {
+                                    bLastVibPtc = playbackPitch
+                                    safeVibrate(25L)
+                                }
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        bHoldRun?.let { handler.removeCallbacks(it) }
+                        if (bHold) {
+                            bHold = false
+                            playbackSpeed = bBaseSpd
+                            playbackPitch = bBasePtc
+                            dsp.applyRateToActiveTarget()
+                            updateSpeedAndPitchButtonText()
+                            safeVibrate(25L)
+                            return@setOnTouchListener true
+                        }
+                        if (!bMoved && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            stopPauseButtonClicked()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
         }
     }
 

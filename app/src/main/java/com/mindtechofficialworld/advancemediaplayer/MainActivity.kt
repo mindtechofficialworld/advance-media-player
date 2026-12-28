@@ -411,6 +411,7 @@ class MainActivity : AppCompatActivity() {
         settings.onLoadHomeScreen = { loadHomeScreen() }
         settings.onSetBottomBarVisible = { vis -> layoutBottomBar.visibility = if (vis) View.VISIBLE else View.GONE }
         settings.onSetSubHeadingVisible = { vis -> layoutSubHeading.visibility = if (vis) View.VISIBLE else View.GONE }
+        settings.onSetGoBackVisible = { vis -> btnGoBack.visibility = if (vis) View.VISIBLE else View.GONE }
 
         onlineStream.onOpenAskAi = { title, url, site, isVid, pos ->
             aiAssistant.openOnlineStreamAskAi(title, url, site, isVid, pos)
@@ -693,7 +694,7 @@ class MainActivity : AppCompatActivity() {
         safeClearSearch()
         hideKeyboard()
 
-        btnGoBack.text = "Exit"
+        btnGoBack.visibility = View.GONE
         appTitleHeading.text = "Advance Media Player"
         layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = "Recently Played"
@@ -732,7 +733,7 @@ class MainActivity : AppCompatActivity() {
         safeClearSearch()
         hideKeyboard()
 
-        btnGoBack.text = "Exit"
+        btnGoBack.visibility = View.GONE
         appTitleHeading.text = "Advance Media Player"
         layoutSubHeading.visibility = View.VISIBLE
         layoutSubHeading.text = if (type == "audio") "Audio Folders" else "Video Folders"
@@ -812,9 +813,10 @@ class MainActivity : AppCompatActivity() {
         safeClearSearch()
         hideKeyboard()
 
+        btnGoBack.visibility = View.VISIBLE
         btnGoBack.text = "Navigate up"
-        btnSortBy.visibility = View.VISIBLE
-        btnTopMoreOptions.visibility = View.GONE
+        btnSortBy.visibility = View.GONE
+        btnTopMoreOptions.visibility = View.VISIBLE
         homeQuickButtonsGrid.visibility = View.GONE
         pinnedDividerTop.visibility = View.GONE
         layoutPinnedHeading.visibility = View.GONE
@@ -850,6 +852,7 @@ class MainActivity : AppCompatActivity() {
     fun loadRecentHistoryScreen() {
         currentTab = "recent_history"
         isInsideFolder = false
+        btnGoBack.visibility = View.VISIBLE
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Recent History"
         layoutSubHeading.visibility = View.VISIBLE
@@ -874,6 +877,7 @@ class MainActivity : AppCompatActivity() {
     fun loadFavoritesScreen() {
         currentTab = "favorites"
         isInsideFolder = false
+        btnGoBack.visibility = View.VISIBLE
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Favorites"
         layoutSubHeading.visibility = View.VISIBLE
@@ -898,6 +902,7 @@ class MainActivity : AppCompatActivity() {
     fun loadPlaylistsScreen() {
         currentTab = "playlists"
         isInsideFolder = false
+        btnGoBack.visibility = View.VISIBLE
         btnGoBack.text = "Navigate up"
         appTitleHeading.text = "Playlists"
         layoutSubHeading.visibility = View.VISIBLE
@@ -1058,8 +1063,8 @@ class MainActivity : AppCompatActivity() {
             setPadding(12, 0, 12, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnClear = Button(this).apply { text = "Clear All"; isAllCaps = false }
-        top.addView(btnUp); top.addView(tvT); top.addView(btnClear)
+        val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false }
+        top.addView(btnUp); top.addView(tvT); top.addView(btnMore)
         root.addView(top)
 
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1070,54 +1075,94 @@ class MainActivity : AppCompatActivity() {
 
         val dlg = AlertDialog.Builder(this).setView(root).create()
         dialogs.registerChildDialog(dlg)
+        var bmSortMode = "newest"
 
         fun refresh() {
             listBox.removeAllViews()
-            val bms = config.loadBookmarksList()
+            val rawBms = config.loadBookmarksList()
+            val bms = when (bmSortMode) {
+                "oldest" -> rawBms.reversed()
+                "a_to_z" -> rawBms.sortedBy { it.name.lowercase() }
+                "z_to_a" -> rawBms.sortedByDescending { it.name.lowercase() }
+                else -> rawBms
+            }
             if (bms.isEmpty()) {
                 listBox.addView(TextView(this).apply { text = "No bookmarks"; setTextColor(Color.GRAY); setPadding(16, 24, 16, 24) })
                 return
             }
             for (bm in bms) {
-                listBox.addView(Button(this).apply {
-                    text = "${bm.name} (${player.formatTime(bm.startMs.toInt())} - ${player.formatTime(bm.endMs.toInt())})"
-                    isAllCaps = false
-                    setOnClickListener {
-                        dlg.dismiss()
-                        if (bm.filePath.startsWith("http") && bm.clipPath.isEmpty()) {
-                            onlineStream.playBookmarkFromUrl(bm)
-                        } else {
-                            val playPath = if (bm.clipPath.isNotEmpty() && File(bm.clipPath).exists()) bm.clipPath else bm.filePath
-                            isPlayingFromBookmarks = true
-                            activePlayingBookmark = bm
-                            activeBookmarkType = if (bm.clipPath.isNotEmpty()) "advance" else "simple"
-                            returnToBookmarksAfterPlayer = true
-                            openDedicatedPlayerScreen(TrackQueueItem(bm.name, playPath, "bookmarks"), false)
-                            if (bm.clipPath.isEmpty() && bm.startMs > 0) {
-                                handler.postDelayed({ player.seekToPosition(bm.startMs.toInt()) }, 300L)
-                            }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 4, 0, 4)
+                }
+                val openAction = {
+                    dlg.dismiss()
+                    if (bm.filePath.startsWith("http") && bm.clipPath.isEmpty()) {
+                        onlineStream.playBookmarkFromUrl(bm)
+                    } else {
+                        val playPath = if (bm.clipPath.isNotEmpty() && File(bm.clipPath).exists()) bm.clipPath else bm.filePath
+                        isPlayingFromBookmarks = true
+                        activePlayingBookmark = bm
+                        activeBookmarkType = if (bm.clipPath.isNotEmpty()) "advance" else "simple"
+                        returnToBookmarksAfterPlayer = true
+                        activeSearchQueueItems = null
+                        currentFileListItems = bms.filter { !it.filePath.startsWith("http") || it.clipPath.isNotEmpty() }.map {
+                            val p = if (it.clipPath.isNotEmpty() && File(it.clipPath).exists()) it.clipPath else it.filePath
+                            TrackQueueItem(it.name, p, "bookmarks")
+                        }.toMutableList()
+                        openDedicatedPlayerScreen(TrackQueueItem(bm.name, playPath, "bookmarks"), false)
+                        if (bm.clipPath.isEmpty() && bm.startMs > 0) {
+                            handler.postDelayed({ player.seekToPosition(bm.startMs.toInt()) }, 300L)
                         }
                     }
-                    setOnLongClickListener {
-                        val opts = arrayOf("Save to Device", "Remove Bookmark", "Cancel")
-                        AlertDialog.Builder(this@MainActivity).setTitle(bm.name).setItems(opts) { _, w ->
-                            when (w) {
-                                0 -> dialogs.saveBookmarkFileToDevice(bm)
-                                1 -> { config.removeBookmarkById(bm.id); refresh() }
-                            }
-                        }.show()
-                        true
-                    }
+                }
+                val showBmActionMenu = {
+                    val opts = arrayOf("Save to Device", "Remove Bookmark")
+                    AlertDialog.Builder(this@MainActivity).setTitle(bm.name).setItems(opts) { _, w ->
+                        when (w) {
+                            0 -> dialogs.saveBookmarkFileToDevice(bm)
+                            1 -> { config.removeBookmarkById(bm.id); refresh() }
+                        }
+                    }.show()
+                }
+                row.addView(Button(this).apply {
+                    text = "${bm.name} (${player.formatTime(bm.startMs.toInt())} - ${player.formatTime(bm.endMs.toInt())})"
+                    isAllCaps = false
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener { openAction() }
+                    setOnLongClickListener { showBmActionMenu(); true }
                 })
+                row.addView(Button(this).apply {
+                    text = "ACTION MENU"
+                    isAllCaps = false
+                    textSize = 11f
+                    setOnClickListener { showBmActionMenu() }
+                })
+                listBox.addView(row)
             }
         }
 
         btnUp.setOnClickListener { dlg.dismiss() }
-        btnClear.setOnClickListener {
-            dialogs.showConfirmDeleteDialog("Clear all bookmarks?") {
-                config.clearAllBookmarks()
-                refresh()
-            }
+        btnMore.setOnClickListener {
+            val opts = arrayOf("Sort By", "Clear All")
+            AlertDialog.Builder(this).setItems(opts) { _, w ->
+                when (w) {
+                    0 -> {
+                        val sOpts = arrayOf("Newest First", "Oldest First", "Name (A to Z)", "Name (Z to A)")
+                        val sKeys = arrayOf("newest", "oldest", "a_to_z", "z_to_a")
+                        AlertDialog.Builder(this).setTitle("Sort By").setItems(sOpts) { _, sw ->
+                            bmSortMode = sKeys[sw]
+                            refresh()
+                        }.show()
+                    }
+                    1 -> dialogs.showConfirmDeleteDialog("Clear all bookmarks?") {
+                        config.clearAllBookmarks()
+                        refresh()
+                    }
+                }
+            }.show()
         }
         refresh()
         dlg.show()
@@ -1536,12 +1581,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTopMoreOptionsDialog() {
-        val opts = if (currentTab == "favorites") arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All")
-        else arrayOf("Sort By", "Clear All")
+        val opts = when {
+            isInsideFolder -> arrayOf("Sort By", "Reset Positions (This Folder)")
+            currentTab == "favorites" -> arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All")
+            else -> arrayOf("Sort By", "Clear All")
+        }
         AlertDialog.Builder(this)
             .setItems(opts) { _, w ->
                 when (opts[w]) {
                     "Sort By" -> dialogs.showSortDialog()
+                    "Reset Positions (This Folder)" -> {
+                        currentFileListItems.forEach { config.saveTrackPosition(it.filePath, 0) }
+                        player.safeSpeak("Positions reset for this folder")
+                    }
                     "Reset Positions (Favorites)" -> config.loadFavoritesList().forEach { config.saveTrackPosition(it, 0) }
                     "Clear All" -> {
                         if (currentTab == "favorites") config.saveFavoritesList(emptyList())

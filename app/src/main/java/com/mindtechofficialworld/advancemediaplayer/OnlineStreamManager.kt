@@ -56,6 +56,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 data class SavedStreamLink(
     val url: String,
@@ -338,6 +339,62 @@ class OnlineStreamManager(
         }.getOrNull()
     }
 
+    private var currentDirectStreamUrl: String? = null
+
+    private fun resolveYouTubeInnertube(ytId: String, info: ResolvedStreamInfo): Boolean {
+        val clients = listOf(
+            "ANDROID" to "19.09.37",
+            "IOS" to "19.09.3"
+        )
+        for ((cName, cVer) in clients) {
+            val payload = JSONObject().apply {
+                put("videoId", ytId)
+                put("context", JSONObject().put("client", JSONObject().apply {
+                    put("clientName", cName)
+                    put("clientVersion", cVer)
+                    put("hl", "en")
+                    put("gl", "US")
+                }))
+            }.toString()
+            val resp = httpPostJson("https://www.youtube.com/youtubei/v1/player", payload) ?: continue
+            val ok = runCatching {
+                val root = JSONObject(resp)
+                root.optJSONObject("videoDetails")?.optString("title")?.takeIf { it.isNotEmpty() }?.let {
+                    if (info.title == "YouTube" || info.title.isBlank()) info.title = it
+                }
+                val sd = root.optJSONObject("streamingData") ?: return@runCatching false
+                val formats = sd.optJSONArray("formats")
+                if (formats != null) {
+                    for (i in 0 until formats.length()) {
+                        val f = formats.getJSONObject(i)
+                        val u = f.optString("url")
+                        val q = f.optString("qualityLabel")
+                        if (u.startsWith("http")) {
+                            if (q.contains("720")) info.videoStreams["720p"] = u
+                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
+                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
+                            if (info.audioUrl == null) info.audioUrl = u
+                        }
+                    }
+                }
+                val adaptive = sd.optJSONArray("adaptiveFormats")
+                if (adaptive != null) {
+                    for (i in 0 until adaptive.length()) {
+                        val f = adaptive.getJSONObject(i)
+                        val u = f.optString("url")
+                        val mime = f.optString("mimeType")
+                        if (u.startsWith("http") && mime.startsWith("audio/") && (info.audioUrl == null || mime.contains("mp4a"))) {
+                            info.audioUrl = u
+                        }
+                    }
+                }
+                info.videoStreams.isNotEmpty() || info.audioUrl != null
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
     private fun resolveViaCobalt(targetUrl: String): Pair<String?, String?> {
         val instances = listOf(
             "https://cobalt-api.meowing.de/",
@@ -391,8 +448,25 @@ class OnlineStreamManager(
                     if (info.thumb.isEmpty() && ytId != null) {
                         info.thumb = "https://i.ytimg.com/vi/$ytId/hqdefault.jpg"
                     }
-                    info.useWebEngine = true
-                    info.webEmbedUrl = if (ytId != null) "https://m.youtube.com/watch?v=$ytId" else url
+                    var gotDirect = false
+                    if (ytId != null) {
+                        gotDirect = resolveYouTubeInnertube(ytId, info)
+                    }
+                    if (!gotDirect) {
+                        val (cob, cobAud) = resolveViaCobalt(url)
+                        if (cob != null) {
+                            info.videoStreams["360p"] = cob
+                            info.videoStreams["720p"] = cob
+                            info.audioUrl = cobAud ?: cob
+                            gotDirect = true
+                        }
+                    }
+                    if (gotDirect) {
+                        info.useWebEngine = false
+                    } else {
+                        info.useWebEngine = true
+                        info.webEmbedUrl = if (ytId != null) "https://m.youtube.com/watch?v=$ytId" else url
+                    }
                 }
                 "TikTok" -> {
                     val api = httpGet("https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1")
@@ -559,8 +633,18 @@ class OnlineStreamManager(
             contentDescription = "Search saved links"
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false }
-        header.addView(btnBack); header.addView(tvTitle); header.addView(etSearch); header.addView(btnSettings)
+        val btnSearch = Button(activity).apply {
+            text = "Search"
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setOnClickListener {
+                searchQuery = etSearch.text.toString()
+                refreshSavedList()
+            }
+        }
+        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
+        header.addView(btnBack); header.addView(tvTitle); header.addView(etSearch); header.addView(btnSearch); header.addView(btnSettings)
         root.addView(header)
 
         val linkEdit = EditText(activity).apply {
@@ -975,6 +1059,7 @@ class OnlineStreamManager(
 
     private fun startNativeStream(streamUrl: String, headers: Map<String, String>, seekStartMs: Int) {
         useWeb = false
+        currentDirectStreamUrl = streamUrl
         pWebHost?.visibility = View.GONE
         pSurfaceView?.visibility = if (isVideoMode) View.VISIBLE else View.GONE
         pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
@@ -1276,7 +1361,81 @@ class OnlineStreamManager(
         })
         bPrev.setOnClickListener { playPrev() }
         bRw.setOnClickListener { seekBy(-config.getRewindIntervalMs().toInt()) }
-        bPP.setOnClickListener { togglePlayPause() }
+        run {
+            val density = activity.resources.displayMetrics.density
+            var oDownX = 0f
+            var oDownY = 0f
+            var oHold = false
+            var oMoved = false
+            var oBaseSpd = 1.0f
+            var oBasePtc = 1.0f
+            var oStartSpd = 2.0f
+            var oStartPtc = 1.0f
+            var oLastVibSpd = 2.0f
+            var oLastVibPtc = 1.0f
+            var oHoldRun: Runnable? = null
+
+            bPP.setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        oDownX = ev.rawX; oDownY = ev.rawY
+                        oHold = false; oMoved = false
+                        val hr = Runnable {
+                            oHold = true
+                            oBaseSpd = curSpeed; oBasePtc = curPitch
+                            oStartSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
+                            oStartPtc = config.sp.getFloat("playing_hold_pitch", 1.0f)
+                            oLastVibSpd = oStartSpd; oLastVibPtc = oStartPtc
+                            curSpeed = oStartSpd; curPitch = oStartPtc
+                            applySpeedPitch()
+                            player.safeVibrate(25L)
+                        }
+                        oHoldRun = hr
+                        handler.postDelayed(hr, 320L)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - oDownX; val dy = ev.rawY - oDownY
+                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 16f) {
+                            oMoved = true
+                            oHoldRun?.let { handler.removeCallbacks(it) }
+                        } else if (oHold) {
+                            if (abs(dx) >= abs(dy)) {
+                                curSpeed = (oStartSpd + (dx / density) * 0.008f).coerceIn(0.25f, 3.0f)
+                                config.sp.edit().putFloat("playing_hold_speed", curSpeed).apply()
+                                applySpeedPitch()
+                                if (abs(curSpeed - oLastVibSpd) >= 0.08f) {
+                                    oLastVibSpd = curSpeed
+                                    player.safeVibrate(25L)
+                                }
+                            } else {
+                                curPitch = (oStartPtc + (-dy / density) * 0.005f).coerceIn(0.5f, 2.0f)
+                                config.sp.edit().putFloat("playing_hold_pitch", curPitch).apply()
+                                applySpeedPitch()
+                                if (abs(curPitch - oLastVibPtc) >= 0.05f) {
+                                    oLastVibPtc = curPitch
+                                    player.safeVibrate(25L)
+                                }
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        oHoldRun?.let { handler.removeCallbacks(it) }
+                        if (oHold) {
+                            oHold = false
+                            curSpeed = oBaseSpd; curPitch = oBasePtc
+                            applySpeedPitch()
+                            player.safeVibrate(25L)
+                            return@setOnTouchListener true
+                        }
+                        if (!oMoved && ev.actionMasked == MotionEvent.ACTION_UP) togglePlayPause()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
         bFw.setOnClickListener { seekBy(config.getForwardIntervalMs().toInt()) }
         bNext.setOnClickListener { playNext() }
 
@@ -1375,9 +1534,76 @@ class OnlineStreamManager(
             bmRecording = false
             pBmBtn?.text = "Bookmark"
             val endMs = currentPosMs.toLong().coerceAtLeast(bmStartMs + 500L)
-            config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, "")
-            player.safeSpeak("Bookmark saved")
+            val streamUrl = currentDirectStreamUrl
+            if (streamUrl != null && config.getBookmarkMode() == "advance" && endMs > bmStartMs + 500L) {
+                player.safeSpeak("Trimming bookmark")
+                val safeName = r.title.replace(Regex("[^a-zA-Z0-9_\\- ]"), "_").take(32)
+                executor.execute {
+                    val clipPath = trimOnlineStreamToClip(streamUrl, r.headers, "${safeName}_BM", bmStartMs, endMs)
+                    handler.post {
+                        config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, clipPath ?: "")
+                        player.safeSpeak(if (clipPath != null) "Online bookmark trimmed & saved" else "Bookmark saved")
+                    }
+                }
+            } else {
+                config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, "")
+                player.safeSpeak("Bookmark saved")
+            }
         }
+    }
+
+    private fun trimOnlineStreamToClip(
+        streamUrl: String,
+        headers: Map<String, String>,
+        baseName: String,
+        startMs: Long,
+        endMs: Long
+    ): String? {
+        return runCatching {
+            val clipsDir = File(activity.filesDir, "bookmarks_clips").apply { mkdirs() }
+            val outFile = File(clipsDir, "${baseName}_${System.currentTimeMillis()}.mp4")
+            val extractor = android.media.MediaExtractor()
+            extractor.setDataSource(activity, android.net.Uri.parse(streamUrl), headers)
+            val muxer = android.media.MediaMuxer(outFile.absolutePath, android.media.MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val trackMap = mutableMapOf<Int, Int>()
+            var maxBuf = 256 * 1024
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+                    extractor.selectTrack(i)
+                    trackMap[i] = muxer.addTrack(fmt)
+                    if (fmt.containsKey(android.media.MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                        maxBuf = max(maxBuf, fmt.getInteger(android.media.MediaFormat.KEY_MAX_INPUT_SIZE))
+                    }
+                }
+            }
+            if (trackMap.isEmpty()) {
+                muxer.release(); extractor.release(); return null
+            }
+            muxer.start()
+            extractor.seekTo(startMs * 1000L, android.media.MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            val buf = java.nio.ByteBuffer.allocate(maxBuf)
+            val info = android.media.MediaCodec.BufferInfo()
+            while (true) {
+                val sampleSize = extractor.readSampleData(buf, 0)
+                if (sampleSize < 0) break
+                val pts = extractor.sampleTime
+                if (pts > endMs * 1000L) break
+                val tIdx = extractor.sampleTrackIndex
+                val mIdx = trackMap[tIdx]
+                if (mIdx != null && pts >= startMs * 1000L) {
+                    info.offset = 0
+                    info.size = sampleSize
+                    info.presentationTimeUs = pts - startMs * 1000L
+                    info.flags = extractor.sampleFlags
+                    muxer.writeSampleData(mIdx, buf, info)
+                }
+                extractor.advance()
+            }
+            muxer.stop(); muxer.release(); extractor.release()
+            if (outFile.exists() && outFile.length() > 1024L) outFile.absolutePath else null
+        }.getOrNull()
     }
 
     fun togglePlayPause() {

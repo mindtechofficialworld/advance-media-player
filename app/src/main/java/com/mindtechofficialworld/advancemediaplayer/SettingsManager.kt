@@ -58,6 +58,7 @@ class SettingsManager(
     var onLoadHomeScreen: (() -> Unit)? = null
     var onSetBottomBarVisible: ((Boolean) -> Unit)? = null
     var onSetSubHeadingVisible: ((Boolean) -> Unit)? = null
+    var onSetGoBackVisible: ((Boolean) -> Unit)? = null
 
     val currentDisplayedRows = mutableListOf<SettingsRowItem>()
 
@@ -76,7 +77,7 @@ class SettingsManager(
         onSetSortSearchVisible?.invoke(false, false)
         onSetBottomBarVisible?.invoke(true)
         onSetSubHeadingVisible?.invoke(true)
-        onSetGoBackText?.invoke("Exit")
+        onSetGoBackVisible?.invoke(false)
         onSetTitleAndSubHeading?.invoke("Advance Media Player", "Settings")
         onUpdateTabButtons?.invoke()
 
@@ -108,6 +109,7 @@ class SettingsManager(
         onSetSortSearchVisible?.invoke(false, false)
         onSetBottomBarVisible?.invoke(false)
         onSetSubHeadingVisible?.invoke(false)
+        onSetGoBackVisible?.invoke(true)
         onSetGoBackText?.invoke("Navigate up")
 
         val title = when (sectionId) {
@@ -1017,7 +1019,7 @@ class SettingsManager(
 
         fun saveAndClose(mode: String) {
             config.saveDefaultStartupTab(mode)
-            dlg.dismiss()
+            tvCur.text = "Current: ${getStartupTabLabel(mode)}"
             openSettingsSection("navigation")
         }
 
