@@ -1256,25 +1256,34 @@ class PlayerController(
             }
             activity.registerReceiver(screenOffReceiver, filter)
         }
-        if (phoneCallReceiver == null) {
-            phoneCallReceiver = object : BroadcastReceiver() {
+        if (mediaButtonReceiver == null) {
+            mediaButtonReceiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
-                    if (intent?.action == TelephonyManager.ACTION_PHONE_STATE_CHANGED) {
-                        val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE)
-                        if ((state == TelephonyManager.EXTRA_STATE_RINGING || state == TelephonyManager.EXTRA_STATE_OFFHOOK) && isPlaying) {
-                            pausePlaybackForPhoneCall()
+                    if (intent?.action == Intent.ACTION_MEDIA_BUTTON) {
+                        val ke = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                        }
+                        if (ke != null && ke.action == KeyEvent.ACTION_DOWN) {
+                            dispatchMediaKeyAction(ke.keyCode)
                         }
                     }
                 }
             }
-            activity.registerReceiver(phoneCallReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED))
+            val mbFilter = IntentFilter(Intent.ACTION_MEDIA_BUTTON).apply { priority = IntentFilter.SYSTEM_HIGH_PRIORITY }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                activity.registerReceiver(mediaButtonReceiver, mbFilter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                activity.registerReceiver(mediaButtonReceiver, mbFilter)
+            }
         }
     }
 
     fun unregisterReceivers() {
         headphoneReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; headphoneReceiver = null
         screenOffReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; screenOffReceiver = null
-        phoneCallReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; phoneCallReceiver = null
         mediaButtonReceiver?.let { runCatching { activity.unregisterReceiver(it) } }; mediaButtonReceiver = null
         mediaSession?.release(); mediaSession = null
     }
@@ -1351,6 +1360,10 @@ class PlayerController(
             var holdRunnable: Runnable? = null
             var baseSpeedBeforeHold = 1.0f
             var basePitchBeforeHold = 1.0f
+            var holdStartSpeed = 2.0f
+            var holdStartPitch = 1.0f
+            var lastVibSpeed = 2.0f
+            var lastVibPitch = 1.0f
 
             playingArea.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
@@ -1364,10 +1377,15 @@ class PlayerController(
                             holdActive = true
                             baseSpeedBeforeHold = playbackSpeed
                             basePitchBeforeHold = playbackPitch
-                            val holdSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
-                            playbackSpeed = holdSpd
+                            holdStartSpeed = config.sp.getFloat("playing_hold_speed", 2.0f)
+                            holdStartPitch = config.sp.getFloat("playing_hold_pitch", 1.0f)
+                            lastVibSpeed = holdStartSpeed
+                            lastVibPitch = holdStartPitch
+                            playbackSpeed = holdStartSpeed
+                            playbackPitch = holdStartPitch
                             dsp.applyRateToActiveTarget()
-                            safeVibrate(35L)
+                            updateSpeedAndPitchButtonText()
+                            safeVibrate(25L)
                         }
                         holdRunnable = hr
                         handler.postDelayed(hr, 380L)
@@ -1393,13 +1411,24 @@ class PlayerController(
                         } else if (holdActive) {
                             if (abs(dx) > abs(dy)) {
                                 val deltaSpd = (dx / density) * 0.008f
-                                playbackSpeed = (2.0f + deltaSpd).coerceIn(0.25f, 3.0f)
+                                playbackSpeed = (holdStartSpeed + deltaSpd).coerceIn(0.25f, 3.0f)
                                 config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
                                 dsp.applyRateToActiveTarget()
+                                updateSpeedAndPitchButtonText()
+                                if (abs(playbackSpeed - lastVibSpeed) >= 0.08f) {
+                                    lastVibSpeed = playbackSpeed
+                                    safeVibrate(25L)
+                                }
                             } else {
                                 val deltaPtc = (-dy / density) * 0.005f
-                                playbackPitch = (1.0f + deltaPtc).coerceIn(0.5f, 2.0f)
+                                playbackPitch = (holdStartPitch + deltaPtc).coerceIn(0.5f, 2.0f)
+                                config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
                                 dsp.applyRateToActiveTarget()
+                                updateSpeedAndPitchButtonText()
+                                if (abs(playbackPitch - lastVibPitch) >= 0.05f) {
+                                    lastVibPitch = playbackPitch
+                                    safeVibrate(25L)
+                                }
                             }
                         }
                         true
@@ -1412,6 +1441,7 @@ class PlayerController(
                             playbackPitch = basePitchBeforeHold
                             dsp.applyRateToActiveTarget()
                             updateSpeedAndPitchButtonText()
+                            safeVibrate(25L)
                             return@setOnTouchListener true
                         }
                         if (scrubActive) {

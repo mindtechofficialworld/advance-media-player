@@ -428,17 +428,61 @@ class OnlineStreamManager(
                     }
                 }
                 "Instagram" -> {
-                    val (cob, _) = resolveViaCobalt(url)
-                    if (cob != null) {
-                        info.videoStreams["360p"] = cob
-                        info.audioUrl = cob
-                        info.title = "Instagram Reel/Video"
+                    var targetUrl = url
+                    if (targetUrl.contains("/share/")) {
+                        val shareHtml = httpGet(targetUrl)
+                        val canon = shareHtml?.let {
+                            Regex("rel=\"canonical\" href=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                ?: Regex("property=\"og:url\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                        }
+                        if (!canon.isNullOrEmpty()) targetUrl = canon
+                    }
+                    val scMatch = Regex("/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)").find(targetUrl)
+                    val shortcode = scMatch?.groupValues?.getOrNull(1)
+                    info.title = "Instagram Reel/Video"
+
+                    var directMp4: String? = null
+                    // 1) Try embed/captioned HTML scrape
+                    if (shortcode != null) {
+                        val embHtml = httpGet("https://www.instagram.com/p/$shortcode/embed/captioned/")
+                        if (embHtml != null) {
+                            val rawVid = Regex("\"video_url\":\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
+                                ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
+                            if (!rawVid.isNullOrEmpty()) {
+                                directMp4 = rawVid.replace("\\u0026", "&").replace("\\/", "/")
+                            }
+                        }
+                    }
+                    // 2) Try Discordbot embed mirrors
+                    if (directMp4 == null && shortcode != null) {
+                        val mirrors = listOf("kkinstagram.com", "vxinstagram.com", "ddinstagram.com", "eeinstagram.com")
+                        for (m in mirrors) {
+                            val mHtml = httpGet(
+                                "https://www.$m/p/$shortcode/",
+                                mapOf("User-Agent" to "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
+                            ) ?: continue
+                            val ogVid = Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
+                                ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
+                            if (!ogVid.isNullOrEmpty() && ogVid.startsWith("http")) {
+                                directMp4 = ogVid.replace("&amp;", "&")
+                                break
+                            }
+                        }
+                    }
+                    // 3) Try Cobalt
+                    if (directMp4 == null) {
+                        val (cob, _) = resolveViaCobalt(targetUrl)
+                        if (cob != null) directMp4 = cob
+                    }
+
+                    if (directMp4 != null) {
+                        info.videoStreams["360p"] = directMp4
+                        info.videoStreams["720p"] = directMp4
+                        info.audioUrl = directMp4
+                        info.useWebEngine = false
                     } else {
-                        val html = httpGet(url)
-                        val ogTitle = html?.let { Regex("property=\"og:title\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1) }
-                        if (!ogTitle.isNullOrEmpty()) info.title = ogTitle
                         info.useWebEngine = true
-                        info.webEmbedUrl = url
+                        info.webEmbedUrl = if (shortcode != null) "https://www.instagram.com/p/$shortcode/embed/" else targetUrl
                     }
                 }
                 "Facebook" -> {
@@ -562,11 +606,11 @@ class OnlineStreamManager(
         val mClose = Button(activity).apply { text = "Close player"; isAllCaps = false; textSize = 11f }
         miniTop.addView(mTitle); miniTop.addView(mClose)
         val miniBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val mPrev = Button(activity).apply { text = "Prev"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val mRw = Button(activity).apply { text = "Rewind"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mPrev = Button(activity).apply { text = "Previous"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mRw = Button(activity).apply { text = "Rewind 10s"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val mPP = Button(activity).apply { text = "Pause"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         miniPlayBtn = mPP
-        val mFw = Button(activity).apply { text = "Forward"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val mFw = Button(activity).apply { text = "Forward 10s"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val mNext = Button(activity).apply { text = "Next"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         miniBtns.addView(mPrev); miniBtns.addView(mRw); miniBtns.addView(mPP); miniBtns.addView(mFw); miniBtns.addView(mNext)
         miniBox.addView(miniTop); miniBox.addView(miniBtns)
@@ -981,9 +1025,58 @@ class OnlineStreamManager(
         useWeb = true
         runCatching { mp?.release() }; mp = null
         pSurfaceView?.visibility = View.GONE
-        pAudioCover?.visibility = View.GONE
+        pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         pWebHost?.visibility = View.VISIBLE
+        if (!isVideoMode) {
+            pWebHost?.layoutParams = FrameLayout.LayoutParams(1, 1)
+        } else {
+            pWebHost?.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
         pDebugTv?.visibility = View.GONE
+
+        fun injectCleanJs(wv: WebView?) {
+            val seekSec = seekStartMs / 1000
+            val js = """
+                (function(){
+                  try {
+                    window._lpWantPlay = true;
+                    window._lpBgPlay = $bgPlay;
+                    if (!window._lpBgSpoofed) {
+                      window._lpBgSpoofed = true;
+                      Object.defineProperty(document,'hidden',{get:function(){return false;},configurable:true});
+                      Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';},configurable:true});
+                      var stopEv = function(e){ e.stopImmediatePropagation(); };
+                      document.addEventListener('visibilitychange', stopEv, true);
+                      window.addEventListener('visibilitychange', stopEv, true);
+                      window.addEventListener('pagehide', stopEv, true);
+                      window.addEventListener('blur', stopEv, true);
+                    }
+                    if (!document.getElementById('_lpCleanCss')) {
+                      var st = document.createElement('style');
+                      st.id = '_lpCleanCss';
+                      st.innerHTML = 'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;} '
+                        + 'ytm-mobile-topbar-renderer,header,.mobile-topbar-header,ytm-slim-video-metadata-section-renderer,'
+                        + 'ytm-item-section-renderer,ytm-comment-section-renderer,ytm-single-column-watch-next-results-renderer > :not(.player-container),'
+                        + '.watch-below-the-player,#below,ytm-pivot-bar-renderer,.ytp-chrome-top,.ytp-chrome-bottom,.player-controls-content{display:none!important;visibility:hidden!important;} '
+                        + '#player-container-id,.player-container,.html5-video-player{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;background:#000!important;z-index:99999!important;} '
+                        + 'video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:999999!important;}';
+                      (document.head || document.documentElement).appendChild(st);
+                    }
+                    var v = document.querySelector('video,audio');
+                    if (v) {
+                      v.playsInline = true;
+                      v.setAttribute('playsinline', '');
+                      v.muted = false;
+                      v.volume = 1.0;
+                      v.playbackRate = $curSpeed;
+                      if ($seekSec > 0 && v.currentTime < 2) { try { v.currentTime = $seekSec; } catch(e0){} }
+                      if (v.paused && window._lpWantPlay) { v.play().catch(function(){}); }
+                    }
+                  } catch(e){}
+                })();
+            """.trimIndent()
+            wv?.evaluateJavascript(js, null)
+        }
 
         if (webPlayer == null) {
             webPlayer = WebView(activity).apply {
@@ -996,17 +1089,10 @@ class OnlineStreamManager(
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        val js = """
-                            (function(){
-                              try {
-                                Object.defineProperty(document,'hidden',{get:function(){return false;}});
-                                Object.defineProperty(document,'visibilityState',{get:function(){return 'visible';}});
-                                var v = document.querySelector('video,audio');
-                                if(v){ v.muted=false; v.volume=1.0; v.play().catch(function(){}); }
-                              } catch(e){}
-                            })();
-                        """.trimIndent()
-                        view?.evaluateJavascript(js, null)
+                        injectCleanJs(view)
+                        handler.postDelayed({ injectCleanJs(view) }, 1000L)
+                        handler.postDelayed({ injectCleanJs(view) }, 4000L)
+                        handler.postDelayed({ injectCleanJs(view) }, 6500L)
                     }
                 }
             }
@@ -1016,7 +1102,8 @@ class OnlineStreamManager(
         val finalUrl = if (seekStartMs > 0 && embedUrl.contains("youtube.com")) {
             "$embedUrl&t=${seekStartMs / 1000}s"
         } else embedUrl
-        webPlayer?.loadUrl(finalUrl)
+        val hdrs = if (finalUrl.contains("youtube.com")) mapOf("Referer" to "https://m.youtube.com/") else emptyMap()
+        webPlayer?.loadUrl(finalUrl, hdrs)
         isPlaying = true
         pPlayBtn?.text = "Pause"
         handler.removeCallbacks(progressTicker)
@@ -1051,9 +1138,9 @@ class OnlineStreamManager(
         topGroup.addView(r0)
 
         val r1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnSpd = Button(activity).apply { text = "1.0x"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnSpd = Button(activity).apply { text = "normal speed"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pSpeedBtn = btnSpd
-        val btnMode = Button(activity).apply { text = if (isVideoMode) "Audio" else "Video"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnMode = Button(activity).apply { text = if (isVideoMode) "Switch to Audio" else "Switch to Video"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pModeBtn = btnMode
         val btnEq = Button(activity).apply { text = "Equalizer"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val btnLoop = Button(activity).apply { text = "Loop: Off"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
@@ -1064,11 +1151,11 @@ class OnlineStreamManager(
         topGroup.addView(r1)
 
         val r2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnBg = Button(activity).apply { text = "BG: ${if (bgPlay) "ON" else "OFF"}"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnBg = Button(activity).apply { text = "Background Play: ${if (bgPlay) "ON" else "OFF"}"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pBgBtn = btnBg
         val btnAi = Button(activity).apply { text = "Ask AI"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val btnVoice = Button(activity).apply { text = "Voice Cmd"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val btnRot = Button(activity).apply { text = "Orientation"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnVoice = Button(activity).apply { text = "Voice Command"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnRot = Button(activity).apply { text = "Change Orientation"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         r2.addView(btnBg); r2.addView(btnAi); r2.addView(btnVoice); r2.addView(btnRot)
         topGroup.addView(r2)
 
@@ -1088,11 +1175,11 @@ class OnlineStreamManager(
         timeRow.addView(stTv); timeRow.addView(enTv)
 
         val trRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val bPrev = Button(activity).apply { text = "Prev"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val bRw = Button(activity).apply { text = "Rewind"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bPrev = Button(activity).apply { text = "Previous"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bRw = Button(activity).apply { text = "Rewind 10s"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val bPP = Button(activity).apply { text = "Pause"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pPlayBtn = bPP
-        val bFw = Button(activity).apply { text = "Forward"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bFw = Button(activity).apply { text = "Forward 10s"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val bNext = Button(activity).apply { text = "Next"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         trRow.addView(bPrev); trRow.addView(bRw); trRow.addView(bPP); trRow.addView(bFw); trRow.addView(bNext)
         botGroup.addView(sb); botGroup.addView(timeRow); botGroup.addView(trRow)
@@ -1149,7 +1236,7 @@ class OnlineStreamManager(
         btnBm.setOnClickListener { toggleOnlineBookmark() }
         btnBg.setOnClickListener {
             bgPlay = !bgPlay
-            btnBg.text = "BG: ${if (bgPlay) "ON" else "OFF"}"
+            btnBg.text = "Background Play: ${if (bgPlay) "ON" else "OFF"}"
             if (bgPlay) {
                 val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                 wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkPlayer:BgPlayWakeLock")?.apply { acquire(60 * 60 * 1000L) }

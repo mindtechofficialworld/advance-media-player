@@ -409,6 +409,7 @@ class MainActivity : AppCompatActivity() {
         settings.onHideKeyboard = { hideKeyboard() }
         settings.onApplyThemeMode = { applyThemeMode(it) }
         settings.onLoadHomeScreen = { loadHomeScreen() }
+        settings.onSetBottomBarVisible = { vis -> layoutBottomBar.visibility = if (vis) View.VISIBLE else View.GONE }
 
         onlineStream.onOpenAskAi = { title, url, site, isVid, pos ->
             aiAssistant.openOnlineStreamAskAi(title, url, site, isVid, pos)
@@ -1220,8 +1221,46 @@ class MainActivity : AppCompatActivity() {
         }
         if (pos !in displayItems.indices) return
         val item = displayItems[pos]
-        if (item.isFolder && !item.isVirtualAll) {
-            dialogs.showFolderLongPressDialog(item.folderPath, item.label) { refreshCurrentActiveListView() }
+        if (item.isFolder) {
+            if (item.isVirtualAll) {
+                val opts = arrayOf("Play All", "Shuffle All", "Reset Played Positions", "Pin to Home tab", "Cancel")
+                AlertDialog.Builder(this)
+                    .setTitle(item.label)
+                    .setItems(opts) { _, w ->
+                        when (w) {
+                            0 -> {
+                                val tracks = player.scanFolderMedia(item.folderPath)
+                                if (tracks.isNotEmpty()) {
+                                    player.isShuffleActivated = false
+                                    player.playbackQueueItems.clear()
+                                    player.playbackQueueItems.addAll(tracks)
+                                    player.rebuildPlaybackQueueCache(item.folderPath)
+                                    openDedicatedPlayerScreen(tracks[0], false)
+                                }
+                            }
+                            1 -> {
+                                val tracks = player.scanFolderMedia(item.folderPath)
+                                if (tracks.isNotEmpty()) {
+                                    player.isShuffleActivated = true
+                                    player.playbackQueueItems.clear()
+                                    player.playbackQueueItems.addAll(tracks)
+                                    player.rebuildPlaybackQueueCache(item.folderPath)
+                                    openDedicatedPlayerScreen(tracks[Random.nextInt(tracks.size)], false)
+                                }
+                            }
+                            2 -> {
+                                config.resetFolderTrackPositions(item.folderPath)
+                                player.safeSpeak("Positions reset")
+                            }
+                            3 -> {
+                                config.togglePinItem(item.folderPath, true)
+                                refreshHomePinnedGrid()
+                            }
+                        }
+                    }.show()
+            } else {
+                dialogs.showFolderLongPressDialog(item.folderPath, item.label) { refreshCurrentActiveListView() }
+            }
         } else if (item.isFile) {
             enterFileSelectionMode(item.filePath, item.contextMode)
         }
@@ -1677,7 +1716,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestRuntimePermissionsIfNeeded() {
-        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.READ_PHONE_STATE)
+        val perms = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms.add(Manifest.permission.READ_MEDIA_AUDIO)
             perms.add(Manifest.permission.READ_MEDIA_VIDEO)

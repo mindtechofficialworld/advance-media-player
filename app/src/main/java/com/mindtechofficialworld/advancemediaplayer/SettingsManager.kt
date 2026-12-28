@@ -56,6 +56,7 @@ class SettingsManager(
     var onHideKeyboard: (() -> Unit)? = null
     var onApplyThemeMode: ((String) -> Unit)? = null
     var onLoadHomeScreen: (() -> Unit)? = null
+    var onSetBottomBarVisible: ((Boolean) -> Unit)? = null
 
     val currentDisplayedRows = mutableListOf<SettingsRowItem>()
 
@@ -72,6 +73,7 @@ class SettingsManager(
         onHideNonSettingsBars?.invoke()
         onShowFolderPickerBars?.invoke(false)
         onSetSortSearchVisible?.invoke(false, false)
+        onSetBottomBarVisible?.invoke(true)
         onSetGoBackText?.invoke("Exit")
         onSetTitleAndSubHeading?.invoke("Advance Media Player", "Settings")
         onUpdateTabButtons?.invoke()
@@ -102,6 +104,7 @@ class SettingsManager(
         currentSettingsSubPage = ""
         onShowFolderPickerBars?.invoke(false)
         onSetSortSearchVisible?.invoke(false, false)
+        onSetBottomBarVisible?.invoke(false)
         onSetGoBackText?.invoke("Navigate up")
 
         val title = when (sectionId) {
@@ -1053,6 +1056,7 @@ class SettingsManager(
 
     private fun showThemeSelectorPage() {
         currentSettingsSubPage = "theme"
+        onSetBottomBarVisible?.invoke(false)
         onSetTitleAndSubHeading?.invoke("Settings", "Theme")
         onSetGoBackText?.invoke("Navigate up")
         val cur = config.getAppTheme()

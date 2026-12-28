@@ -833,6 +833,65 @@ class AiAssistantManager(
         buildAiWindow("online", onlineTitle = title, onlineUrl = url, onlineSite = site, posMs = currentPositionMs, isVideo = isVideo)
     }
 
+    private var disclaimerTv: TextView? = null
+    private var newChatBtn: Button? = null
+    private var currentAiMode: String = "home"
+
+    private fun openModelSelectorDialog() {
+        val opts = mutableListOf("Auto (Smart Routing)" to "AUTO")
+        for (p in providers) {
+            if (getActiveApiKey(p.id).isNotEmpty()) {
+                for (m in p.defaultModels) {
+                    opts.add("${p.name}: $m" to "${p.id}|$m")
+                }
+            }
+        }
+        val curSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
+        val labels = opts.map { (l, v) -> if (v == curSel) "$l selected" else l }.toTypedArray()
+        val d = AlertDialog.Builder(activity)
+            .setTitle("Select AI Model")
+            .setItems(labels) { _, w ->
+                sp.edit().putString("last_selection", opts[w].second).apply()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialogs.registerChildDialog(d)
+        d.show()
+    }
+
+    private fun openPlayerAskAiHelp() {
+        val lines = listOf(
+            "How to use Ask AI from the Player screen:",
+            "1. Quick Prompts: For videos, tap 'Describe current scene' to get a description of the exact current frame, 'Summarize the video' for a full summary, or 'Describe entire video' for a start-to-end description. For audio files, tap 'Summarize audio' or 'Transcribe entire audio'.",
+            "2. Ask Custom Questions: Type or speak any question in the bottom text box (for example, ask what happens or what is spoken between 01:10 and 02:30, or ask for a summary or transcription of any specific part).",
+            "3. Microphone & Model Selector: Use the Voice Dictation button to speak your question and the Model button at the bottom to pick Auto or Google Gemini (Gemini API key is required for audio and video analysis).",
+            "4. Reading & Copying Answers: Under every AI answer you can Copy, Share, or tap Play to listen using your selected TTS engine.",
+            "5. Navigation: Tap Back at the top-left to return directly to your media player.",
+            "AI can make mistakes. Please double-check responses."
+        )
+        val box = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(24, 24, 24, 24)
+        }
+        for (l in lines) {
+            box.addView(TextView(activity).apply {
+                text = l
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                isFocusable = true
+                setPadding(0, 8, 0, 8)
+            })
+        }
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Ask AI Help")
+            .setView(ScrollView(activity).apply { addView(box) })
+            .setPositiveButton("Close", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+        dlg.show()
+    }
+
     private fun buildAiWindow(
         mode: String,
         filePath: String? = null,
@@ -842,6 +901,9 @@ class AiAssistantManager(
         onlineUrl: String = "",
         onlineSite: String = ""
     ) {
+        currentAiMode = mode
+        if (mode != "home") chatMessages.clear()
+
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
@@ -852,8 +914,7 @@ class AiAssistantManager(
         val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false }
         val tvTitle = TextView(activity).apply {
             text = when (mode) {
-                "player" -> "Ask AI"
-                "online" -> "Ask AI (Online)"
+                "player", "online" -> "Ask AI"
                 else -> "AI Assistant"
             }
             setTextColor(Color.WHITE)
@@ -861,11 +922,20 @@ class AiAssistantManager(
             setPadding(12, 0, 12, 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnNewChat = Button(activity).apply { text = "New chat"; isAllCaps = false }
-        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false }
-        topBar.addView(btnBack); topBar.addView(tvTitle)
+        val btnNewChat = Button(activity).apply {
+            text = "New chat"
+            isAllCaps = false
+            visibility = if (mode == "home" && chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        newChatBtn = btnNewChat
+        val btnTopRight = Button(activity).apply {
+            text = if (mode == "home") "Settings" else "Help"
+            isAllCaps = false
+        }
+        topBar.addView(btnBack)
+        topBar.addView(tvTitle)
         if (mode == "home") topBar.addView(btnNewChat)
-        topBar.addView(btnSettings)
+        topBar.addView(btnTopRight)
         root.addView(topBar)
 
         // Quick prompts for player / online mode
@@ -901,10 +971,9 @@ class AiAssistantManager(
         root.addView(scroll)
 
         val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnAttach = Button(activity).apply {
-            text = "+"
+        val btnLeftAction = Button(activity).apply {
+            text = if (mode == "home") "Attach" else "Model"
             isAllCaps = false
-            visibility = if (mode == "home") View.VISIBLE else View.GONE
         }
         val etInput = EditText(activity).apply {
             hint = "Ask me anything"
@@ -914,23 +983,34 @@ class AiAssistantManager(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         inputEt = etInput
-        val btnMic = Button(activity).apply { text = "Mic"; isAllCaps = false }
+        val btnMic = Button(activity).apply { text = "Voice Dictation"; isAllCaps = false; textSize = 12f }
         val btnSend = Button(activity).apply { text = "Send"; isAllCaps = false; visibility = View.GONE }
         sendBtn = btnSend
         val btnStop = Button(activity).apply { text = "Stop"; isAllCaps = false; visibility = View.GONE }
         stopBtn = btnStop
-        val btnLive = Button(activity).apply { text = "Live Mode"; isAllCaps = false }
+        val btnLive = Button(activity).apply {
+            text = "Live Mode"
+            isAllCaps = false
+            visibility = if (mode == "home") View.VISIBLE else View.GONE
+        }
 
-        botBar.addView(btnAttach); botBar.addView(etInput); botBar.addView(btnMic)
-        botBar.addView(btnSend); botBar.addView(btnStop); botBar.addView(btnLive)
+        botBar.addView(btnLeftAction)
+        botBar.addView(etInput)
+        botBar.addView(btnMic)
+        botBar.addView(btnSend)
+        botBar.addView(btnStop)
+        if (mode == "home") botBar.addView(btnLive)
         root.addView(botBar)
 
-        root.addView(TextView(activity).apply {
+        val tvDisc = TextView(activity).apply {
             text = "AI can make mistakes. Please double-check responses."
             setTextColor(Color.GRAY)
             textSize = 11f
             gravity = Gravity.CENTER
-        })
+            visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        disclaimerTv = tvDisc
+        root.addView(tvDisc)
 
         val dlg = AlertDialog.Builder(activity).setView(root).create()
         aiDlg = dlg
@@ -953,8 +1033,12 @@ class AiAssistantManager(
             pendingAttachments.clear()
             renderChat()
         }
-        btnSettings.setOnClickListener { openAiSettingsDialog() }
-        btnAttach.setOnClickListener { openAudioVideoAttachmentPicker() }
+        btnTopRight.setOnClickListener {
+            if (mode == "home") openAiSettingsDialog() else openPlayerAskAiHelp()
+        }
+        btnLeftAction.setOnClickListener {
+            if (mode == "home") openAudioVideoAttachmentPicker() else openModelSelectorDialog()
+        }
         btnMic.setOnClickListener { startVoiceDictation { etInput.append(if (etInput.text.isEmpty()) it else " $it") } }
         btnSend.setOnClickListener { sendCurrentMessage(mode, filePath, posMs, isVideo, onlineTitle, onlineUrl, onlineSite) }
         btnStop.setOnClickListener { isBusy = false; btnStop.visibility = View.GONE; btnSend.visibility = View.VISIBLE }
@@ -968,23 +1052,36 @@ class AiAssistantManager(
     private fun renderChat() {
         val box = chatContainer ?: return
         box.removeAllViews()
+        disclaimerTv?.visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        newChatBtn?.visibility = if (currentAiMode == "home" && chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+
         if (chatMessages.isEmpty()) {
-            box.addView(TextView(activity).apply {
-                text = "Welcome. How can I help you?"
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
-                setPadding(16, 36, 16, 24)
-            })
-            val picks = starterPromptsPool.shuffled().take(3)
-            for (p in picks) {
-                box.addView(Button(activity).apply {
-                    text = p
-                    isAllCaps = false
-                    setOnClickListener {
-                        inputEt?.setText(p)
-                        sendCurrentMessage("home", null, 0L, false, "", "", "")
-                    }
+            if (currentAiMode == "home") {
+                box.addView(TextView(activity).apply {
+                    text = "Welcome. How can I help you?"
+                    setTextColor(Color.WHITE)
+                    textSize = 18f
+                    gravity = Gravity.CENTER
+                    setPadding(16, 36, 16, 24)
+                })
+                val picks = starterPromptsPool.shuffled().take(3)
+                for (p in picks) {
+                    box.addView(Button(activity).apply {
+                        text = p
+                        isAllCaps = false
+                        setOnClickListener {
+                            inputEt?.setText(p)
+                            sendCurrentMessage("home", null, 0L, false, "", "", "")
+                        }
+                    })
+                }
+            } else {
+                box.addView(TextView(activity).apply {
+                    text = "Tap a quick prompt above or ask anything below."
+                    setTextColor(Color.LTGRAY)
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    setPadding(16, 36, 16, 24)
                 })
             }
             return
@@ -1168,31 +1265,136 @@ class AiAssistantManager(
 
     private fun openApiKeysDialog() {
         val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
-        for (p in providers) {
-            val hasKey = (sp.getString("key_${p.id}", "") ?: "").isNotEmpty()
-            box.addView(Button(activity).apply {
-                text = "${p.name}: ${if (hasKey) "Configured" else "Not set"}"
-                isAllCaps = false
-                setOnClickListener {
-                    val et = EditText(activity).apply {
-                        hint = p.hint
-                        setText(sp.getString("key_${p.id}", "") ?: "")
-                    }
-                    AlertDialog.Builder(activity)
-                        .setTitle(p.name)
-                        .setView(et)
-                        .setPositiveButton("Save") { _, _ ->
-                            sp.edit().putString("key_${p.id}", et.text.toString().trim()).apply()
-                        }
-                        .setNegativeButton("Remove") { _, _ ->
-                            sp.edit().remove("key_${p.id}").apply()
-                        }
-                        .show()
-                }
-            })
-        }
-        val dlg = AlertDialog.Builder(activity).setTitle("API Keys").setView(ScrollView(activity).apply { addView(box) }).setPositiveButton("Close", null).create()
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("API Keys & Providers")
+            .setView(ScrollView(activity).apply { addView(box) })
+            .setPositiveButton("Close", null)
+            .create()
         dialogs.registerChildDialog(dlg)
+
+        fun refreshList() {
+            box.removeAllViews()
+            for (p in providers) {
+                val key = sp.getString("key_${p.id}", "") ?: ""
+                val disabled = sp.getBoolean("key_disabled_${p.id}", false)
+                val status = when {
+                    key.isEmpty() -> "Not set"
+                    disabled -> "Disabled"
+                    else -> "Enabled"
+                }
+                val reqs = sp.getInt("ai_total_req_${p.id}", 0)
+                val toks = sp.getLong("ai_total_tok_${p.id}", 0L)
+                box.addView(Button(activity).apply {
+                    text = "${p.name}: $status (Req: $reqs, Tok: $toks)"
+                    isAllCaps = false
+                    setOnClickListener {
+                        openProviderDetailsScreen(p) { refreshList() }
+                    }
+                })
+            }
+        }
+        refreshList()
+        dlg.show()
+    }
+
+    private fun openProviderDetailsScreen(p: AiProviderDef, onUpdated: () -> Unit) {
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(24, 24, 24, 24)
+        }
+        val infoTv = TextView(activity).apply {
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(0, 8, 0, 16)
+        }
+        root.addView(infoTv)
+
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle(p.name)
+            .setView(ScrollView(activity).apply { addView(root) })
+            .setNegativeButton("Close", null)
+            .create()
+        dialogs.registerChildDialog(dlg)
+
+        val btnToggle = Button(activity).apply { isAllCaps = false }
+        val btnSelectModel = Button(activity).apply { text = "Select Preferred Model"; isAllCaps = false }
+        val btnEdit = Button(activity).apply { isAllCaps = false }
+        val btnRemove = Button(activity).apply { text = "Remove Key"; isAllCaps = false }
+
+        fun refreshDetails() {
+            val key = sp.getString("key_${p.id}", "") ?: ""
+            val disabled = sp.getBoolean("key_disabled_${p.id}", false)
+            val prefModel = sp.getString("pref_${p.id}", p.defaultModels.first()) ?: p.defaultModels.first()
+            val todayReq = sp.getInt("ai_today_req_${p.id}", 0)
+            val totalReq = sp.getInt("ai_total_req_${p.id}", 0)
+            val totalTok = sp.getLong("ai_total_tok_${p.id}", 0L)
+            val lastTok = sp.getLong("ai_last_tok_${p.id}", 0L)
+            val masked = if (key.length > 8) "${key.take(4)}...${key.takeLast(4)}" else if (key.isEmpty()) "None" else "Set"
+            val status = when {
+                key.isEmpty() -> "Not Set"
+                disabled -> "Disabled"
+                else -> "Enabled"
+            }
+            infoTv.text = """
+                Status: $status
+                API Key: $masked
+                Preferred Model: $prefModel
+                Today's Requests: $todayReq
+                Total Requests: $totalReq
+                Total Tokens: $totalTok
+                Last Request Tokens: $lastTok
+                Hint: ${p.hint}
+            """.trimIndent()
+
+            btnToggle.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
+            btnToggle.text = if (disabled) "Enable Provider" else "Disable Provider"
+            btnSelectModel.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
+            btnEdit.text = if (key.isEmpty()) "Add API Key" else "Edit API Key"
+            btnRemove.visibility = if (key.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+
+        btnToggle.setOnClickListener {
+            val next = !sp.getBoolean("key_disabled_${p.id}", false)
+            sp.edit().putBoolean("key_disabled_${p.id}", next).apply()
+            refreshDetails()
+            onUpdated()
+        }
+        btnSelectModel.setOnClickListener {
+            val cur = sp.getString("pref_${p.id}", p.defaultModels.first())
+            val labels = p.defaultModels.map { if (it == cur) "$it selected" else it }.toTypedArray()
+            AlertDialog.Builder(activity).setTitle("Select Model").setItems(labels) { _, w ->
+                sp.edit().putString("pref_${p.id}", p.defaultModels[w]).apply()
+                refreshDetails()
+            }.setNegativeButton("Cancel", null).show()
+        }
+        btnEdit.setOnClickListener {
+            val et = EditText(activity).apply {
+                hint = p.hint
+                setText(sp.getString("key_${p.id}", "") ?: "")
+            }
+            AlertDialog.Builder(activity)
+                .setTitle("Edit ${p.name} Key")
+                .setView(et)
+                .setPositiveButton("Save") { _, _ ->
+                    sp.edit().putString("key_${p.id}", et.text.toString().trim()).putBoolean("key_disabled_${p.id}", false).apply()
+                    refreshDetails()
+                    onUpdated()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        btnRemove.setOnClickListener {
+            sp.edit().remove("key_${p.id}").remove("key_disabled_${p.id}").apply()
+            refreshDetails()
+            onUpdated()
+        }
+
+        root.addView(btnSelectModel)
+        root.addView(btnToggle)
+        root.addView(btnEdit)
+        root.addView(btnRemove)
+        refreshDetails()
         dlg.show()
     }
 
@@ -1248,7 +1450,7 @@ class AiAssistantManager(
 
     // --- Live Mode, One-Shot Voice Command & Dictation ---
     fun toggleLiveModeFromOutside() {
-        if (isLiveModeActive) stopLiveMode(false) else startLiveMode(true)
+        if (isLiveModeActive) stopLiveMode(false) else startLiveMode(false)
     }
 
     fun startLiveMode(showWindow: Boolean) {
@@ -1259,6 +1461,7 @@ class AiAssistantManager(
         isLiveModeActive = true
         liveGen++
         liveMicMuted = false
+        player.safeVibrate(70L)
         playToneChime(true)
         if (showWindow) openLiveModeWindow()
         speak("Live Mode ON", "live") {
@@ -1275,6 +1478,7 @@ class AiAssistantManager(
         runCatching { bargeThread?.interrupt() }; bargeThread = null
         liveDlg?.dismiss(); liveDlg = null
         if (!silent) {
+            player.safeVibrate(260L)
             playToneChime(false)
             speak("Live Mode OFF", "live")
         }

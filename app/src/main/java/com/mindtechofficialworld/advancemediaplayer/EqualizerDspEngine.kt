@@ -424,8 +424,10 @@ class EqualizerDspEngine(
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 val wasPlaying = mp.isPlaying
-                val pp = PlaybackParams().setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                    .setSpeed(spd).setPitch(ptc)
+                val pp = PlaybackParams()
+                    .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                    .setSpeed(spd)
+                    .setPitch(ptc)
                 mp.playbackParams = pp
                 if (!wasPlaying && mp.isPlaying) mp.pause()
             }
@@ -1022,7 +1024,7 @@ class EqualizerDspEngine(
         onlineRateCb = null
     }
 
-    // --- Equalizer & Effects Dialog (5 Tabs: Equalizer, Voice Changer, Audio Effects, Background, Customize) ---
+    // --- Equalizer & Effects Dialog (Exact Lua Layout: Back | Equalizer | Reset, Auto Pan + Apply All, 2+2+1 Tabs) ---
     fun showEqualizerDialog(mode: String = "player") {
         val isSettingsMode = mode == "settings"
         if (isSettingsMode) {
@@ -1044,49 +1046,134 @@ class EqualizerDspEngine(
             state.custom["bgvol"] = prof.bgVol.toFloat()
         }
 
+        val cBg = Color.parseColor("#0E1116")
+        val cBtn = Color.parseColor("#232934")
+        val cTab = Color.parseColor("#1A1F28")
+        val cBlue = Color.parseColor("#1565C0")
+        val cOn = Color.parseColor("#1B5E20")
+
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            setPadding(24, 24, 24, 24)
+            setBackgroundColor(cBg)
+            setPadding(16, 16, 16, 16)
         }
 
-        val topRow = LinearLayout(context).apply {
+        val dlg = AlertDialog.Builder(context).setView(root).create()
+        onRegisterChildDialog?.invoke(dlg)
+
+        // Header: Back | Equalizer | Reset
+        val hdr = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 8)
+        }
+        val backBtn = Button(context).apply {
+            text = "Back"
+            textSize = 15f
+            isAllCaps = false
+            setBackgroundColor(cBtn)
+            setTextColor(Color.WHITE)
+            setOnClickListener { dlg.dismiss() }
         }
         val titleTv = TextView(context).apply {
-            text = if (isSettingsMode) "Settings Equalizer" else "Equalizer & Effects"
+            text = "Equalizer"
             setTextColor(Color.WHITE)
-            textSize = 18f
+            textSize = 19f
+            gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val toggleBtn = Button(context).apply {
-            text = if (state.enabled) "ON" else "OFF"
-            isAllCaps = false
         }
         val resetBtn = Button(context).apply {
             text = "Reset"
+            textSize = 15f
             isAllCaps = false
+            setBackgroundColor(cBtn)
+            setTextColor(Color.WHITE)
         }
-        topRow.addView(titleTv)
-        topRow.addView(toggleBtn)
-        topRow.addView(resetBtn)
-        root.addView(topRow)
+        hdr.addView(backBtn)
+        hdr.addView(titleTv)
+        hdr.addView(resetBtn)
+        root.addView(hdr)
 
-        val tabRow = LinearLayout(context).apply {
+        // First row below Reset: Auto Pan (left) + Apply All / Equalizer ON-OFF (right)
+        val toggleRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 6)
         }
-        val tabNames = listOf("EQ", "Voice", "Effects", "BG Sound", "Customize")
+        val autoBtn = Button(context).apply {
+            textSize = 15f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(2, 2, 4, 2)
+            }
+        }
+        val applyAllBtn = Button(context).apply {
+            textSize = 15f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                setMargins(4, 2, 2, 2)
+            }
+        }
+
+        fun refreshAutoBtn() {
+            autoBtn.text = if (autoPanEnabled) "Auto Pan: On" else "Auto Pan: Off"
+            autoBtn.setBackgroundColor(if (autoPanEnabled) cOn else cBtn)
+        }
+
+        fun refreshApplyAllBtn() {
+            if (isSettingsMode) {
+                val stOn = config.isSettingsEqEnabled()
+                applyAllBtn.text = if (stOn) "Equalizer: ON" else "Equalizer: OFF"
+                applyAllBtn.setBackgroundColor(if (stOn) cOn else cBtn)
+            } else {
+                val appAll = config.isEqApplyAllEnabled()
+                applyAllBtn.text = if (appAll) "Apply All: ON" else "Apply All: OFF"
+                applyAllBtn.setBackgroundColor(if (appAll) cOn else cBtn)
+            }
+        }
+
+        autoBtn.setOnClickListener {
+            setAutoPan(!autoPanEnabled)
+            saveDspState()
+            refreshAutoBtn()
+        }
+        applyAllBtn.setOnClickListener {
+            if (isSettingsMode) {
+                val next = !config.isSettingsEqEnabled()
+                config.setSettingsEqEnabled(next)
+                state.enabled = next
+                saveDspState()
+                refreshApplyAllBtn()
+                onSpeak?.invoke(if (next) "Equalizer: ON" else "Equalizer: OFF")
+            } else {
+                val next = !config.isEqApplyAllEnabled()
+                config.setEqApplyAllEnabled(next)
+                if (next) config.saveGlobalEqConfig(state.eqPreset, state.bands.toList())
+                refreshApplyAllBtn()
+                onSpeak?.invoke(if (next) "Apply All: ON" else "Apply All: OFF")
+            }
+        }
+        refreshAutoBtn()
+        refreshApplyAllBtn()
+        toggleRow.addView(autoBtn)
+        toggleRow.addView(applyAllBtn)
+        root.addView(toggleRow)
+
+        // 5 Tabs in exact 2 + 2 + 1 layout: Equalizer, Voice Changer / Audio Effects, Background Effects / Customize
+        val tabNames = listOf("Equalizer", "Voice Changer", "Audio Effects", "Background Effects", "Customize")
+        val tabButtons = mutableListOf<Button>()
         val contentScroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val contentBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(8, 12, 8, 12)
+            setPadding(4, 10, 4, 10)
         }
         contentScroll.addView(contentBox)
 
         fun persistNow() {
+            state.enabled = true
             saveDspState()
             if (isSettingsMode) {
                 config.setSettingsEqEnabled(state.enabled)
@@ -1126,73 +1213,77 @@ class EqualizerDspEngine(
         var currentTab = 0
         fun renderTab(tabIdx: Int) {
             currentTab = tabIdx
+            tabButtons.forEachIndexed { i, b ->
+                b.setBackgroundColor(if (i == tabIdx) cBlue else cTab)
+                b.contentDescription = "${tabNames[i]} tab${if (i == tabIdx) ", selected" else ""}"
+            }
             contentBox.removeAllViews()
             when (tabIdx) {
                 0 -> {
                     for (preset in eqPresets) {
-                        val b = Button(context).apply {
-                            text = if (state.eqPreset == preset.name) "${preset.name} selected" else preset.name
+                        val sel = state.eqPreset == preset.name
+                        contentBox.addView(Button(context).apply {
+                            text = if (sel) "✓ ${preset.name}" else preset.name
                             isAllCaps = false
+                            setTextColor(Color.WHITE)
+                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 state.eqPreset = preset.name
                                 state.bands = preset.bands.copyOf()
                                 persistNow()
                                 renderTab(0)
                             }
-                        }
-                        contentBox.addView(b)
+                        })
                     }
                 }
                 1 -> {
                     for (vp in voicePresets) {
-                        val b = Button(context).apply {
-                            text = if (state.voiceId == vp.id) "${vp.label} selected" else vp.label
+                        val sel = state.voiceId == vp.id
+                        contentBox.addView(Button(context).apply {
+                            text = if (sel) "✓ ${vp.label}" else vp.label
                             isAllCaps = false
+                            setTextColor(Color.WHITE)
+                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 state.voiceId = vp.id
                                 persistNow()
                                 renderTab(1)
                             }
-                        }
-                        contentBox.addView(b)
+                        })
                     }
                 }
                 2 -> {
                     for (fx in audioEffects) {
                         val sel = if (fx.id == "normal") state.effects.isEmpty() else state.effects.contains(fx.id)
-                        val b = Button(context).apply {
-                            text = if (sel) "${fx.label} [ON]" else fx.label
+                        contentBox.addView(Button(context).apply {
+                            text = if (sel) "✓ ${fx.label}" else fx.label
                             isAllCaps = false
+                            setTextColor(Color.WHITE)
+                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
-                                if (fx.id == "normal") {
-                                    state.effects.clear()
-                                } else {
-                                    if (state.effects.contains(fx.id)) state.effects.remove(fx.id) else state.effects.add(fx.id)
-                                }
+                                if (fx.id == "normal") state.effects.clear()
+                                else if (state.effects.contains(fx.id)) state.effects.remove(fx.id) else state.effects.add(fx.id)
                                 persistNow()
                                 renderTab(2)
                             }
-                        }
-                        contentBox.addView(b)
+                        })
                     }
                 }
                 3 -> {
                     for (bg in bgPresets) {
                         val sel = if (bg.id == "normal") state.bgIds.isEmpty() else state.bgIds.contains(bg.id)
-                        val b = Button(context).apply {
-                            text = if (sel) "${bg.label} [ON]" else bg.label
+                        contentBox.addView(Button(context).apply {
+                            text = if (sel) "✓ ${bg.label}" else bg.label
                             isAllCaps = false
+                            setTextColor(Color.WHITE)
+                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
-                                if (bg.id == "normal") {
-                                    state.bgIds.clear()
-                                } else {
-                                    if (state.bgIds.contains(bg.id)) state.bgIds.remove(bg.id) else state.bgIds.add(bg.id)
-                                }
+                                if (bg.id == "normal") state.bgIds.clear()
+                                else if (state.bgIds.contains(bg.id)) state.bgIds.remove(bg.id) else state.bgIds.add(bg.id)
                                 persistNow()
                                 renderTab(3)
                             }
-                        }
-                        contentBox.addView(b)
+                        })
                     }
                 }
                 4 -> {
@@ -1234,7 +1325,6 @@ class EqualizerDspEngine(
                         contentBox.addView(tv)
                         contentBox.addView(sb)
                     }
-                    // 5 EQ Bands
                     for (i in state.bands.indices) {
                         val bTv = TextView(context).apply {
                             text = "Band ${i + 1}: ${state.bands[i]} mB"
@@ -1264,51 +1354,39 @@ class EqualizerDspEngine(
             }
         }
 
-        tabNames.forEachIndexed { idx, name ->
-            val tb = Button(context).apply {
-                text = name
-                textSize = 11f
-                isAllCaps = false
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener { renderTab(idx) }
+        fun addTabRow(indices: List<Int>) {
+            val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            for (idx in indices) {
+                val tb = Button(context).apply {
+                    text = tabNames[idx]
+                    textSize = 15f
+                    isAllCaps = false
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        setMargins(2, 2, 2, 2)
+                    }
+                    setOnClickListener { renderTab(idx) }
+                }
+                tabButtons.add(tb)
+                row.addView(tb)
             }
-            tabRow.addView(tb)
+            root.addView(row)
         }
-        root.addView(tabRow)
+        addTabRow(listOf(0, 1))
+        addTabRow(listOf(2, 3))
+        addTabRow(listOf(4))
         root.addView(contentScroll)
 
-        val applyAllBtn = Button(context).apply {
-            val on = config.isEqApplyAllEnabled()
-            text = if (on) "Apply to All Tracks: ON" else "Apply to All Tracks: OFF"
-            isAllCaps = false
-            setOnClickListener {
-                val next = !config.isEqApplyAllEnabled()
-                config.setEqApplyAllEnabled(next)
-                text = if (next) "Apply to All Tracks: ON" else "Apply to All Tracks: OFF"
-                if (next) config.saveGlobalEqConfig(state.eqPreset, state.bands.toList())
-            }
-        }
-        if (!isSettingsMode) root.addView(applyAllBtn)
-
-        toggleBtn.setOnClickListener {
-            state.enabled = !state.enabled
-            toggleBtn.text = if (state.enabled) "ON" else "OFF"
-            persistNow()
-        }
         resetBtn.setOnClickListener {
             resetAll()
-            toggleBtn.text = if (state.enabled) "ON" else "OFF"
+            setAutoPan(false)
+            refreshAutoBtn()
+            refreshApplyAllBtn()
             renderTab(currentTab)
-            onSpeak?.invoke("Equalizer reset")
+            onSpeak?.invoke("Reset done")
         }
 
         renderTab(0)
-
-        val dlg = AlertDialog.Builder(context)
-            .setView(root)
-            .setPositiveButton("Close", null)
-            .create()
-        onRegisterChildDialog?.invoke(dlg)
         dlg.show()
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
