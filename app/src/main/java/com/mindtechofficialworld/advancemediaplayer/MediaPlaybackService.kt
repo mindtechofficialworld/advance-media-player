@@ -27,6 +27,8 @@ class MediaPlaybackService : Service() {
         const val ACTION_NEXT = "com.mindtechofficialworld.advancemediaplayer.ACTION_NEXT"
         const val ACTION_CLOSE = "com.mindtechofficialworld.advancemediaplayer.ACTION_CLOSE"
 
+        var onServiceAction: ((Int) -> Unit)? = null
+
         fun startOrUpdate(context: Context, title: String, isPlaying: Boolean) {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
@@ -87,6 +89,7 @@ class MediaPlaybackService : Service() {
     }
 
     private fun sendMediaKeyBroadcast(keyCode: Int) {
+        onServiceAction?.invoke(keyCode)
         val intent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
             setPackage(packageName)
             putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, keyCode))

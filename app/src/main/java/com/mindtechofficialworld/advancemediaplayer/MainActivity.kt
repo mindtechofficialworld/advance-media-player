@@ -1055,17 +1055,24 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
             setPadding(16, 16, 16, 16)
         }
-        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnUp = Button(this).apply { text = "Navigate up"; isAllCaps = false }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnUp = Button(this).apply { text = "Navigate up"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
         val tvT = TextView(this).apply {
             text = "Bookmarks"
             setTextColor(Color.WHITE)
-            textSize = 18f
-            setPadding(12, 0, 12, 0)
+            textSize = 16f
+            setPadding(8, 0, 8, 0)
+        }
+        val etSearch = EditText(this).apply {
+            hint = "search..."
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false }
-        top.addView(btnUp); top.addView(tvT); top.addView(btnMore)
+        val btnSearch = Button(this).apply { text = "Search"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
+        val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
+        top.addView(btnUp); top.addView(tvT); top.addView(etSearch); top.addView(btnSearch); top.addView(btnMore)
         root.addView(top)
 
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1077,15 +1084,17 @@ class MainActivity : AppCompatActivity() {
         val dlg = AlertDialog.Builder(this).setView(root).create()
         dialogs.registerChildDialog(dlg)
         var bmSortMode = "newest"
+        var bmSearchQ = ""
 
         fun refresh() {
             listBox.removeAllViews()
             val rawBms = config.loadBookmarksList()
+            val filtered = if (bmSearchQ.isBlank()) rawBms else rawBms.filter { it.name.contains(bmSearchQ, true) }
             val bms = when (bmSortMode) {
-                "oldest" -> rawBms.reversed()
-                "a_to_z" -> rawBms.sortedBy { it.name.lowercase() }
-                "z_to_a" -> rawBms.sortedByDescending { it.name.lowercase() }
-                else -> rawBms
+                "oldest" -> filtered.reversed()
+                "a_to_z" -> filtered.sortedBy { it.name.lowercase() }
+                "z_to_a" -> filtered.sortedByDescending { it.name.lowercase() }
+                else -> filtered
             }
             if (bms.isEmpty()) {
                 listBox.addView(TextView(this).apply { text = "No bookmarks"; setTextColor(Color.GRAY); setPadding(16, 24, 16, 24) })
@@ -1146,6 +1155,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnUp.setOnClickListener { dlg.dismiss() }
+        btnSearch.setOnClickListener {
+            bmSearchQ = etSearch.text.toString()
+            refresh()
+        }
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
+                bmSearchQ = s?.toString() ?: ""
+                refresh()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
         btnMore.setOnClickListener {
             val opts = arrayOf("Sort By", "Clear All")
             AlertDialog.Builder(this).setItems(opts) { _, w ->
@@ -1583,13 +1604,26 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTopMoreOptionsDialog() {
         val opts = when {
-            isInsideFolder -> arrayOf("Sort By", "Reset Positions (This Folder)")
+            isInsideFolder -> arrayOf("Play All", "Shuffle All", "Sort By", "Reset Positions (This Folder)")
             currentTab == "favorites" -> arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All")
             else -> arrayOf("Sort By", "Clear All")
         }
         AlertDialog.Builder(this)
             .setItems(opts) { _, w ->
                 when (opts[w]) {
+                    "Play All" -> {
+                        if (currentFileListItems.isNotEmpty()) {
+                            player.isShuffleActivated = false
+                            openDedicatedPlayerScreen(currentFileListItems[0], false)
+                        }
+                    }
+                    "Shuffle All" -> {
+                        if (currentFileListItems.isNotEmpty()) {
+                            player.isShuffleActivated = true
+                            val pick = currentFileListItems[Random.nextInt(currentFileListItems.size)]
+                            openDedicatedPlayerScreen(pick, false)
+                        }
+                    }
                     "Sort By" -> dialogs.showSortDialog()
                     "Reset Positions (This Folder)" -> {
                         currentFileListItems.forEach { config.saveTrackPosition(it.filePath, 0) }
@@ -1787,6 +1821,15 @@ class MainActivity : AppCompatActivity() {
         val missing = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (player.isBackgroundAllowedNow() && player.isPlaying) {
+            player.currentSoundFilePath?.let { p ->
+                MediaPlaybackService.startOrUpdate(this, File(p).name, true)
+            }
         }
     }
 

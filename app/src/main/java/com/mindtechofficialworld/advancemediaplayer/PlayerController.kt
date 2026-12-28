@@ -56,6 +56,21 @@ data class TrackQueueItem(
     val contextMode: String = "folder"
 )
 
+object PlaybackRuntime {
+    var mediaPlayer: MediaPlayer? = null
+    var isPrepared = false
+    var isPlaying = false
+    var currentSoundFilePath: String? = null
+    var currentSoundIndex = -1
+    var currentPosition = 0
+    var totalDuration = 0
+    var playbackSpeed = 1.0f
+    var playbackPitch = 1.0f
+    var globalIsPlayerActive = false
+    var activeFolderPlaybackPath = ""
+    val playbackQueueItems = mutableListOf<TrackQueueItem>()
+}
+
 class PlayerController(
     private val activity: Activity,
     val config: ConfigManager,
@@ -72,6 +87,48 @@ class PlayerController(
     var currentSoundIndex: Int = -1
     var currentPosition: Int = 0
     var totalDuration: Int = 0
+
+    init {
+        MediaPlaybackService.onServiceAction = { kc -> handler.post { dispatchMediaKeyAction(kc) } }
+        if (PlaybackRuntime.mediaPlayer != null && PlaybackRuntime.globalIsPlayerActive && PlaybackRuntime.currentSoundFilePath != null) {
+            mediaPlayer = PlaybackRuntime.mediaPlayer
+            isPrepared = PlaybackRuntime.isPrepared
+            isPlaying = PlaybackRuntime.isPlaying
+            currentSoundFilePath = PlaybackRuntime.currentSoundFilePath
+            currentSoundIndex = PlaybackRuntime.currentSoundIndex
+            currentPosition = PlaybackRuntime.currentPosition
+            totalDuration = PlaybackRuntime.totalDuration
+            playbackSpeed = PlaybackRuntime.playbackSpeed
+            playbackPitch = PlaybackRuntime.playbackPitch
+            globalIsPlayerActive = PlaybackRuntime.globalIsPlayerActive
+            activeFolderPlaybackPath = PlaybackRuntime.activeFolderPlaybackPath
+            if (playbackQueueItems.isEmpty() && PlaybackRuntime.playbackQueueItems.isNotEmpty()) {
+                playbackQueueItems.addAll(PlaybackRuntime.playbackQueueItems)
+                rebuildPlaybackQueueCache(activeFolderPlaybackPath)
+            }
+            mediaPlayer?.setOnCompletionListener { handleMediaTrackCompleted() }
+            mediaPlayer?.setOnVideoSizeChangedListener { _, w, h ->
+                currentVideoWidth = w; currentVideoHeight = h; updateVideoSurfaceSize()
+            }
+            if (isPlaying) startProgressHandler()
+        }
+    }
+
+    private fun syncToRuntime() {
+        PlaybackRuntime.mediaPlayer = mediaPlayer
+        PlaybackRuntime.isPrepared = isPrepared
+        PlaybackRuntime.isPlaying = isPlaying
+        PlaybackRuntime.currentSoundFilePath = currentSoundFilePath
+        PlaybackRuntime.currentSoundIndex = currentSoundIndex
+        PlaybackRuntime.currentPosition = currentPosition
+        PlaybackRuntime.totalDuration = totalDuration
+        PlaybackRuntime.playbackSpeed = playbackSpeed
+        PlaybackRuntime.playbackPitch = playbackPitch
+        PlaybackRuntime.globalIsPlayerActive = globalIsPlayerActive
+        PlaybackRuntime.activeFolderPlaybackPath = activeFolderPlaybackPath
+        PlaybackRuntime.playbackQueueItems.clear()
+        PlaybackRuntime.playbackQueueItems.addAll(playbackQueueItems)
+    }
 
     var playbackSpeed: Float = 1.0f
     var playbackPitch: Float = 1.0f
@@ -514,16 +571,10 @@ class PlayerController(
     }
 
     fun setPlayerControlsHidden(hide: Boolean) {
-        if (!isCurrentTrackVideo) {
-            controlsHidden = false
-            playerTopControlsGroup?.visibility = View.VISIBLE
-            playerBottomControlsGroup?.visibility = View.VISIBLE
-            return
-        }
         controlsHidden = hide
         playerTopControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
         playerBottomControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
-        if (!hide) scheduleAutoHideControlsTimer()
+        if (!hide && isCurrentTrackVideo) scheduleAutoHideControlsTimer()
     }
 
     fun scheduleAutoHideControlsTimer(overrideSeconds: Int? = null) {
@@ -704,8 +755,8 @@ class PlayerController(
             config.addRecentTrack(soundFilePath, srcType, activeFolderPlaybackPath)
 
             startProgressHandler()
+            syncToRuntime()
             updatePlayerUIAll()
-            updateHomeMiniPlayerUI()
             updateMediaSessionPlaybackState(true, true)
             if (isBackgroundAllowedNow()) {
                 MediaPlaybackService.startOrUpdate(activity, f.name, true)
@@ -775,6 +826,7 @@ class PlayerController(
             pausedByToolBackground = false
             if (!fromSystemEvent) safeSpeak("Playing")
         }
+        syncToRuntime()
         updatePlayerUIAll()
         updateHomeMiniPlayerUI()
         updateMediaSessionPlaybackState(true, isPlaying)
@@ -804,6 +856,7 @@ class PlayerController(
         isPlaying = false
         globalIsPlayerActive = false
         currentSoundFilePath = null
+        syncToRuntime()
         detachVideoDisplay()
         updateHomeMiniPlayerUI()
         updateMediaSessionPlaybackState(false, false)
@@ -1037,7 +1090,7 @@ class PlayerController(
             isBookmarkPaused = false
             bmRecordStartMs = cur
             bmSegments.clear()
-            btnPlayerBookmark?.text = "Stop BM"
+            btnPlayerBookmark?.text = "Stop Bookmark"
             safeSpeak("Bookmark recording started")
         } else {
             if (!isBookmarkPaused && cur > bmRecordStartMs + 150L) {
@@ -1045,7 +1098,7 @@ class PlayerController(
             }
             isBookmarkRecording = false
             isBookmarkPaused = false
-            btnPlayerBookmark?.text = "Bookmark"
+            btnPlayerBookmark?.text = "Start Bookmark"
             val startMs = bmSegments.firstOrNull()?.first ?: bmRecordStartMs
             val endMs = bmSegments.lastOrNull()?.second ?: cur
             val baseName = File(path).nameWithoutExtension + " BM " + formatTime(startMs.toInt())
@@ -1059,13 +1112,16 @@ class PlayerController(
     }
 
     fun showActiveBookmarkControlDialog() {
-        val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
-        val totalSegMs = bmSegments.sumOf { (s, e) -> (e - s).coerceAtLeast(0L) } +
-            if (!isBookmarkPaused && cur > bmRecordStartMs) (cur - bmRecordStartMs) else 0L
-        val stateLabel = when {
-            isBookmarkPaused -> "Paused"
-            isPlaying -> "Recording"
-            else -> "Waiting for Play"
+        fun calcDurationText(): String {
+            val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
+            val totalSegMs = bmSegments.sumOf { (s, e) -> (e - s).coerceAtLeast(0L) } +
+                if (!isBookmarkPaused && cur > bmRecordStartMs) (cur - bmRecordStartMs) else 0L
+            val stateLabel = when {
+                isBookmarkPaused -> "Paused"
+                isPlaying -> "Recording"
+                else -> "Waiting for Play"
+            }
+            return "Duration: ${formatTime(totalSegMs.toInt())} ($stateLabel)"
         }
 
         val root = LinearLayout(activity).apply {
@@ -1073,7 +1129,7 @@ class PlayerController(
             setPadding(36, 24, 36, 24)
         }
         val tvDur = TextView(activity).apply {
-            text = "Duration: ${formatTime(totalSegMs.toInt())} ($stateLabel)"
+            text = calcDurationText()
             textSize = 16f
             setPadding(0, 0, 0, 18)
         }
@@ -1090,15 +1146,18 @@ class PlayerController(
                         bmSegments.add(bmRecordStartMs to nowPos)
                     }
                     isBookmarkPaused = true
-                    btnPlayerBookmark?.text = "Stop BM (Paused)"
+                    btnPlayerBookmark?.text = "Stop Bookmark (Paused)"
+                    text = "RESUME"
+                    tvDur.text = calcDurationText()
                     safeSpeak("Bookmark paused")
                 } else {
                     bmRecordStartMs = nowPos
                     isBookmarkPaused = false
-                    btnPlayerBookmark?.text = "Stop BM"
+                    btnPlayerBookmark?.text = "Stop Bookmark"
+                    text = "PAUSE"
+                    tvDur.text = calcDurationText()
                     safeSpeak("Bookmark resumed")
                 }
-                dlg.dismiss()
             }
         }
         val btnStop = Button(activity).apply {
@@ -1127,8 +1186,18 @@ class PlayerController(
             .setView(root)
             .setNegativeButton("CLOSE", null)
             .create()
+        val durTicker = object : Runnable {
+            override fun run() {
+                if (dlg.isShowing && isBookmarkRecording) {
+                    tvDur.text = calcDurationText()
+                    handler.postDelayed(this, 500L)
+                }
+            }
+        }
+        dlg.setOnDismissListener { handler.removeCallbacks(durTicker) }
         onRegisterChildDialog?.invoke(dlg)
         dlg.show()
+        handler.postDelayed(durTicker, 500L)
     }
 
     fun showBookmarkOptionsDialog() {
@@ -1206,7 +1275,7 @@ class PlayerController(
             layoutHomeMiniPlayer?.visibility = View.VISIBLE
             layoutPlayLastBar?.visibility = View.GONE
             val fn = File(currentSoundFilePath!!).name
-            idMiniPlayerTitle?.text = if (isPlaying) "Playing: $fn" else "Paused: $fn"
+            idMiniPlayerTitle?.text = "Now Playing: $fn"
             miniPlayPauseBtn?.text = if (isPlaying) "Pause" else "Play"
         } else {
             layoutHomeMiniPlayer?.visibility = View.GONE
@@ -1569,14 +1638,54 @@ class PlayerController(
                         } else {
                             lastTapAt = now
                             lastTapX = ev.x
-                            if (isCurrentTrackVideo) {
-                                setPlayerControlsHidden(!controlsHidden)
-                            }
+                            setPlayerControlsHidden(!controlsHidden)
                         }
                         true
                     }
                     else -> false
                 }
+            }
+
+            // Accessibility (TalkBack / Jieshuo) Scroll Up/Down for Next/Previous
+            playingArea.isFocusable = true
+            playingArea.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.isScrollable = true
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                }
+
+                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                    when (action) {
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
+                            playNextTrack(); return true
+                        }
+                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
+                            playPreviousTrack(); return true
+                        }
+                    }
+                    return super.performAccessibilityAction(host, action, args)
+                }
+            }
+        }
+
+        // Accessibility (TalkBack / Jieshuo) SeekBar swipe up/down & volume scrubbing
+        idProgress?.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                when (action) {
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
+                        seekToPosition(currentPosition + 5000); return true
+                    }
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
+                        seekToPosition(currentPosition - 5000); return true
+                    }
+                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_PROGRESS -> {
+                        val p = args?.getFloat(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)?.toInt()
+                        if (p != null) { seekToPosition(p); return true }
+                    }
+                }
+                return super.performAccessibilityAction(host, action, args)
             }
         }
 
@@ -1598,7 +1707,7 @@ class PlayerController(
             true
         }
 
-        // Hold & drag Play/Pause button for temporary Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
+        // Hold & drag Play/Pause button for real-time Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
         playPauseButton?.let { btn ->
             val density = activity.resources.displayMetrics.density
             var bDownX = 0f
@@ -1612,6 +1721,17 @@ class PlayerController(
             var bLastVibSpd = 2.0f
             var bLastVibPtc = 1.0f
             var bHoldRun: Runnable? = null
+
+            fun applyImmediateRate() {
+                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runCatching {
+                        mediaPlayer?.playbackParams = PlaybackParams().setSpeed(playbackSpeed).setPitch(playbackPitch)
+                    }
+                } else {
+                    dsp.applyRateToActiveTarget()
+                }
+                updateSpeedAndPitchButtonText()
+            }
 
             btn.setOnTouchListener { _, ev ->
                 when (ev.actionMasked) {
@@ -1630,12 +1750,11 @@ class PlayerController(
                             bLastVibPtc = bStartPtc
                             playbackSpeed = bStartSpd
                             playbackPitch = bStartPtc
-                            dsp.applyRateToActiveTarget()
-                            updateSpeedAndPitchButtonText()
+                            applyImmediateRate()
                             safeVibrate(25L)
                         }
                         bHoldRun = hr
-                        handler.postDelayed(hr, 320L)
+                        handler.postDelayed(hr, 180L)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {

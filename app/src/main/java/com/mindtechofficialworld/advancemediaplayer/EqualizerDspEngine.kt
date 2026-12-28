@@ -954,28 +954,24 @@ class EqualizerDspEngine(
                                         rvR = bR - rvR
                                         apIdxR[a] = (idxR + 1) % apSizesR[a]
                                     }
-                                    outL = outL * (1f - plan.wet * 0.45f) + rvL * plan.wet * 0.35f
-                                    outR = outR * (1f - plan.wet * 0.45f) + rvR * plan.wet * 0.35f
+                                    val dryGain = max(0.78f, 1f - plan.wet * 0.22f)
+                                    outL = outL * dryGain + rvL * plan.wet * 0.30f
+                                    outR = outR * dryGain + rvR * plan.wet * 0.30f
                                 }
 
                                 if (plan.echoWet > 0.01f) {
                                     val eL = echoBufL[echoIdx]
                                     val eR = echoBufR[echoIdx]
-                                    echoBufL[echoIdx] = outL + eL * plan.echoFb
-                                    echoBufR[echoIdx] = outR + eR * plan.echoFb
+                                    echoBufL[echoIdx] = (outL + eL * plan.echoFb).coerceIn(-1.4f, 1.4f)
+                                    echoBufR[echoIdx] = (outR + eR * plan.echoFb).coerceIn(-1.4f, 1.4f)
                                     echoIdx = (echoIdx + 1) % echoMaxSamples
-                                    outL += eL * plan.echoWet
-                                    outR += eR * plan.echoWet
+                                    outL += eL * plan.echoWet * 0.75f
+                                    outR += eR * plan.echoWet * 0.75f
                                 }
 
                                 fun softClip(x: Float): Short {
-                                    val scaled = x * 32767f
-                                    val clipped = if (abs(scaled) > 28000f) {
-                                        val sign = if (scaled >= 0f) 1f else -1f
-                                        val ex = (abs(scaled) - 28000f) / 4700f
-                                        sign * (28000f + 4700f * ex / (1f + ex))
-                                    } else scaled
-                                    return clipped.coerceIn(-32767f, 32767f).toInt().toShort()
+                                    val limited = kotlin.math.tanh((x * 0.92f).toDouble()).toFloat()
+                                    return (limited * 32767f).coerceIn(-32767f, 32767f).toInt().toShort()
                                 }
                                 outSb.put(softClip(outL))
                                 outSb.put(softClip(outR))
@@ -1223,7 +1219,7 @@ class EqualizerDspEngine(
                     for (preset in eqPresets) {
                         val sel = state.eqPreset == preset.name
                         contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${preset.name}" else preset.name
+                            text = if (sel) "✓ ${preset.name} Selected" else preset.name
                             isAllCaps = false
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)
@@ -1240,7 +1236,7 @@ class EqualizerDspEngine(
                     for (vp in voicePresets) {
                         val sel = state.voiceId == vp.id
                         contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${vp.label}" else vp.label
+                            text = if (sel) "✓ ${vp.label} Selected" else vp.label
                             isAllCaps = false
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)
@@ -1256,7 +1252,7 @@ class EqualizerDspEngine(
                     for (fx in audioEffects) {
                         val sel = if (fx.id == "normal") state.effects.isEmpty() else state.effects.contains(fx.id)
                         contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${fx.label}" else fx.label
+                            text = if (sel) "✓ ${fx.label} Selected" else fx.label
                             isAllCaps = false
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)
@@ -1273,7 +1269,7 @@ class EqualizerDspEngine(
                     for (bg in bgPresets) {
                         val sel = if (bg.id == "normal") state.bgIds.isEmpty() else state.bgIds.contains(bg.id)
                         contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${bg.label}" else bg.label
+                            text = if (sel) "✓ ${bg.label} Selected" else bg.label
                             isAllCaps = false
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)

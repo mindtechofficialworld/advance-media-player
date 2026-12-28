@@ -1228,11 +1228,12 @@ class AiAssistantManager(
 
         val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val btnLeftAction = Button(activity).apply {
-            text = if (mode == "home") "+" else "Model"
+            text = if (mode == "home") "Add Attachment" else "Model"
             isAllCaps = false
+            textSize = 11f
             minWidth = 0
             minimumWidth = 0
-            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
         }
         val etInput = EditText(activity).apply {
             hint = "Ask me anything"
@@ -1533,61 +1534,379 @@ class AiAssistantManager(
                 if (f.isFile && config.getMediaTypeByExt(f.name) != null) allFiles.add(f)
             }
         }
-        if (allFiles.isEmpty()) {
-            speak("No media files found")
-            return
+        val maxBytes = 1024L * 1024L * 1024L // 1 GB max per file
+        var filterType = "all" // "all" | "audio" | "video"
+        var sortMode = "newest"
+        var selectedFolderPath = ""
+        var searchQ = ""
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#2B2B2B"))
+            setPadding(16, 16, 16, 16)
         }
-        val shown = allFiles.take(60)
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("Attach Audio/Video (max 3)")
-            .setItems(shown.map { it.name }.toTypedArray()) { _, w ->
-                if (pendingAttachments.size < 3) {
-                    pendingAttachments.add(shown[w])
-                    sendBtn?.visibility = View.VISIBLE
-                    refreshAttachmentPreview()
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+
+        val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnBack = Button(activity).apply { text = "BACK"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { dlg.dismiss() } }
+        val tvTitle = TextView(activity).apply { text = "Add Attachment"; setTextColor(Color.WHITE); textSize = 16f; setPadding(10, 0, 10, 0) }
+        val etSearch = EditText(activity).apply {
+            hint = "search..."
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBar.addView(btnBack); topBar.addView(tvTitle); topBar.addView(etSearch)
+        root.addView(topBar)
+
+        val typeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnAll = Button(activity).apply { isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnAud = Button(activity).apply { isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnVid = Button(activity).apply { isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        typeRow.addView(btnAll); typeRow.addView(btnAud); typeRow.addView(btnVid)
+        root.addView(typeRow)
+
+        val subRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnSort = Button(activity).apply { text = "SORT BY"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnFolder = Button(activity).apply { text = "FOLDER: ALL"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        subRow.addView(btnSort); subRow.addView(btnFolder)
+        root.addView(subRow)
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(listBox)
+        })
+
+        val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val tvSel = TextView(activity).apply {
+            text = "Selected: ${pendingAttachments.size} / 3"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnDone = Button(activity).apply {
+            text = "DONE (${pendingAttachments.size})"
+            isAllCaps = false
+            setOnClickListener {
+                refreshAttachmentPreview()
+                sendBtn?.visibility = if (pendingAttachments.isNotEmpty() || !inputEt?.text.isNullOrBlank()) View.VISIBLE else View.GONE
+                dlg.dismiss()
+            }
+        }
+        botBar.addView(tvSel); botBar.addView(btnDone)
+        root.addView(botBar)
+
+        fun refresh() {
+            btnAll.text = if (filterType == "all") "ALL (SELECTED)" else "ALL"
+            btnAud.text = if (filterType == "audio") "AUDIO (SELECTED)" else "AUDIO"
+            btnVid.text = if (filterType == "video") "VIDEO (SELECTED)" else "VIDEO"
+            tvSel.text = "Selected: ${pendingAttachments.size} / 3"
+            btnDone.text = "DONE (${pendingAttachments.size})"
+            btnDone.visibility = if (pendingAttachments.isNotEmpty()) View.VISIBLE else View.GONE
+
+            listBox.removeAllViews()
+            var list = allFiles.filter { f ->
+                val extType = config.getMediaTypeByExt(f.name)
+                (filterType == "all" || extType == filterType) &&
+                    (selectedFolderPath.isEmpty() || f.parent == selectedFolderPath) &&
+                    (searchQ.isBlank() || f.name.contains(searchQ, true))
+            }
+            list = when (sortMode) {
+                "oldest" -> list.sortedBy { it.lastModified() }
+                "a_to_z" -> list.sortedBy { it.name.lowercase() }
+                "z_to_a" -> list.sortedByDescending { it.name.lowercase() }
+                else -> list.sortedByDescending { it.lastModified() }
+            }
+            if (list.isEmpty()) {
+                listBox.addView(TextView(activity).apply { text = "No media files found"; setTextColor(Color.LTGRAY); setPadding(16, 24, 16, 24) })
+                return
+            }
+            for (f in list.take(80)) {
+                val isSel = pendingAttachments.any { it.absolutePath == f.absolutePath }
+                val kind = if (config.getMediaTypeByExt(f.name) == "video") "VIDEO" else "AUDIO"
+                val mb = String.format(Locale.US, "%.1f MB", f.length() / (1024f * 1024f))
+                val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 4, 0, 4) }
+                row.addView(Button(activity).apply {
+                    text = "${if (isSel) "[SELECTED] " else ""}[$kind] ${f.name} ($mb)"
+                    isAllCaps = false
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        if (isSel) {
+                            pendingAttachments.removeAll { it.absolutePath == f.absolutePath }
+                        } else {
+                            if (f.length() > maxBytes) {
+                                speak("File exceeds 1 GB limit")
+                                return@setOnClickListener
+                            }
+                            if (pendingAttachments.size >= 3) {
+                                speak("Maximum 3 attachments allowed")
+                                return@setOnClickListener
+                            }
+                            pendingAttachments.add(f)
+                        }
+                        refresh()
+                    }
+                })
+                row.addView(Button(activity).apply {
+                    text = "PLAY"
+                    isAllCaps = false
+                    minWidth = 0
+                    minimumWidth = 0
+                    setOnClickListener {
+                        player.playSound(f.absolutePath, 0)
+                    }
+                })
+                listBox.addView(row)
+            }
+        }
+
+        btnAll.setOnClickListener { filterType = "all"; refresh() }
+        btnAud.setOnClickListener { filterType = "audio"; refresh() }
+        btnVid.setOnClickListener { filterType = "video"; refresh() }
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { searchQ = s?.toString() ?: ""; refresh() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        btnSort.setOnClickListener {
+            val sOpts = arrayOf("Newest First", "Oldest First", "Name (A to Z)", "Name (Z to A)")
+            val sKeys = arrayOf("newest", "oldest", "a_to_z", "z_to_a")
+            AlertDialog.Builder(activity).setTitle("Sort By").setItems(sOpts) { _, w -> sortMode = sKeys[w]; refresh() }.show()
+        }
+        btnFolder.setOnClickListener {
+            val fRoot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+            val fDlg = AlertDialog.Builder(activity).setView(fRoot).create()
+            dialogs.registerChildDialog(fDlg)
+            val fTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            fTop.addView(Button(activity).apply { text = "CLOSE"; isAllCaps = false; setOnClickListener { fDlg.dismiss() } })
+            fTop.addView(TextView(activity).apply { text = "Select Folder"; setTextColor(Color.WHITE); textSize = 17f; setPadding(14, 0, 0, 0) })
+            fRoot.addView(fTop)
+            val fBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            fBox.addView(Button(activity).apply {
+                text = if (selectedFolderPath.isEmpty()) "SELECTED: ALL" else "ALL"
+                isAllCaps = false
+                setOnClickListener { selectedFolderPath = ""; btnFolder.text = "FOLDER: ALL"; fDlg.dismiss(); refresh() }
+            })
+            for (fld in folders) {
+                val cnt = allFiles.count { it.parent == fld.path }
+                if (cnt > 0) {
+                    fBox.addView(Button(activity).apply {
+                        text = if (selectedFolderPath == fld.path) "SELECTED: ${fld.name.uppercase(Locale.US)} ($cnt)" else "${fld.name.uppercase(Locale.US)} ($cnt)"
+                        isAllCaps = false
+                        setOnClickListener { selectedFolderPath = fld.path; btnFolder.text = "FOLDER: ${fld.name}"; fDlg.dismiss(); refresh() }
+                    })
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialogs.registerChildDialog(dlg)
+            fRoot.addView(ScrollView(activity).apply { addView(fBox) })
+            fDlg.show()
+            fDlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        refresh()
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
-    // --- Settings UI (API Keys, TTS/Voice, Language, Custom Commands) ---
+    // --- Fullscreen AI Settings UI (matching screenshots 085702-085847) ---
     private fun openAiSettingsDialog() {
-        val items = arrayOf("API Keys & Models", "Voice & TTS Settings", "Custom Commands", "Auto Read Messages: ${if (sp.getBoolean("tts_auto", false)) "ON" else "OFF"}", "Background Live Conversation: ${if (config.isBgLiveConversationEnabled()) "ON" else "OFF"}")
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("AI Settings")
-            .setItems(items) { _, w ->
-                when (w) {
-                    0 -> openApiKeysDialog()
-                    1 -> openTtsSettingsDialog()
-                    2 -> openCustomCommandsScreen()
-                    3 -> sp.edit().putBoolean("tts_auto", !sp.getBoolean("tts_auto", false)).apply()
-                    4 -> {
-                        val next = !config.isBgLiveConversationEnabled()
-                        config.setBgLiveConversationEnabled(next)
-                        onUpdateBgLivePref?.invoke(next)
-                    }
-                }
-            }
-            .setNegativeButton("Close", null)
-            .create()
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
+
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 16, 0, 0) }
+        val btnLang = Button(activity).apply { isAllCaps = false }
+        fun refreshLangBtn() {
+            val l = sp.getString("ai_lang_label", "AUTO") ?: "AUTO"
+            btnLang.text = "LANGUAGE: ${l.uppercase(Locale.US)}"
+        }
+        refreshLangBtn()
+
+        box.addView(Button(activity).apply { text = "API SETTINGS"; isAllCaps = false; setOnClickListener { openApiKeysDialog() } })
+        box.addView(Button(activity).apply { text = "CUSTOMISE AI"; isAllCaps = false; setOnClickListener { openCustomiseAiScreen() } })
+        box.addView(Button(activity).apply { text = "VOICE SETTINGS"; isAllCaps = false; setOnClickListener { openTtsSettingsDialog() } })
+        btnLang.setOnClickListener { openLanguageSelectorScreen { refreshLangBtn() } }
+        box.addView(btnLang)
+        box.addView(Button(activity).apply { text = "HELP"; isAllCaps = false; setOnClickListener { openAiHelpScreen() } })
+        root.addView(ScrollView(activity).apply { addView(box) })
+
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openCustomiseAiScreen() {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Customise AI"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        root.addView(TextView(activity).apply { text = "Emoji usage"; setTextColor(Color.LTGRAY); setPadding(4, 16, 4, 4) })
+        val emojiOpts = listOf("Default", "Less", "More")
+        val spEmoji = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, emojiOpts)
+            setSelection(emojiOpts.indexOf(sp.getString("ai_emoji", "Default")).coerceAtLeast(0))
+        }
+        root.addView(spEmoji)
+
+        root.addView(TextView(activity).apply { text = "Tone"; setTextColor(Color.LTGRAY); setPadding(4, 16, 4, 4) })
+        val toneOpts = listOf("Default", "Friendly", "Aggressive", "Formal", "Casual")
+        val spTone = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, toneOpts)
+            setSelection(toneOpts.indexOf(sp.getString("ai_tone", "Default")).coerceAtLeast(0))
+        }
+        root.addView(spTone)
+
+        val btnCustom = Button(activity).apply {
+            text = "CUSTOM INSTRUCTION"
+            isAllCaps = false
+            setOnClickListener {
+                val cRoot = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+                val cDlg = AlertDialog.Builder(activity).setView(cRoot).create()
+                dialogs.registerChildDialog(cDlg)
+                val cTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                cTop.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { cDlg.dismiss() } })
+                cTop.addView(TextView(activity).apply { text = "Custom instruction"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+                cRoot.addView(cTop)
+                val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 12, 0, 12) }
+                val et = EditText(activity).apply {
+                    hint = "Write custom instruction or details about yourself"
+                    setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val tvSaved = TextView(activity).apply {
+                    text = sp.getString("ai_custom_instruction", "") ?: ""
+                    setTextColor(Color.WHITE); textSize = 14f; setPadding(4, 8, 4, 8)
+                }
+                row.addView(et)
+                row.addView(Button(activity).apply {
+                    text = "SAVE"; isAllCaps = false
+                    setOnClickListener {
+                        val txt = et.text.toString().trim()
+                        sp.edit().putString("ai_custom_instruction", txt).apply()
+                        tvSaved.text = txt
+                        et.setText("")
+                    }
+                })
+                cRoot.addView(row)
+                cRoot.addView(TextView(activity).apply { text = "Your instruction"; setTextColor(Color.WHITE); textSize = 16f; setPadding(4, 12, 4, 4) })
+                cRoot.addView(tvSaved)
+                cDlg.show()
+                cDlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            }
+        }
+        root.addView(btnCustom)
+
+        dlg.setOnDismissListener {
+            sp.edit()
+                .putString("ai_emoji", emojiOpts[spEmoji.selectedItemPosition])
+                .putString("ai_tone", toneOpts[spTone.selectedItemPosition])
+                .apply()
+        }
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openLanguageSelectorScreen(onUpdated: () -> Unit) {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Language"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val etSearch = EditText(activity).apply { hint = "Search language"; setTextColor(Color.WHITE); setHintTextColor(Color.LTGRAY) }
+        root.addView(etSearch)
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(ScrollView(activity).apply { addView(box) })
+
+        val langs = listOf(
+            "AUTO (DETECT FROM YOUR MESSAGE)" to "auto",
+            "ENGLISH" to "en-US",
+            "HINDI" to "hi-IN",
+            "URDU" to "ur-PK",
+            "NEPALI" to "ne-NP",
+            "BENGALI" to "bn-IN",
+            "PUNJABI" to "pa-IN",
+            "GUJARATI" to "gu-IN",
+            "MARATHI" to "mr-IN",
+            "TAMIL" to "ta-IN",
+            "TELUGU" to "te-IN",
+            "KANNADA" to "kn-IN"
+        )
+        fun refresh(q: String) {
+            box.removeAllViews()
+            val cur = sp.getString("ai_lang", "auto") ?: "auto"
+            for ((lbl, code) in langs.filter { q.isBlank() || it.first.contains(q, true) }) {
+                box.addView(Button(activity).apply {
+                    text = if (cur == code) "SELECTED: $lbl" else lbl
+                    isAllCaps = false
+                    setOnClickListener {
+                        sp.edit().putString("ai_lang", code).putString("ai_lang_label", lbl.substringBefore(" (")).apply()
+                        onUpdated()
+                        dlg.dismiss()
+                    }
+                })
+            }
+        }
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) { refresh(s?.toString() ?: "") }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        refresh("")
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+    }
+
+    private fun openAiHelpScreen() {
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "Help"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+        val tv = TextView(activity).apply {
+            text = "1. Overview & Supported AI Providers\n\nAI Assistant is an accessible AI assistant built for screen reader users inside the media player.\n\nIt supports 5 AI providers: Google Gemini, Groq, OpenRouter, OpenAI (ChatGPT), and xAI Grok.\n\nFree API keys can be created from Google AI Studio (aistudio.google.com/apikey), Groq Console (console.groq.com/keys), or OpenRouter (openrouter.ai/keys for :free models).\n\n2. API Settings\nOpen Settings -> API Settings and tap Add New API Key.\n\n3. Media & Player Control\nYou can ask AI to play songs/videos, rename or move files, change speed/pitch/equalizer, or start/stop bookmarks. File deletion is strictly blocked."
+            setTextColor(Color.WHITE); textSize = 15f; setPadding(8, 16, 8, 16)
+        }
+        root.addView(ScrollView(activity).apply { addView(tv) })
+        dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     private fun openApiKeysDialog() {
-        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 16, 24, 16) }
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("API Keys & Providers")
-            .setView(ScrollView(activity).apply { addView(box) })
-            .setPositiveButton("Close", null)
-            .create()
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#2B2B2B")); setPadding(20, 20, 20, 20) }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
+
+        val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(TextView(activity).apply { text = "API Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        root.addView(top)
+
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 0) }
+        root.addView(ScrollView(activity).apply { addView(box) })
 
         fun refreshList() {
             box.removeAllViews()
+            box.addView(Button(activity).apply {
+                text = "ADD NEW API KEY"
+                isAllCaps = false
+                setOnClickListener { openProviderDetailsScreen(providers[0]) { refreshList() } }
+            })
+            box.addView(TextView(activity).apply { text = "Your API keys"; setTextColor(Color.LTGRAY); textSize = 16f; setPadding(4, 16, 4, 8) })
             for (p in providers) {
                 val key = sp.getString("key_${p.id}", "") ?: ""
                 val disabled = sp.getBoolean("key_disabled_${p.id}", false)
@@ -1599,7 +1918,7 @@ class AiAssistantManager(
                 val reqs = sp.getInt("ai_total_req_${p.id}", 0)
                 val toks = sp.getLong("ai_total_tok_${p.id}", 0L)
                 box.addView(Button(activity).apply {
-                    text = "${p.name}: $status (Req: $reqs, Tok: $toks)"
+                    text = "${p.name} ($status) | Tokens: $toks | Req: $reqs"
                     isAllCaps = false
                     setOnClickListener {
                         openProviderDetailsScreen(p) { refreshList() }
@@ -1609,6 +1928,7 @@ class AiAssistantManager(
         }
         refreshList()
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     private fun openProviderDetailsScreen(p: AiProviderDef, onUpdated: () -> Unit) {
@@ -1794,7 +2114,7 @@ class AiAssistantManager(
         if (!silent) {
             player.safeVibrate(260L)
             playModernTone("close")
-            speak("Live Mode OFF", "live")
+            handler.postDelayed({ speak("Live Mode OFF", "live") }, 80L)
         }
     }
 
@@ -1871,15 +2191,20 @@ class AiAssistantManager(
             setBackgroundColor(Color.parseColor("#181A1F"))
             setPadding(24, 24, 24, 24)
         }
-        val tv = TextView(activity).apply {
-            text = "Listening..."
+        val tv = Button(activity).apply {
+            text = "Listening...\n\nTap to interrupt & speak"
             setTextColor(Color.WHITE)
-            textSize = 24f
+            setBackgroundColor(Color.parseColor("#181A1F"))
+            isAllCaps = false
+            textSize = 22f
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             setOnClickListener {
                 if (liveIsSpeaking) {
                     stopSpeaking()
+                    liveIsSpeaking = false
+                    startLiveListeningCycle(liveGen)
+                } else if (!liveMicMuted) {
                     startLiveListeningCycle(liveGen)
                 }
             }
@@ -1898,6 +2223,7 @@ class AiAssistantManager(
                 text = if (liveMicMuted) "Mic OFF" else "Mic ON"
                 playModernTone(if (liveMicMuted) "mic_off" else "mic_on")
                 if (liveMicMuted) {
+                    suppressRecognizerBeepTemporarily()
                     runCatching { liveSpeechRecognizer?.cancel() }
                     tv.text = "Microphone OFF"
                 } else {
@@ -1950,7 +2276,8 @@ class AiAssistantManager(
         if (!isLiveModeActive || gen != liveGen || liveMicMuted) return
         handler.post {
             if (!isLiveModeActive || gen != liveGen) return@post
-            liveStatusTv?.text = "Listening..."
+            liveStatusTv?.text = "Listening...\n\nTap to interrupt & speak"
+            suppressRecognizerBeepTemporarily()
             runCatching { liveSpeechRecognizer?.destroy() }
             val sr = SpeechRecognizer.createSpeechRecognizer(activity)
             liveSpeechRecognizer = sr
@@ -2002,7 +2329,6 @@ class AiAssistantManager(
         }
 
         liveStatusTv?.text = "Thinking..."
-        playModernTone("thinking")
         val hist = chatMessages.dropLast(1).takeLast(6)
         executor.execute {
             val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt() + "\nReply in 1-2 short spoken sentences.", hist)
@@ -2019,7 +2345,7 @@ class AiAssistantManager(
     private fun speakLiveAndResume(text: String, gen: Int) {
         if (!isLiveModeActive || gen != liveGen) return
         liveIsSpeaking = true
-        liveStatusTv?.text = "Speaking..."
+        liveStatusTv?.text = "Speaking...\n\nTap to interrupt & speak"
         startLiveBargeMonitor(gen)
         speak(text, "live") {
             liveIsSpeaking = false
@@ -2137,6 +2463,10 @@ class AiAssistantManager(
         })
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            val selLang = sp.getString("ai_lang", "auto") ?: "auto"
+            if (selLang != "auto") {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, selLang)
+            }
         }
         sr.startListening(intent)
     }

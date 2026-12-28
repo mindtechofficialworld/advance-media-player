@@ -465,7 +465,7 @@ class OnlineStreamManager(
                         info.useWebEngine = false
                     } else {
                         info.useWebEngine = true
-                        info.webEmbedUrl = if (ytId != null) "https://m.youtube.com/watch?v=$ytId" else url
+                        info.webEmbedUrl = if (ytId != null) "https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0" else url
                     }
                 }
                 "TikTok" -> {
@@ -817,13 +817,23 @@ class OnlineStreamManager(
     private fun openProcessWindow(urls: List<String>) {
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.parseColor("#0D1017"))
             setPadding(20, 20, 20, 20)
         }
+        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        dialogs.registerChildDialog(dlg)
+
+        val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val tvHeading = TextView(activity).apply { text = "Process Link"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) }
+        topBar.addView(btnBack); topBar.addView(tvHeading)
+        root.addView(topBar)
+
         val tvStatus = TextView(activity).apply {
             text = "Loading ${urls.size} link(s)..."
-            setTextColor(Color.WHITE)
-            textSize = 16f
+            setTextColor(Color.LTGRAY)
+            textSize = 15f
+            setPadding(4, 12, 4, 8)
         }
         val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(activity).apply {
@@ -837,9 +847,6 @@ class OnlineStreamManager(
         bot.addView(btnAud); bot.addView(btnVid); bot.addView(btnSave)
 
         root.addView(tvStatus); root.addView(scroll); root.addView(bot)
-
-        val dlg = AlertDialog.Builder(activity).setView(root).setNegativeButton("Close", null).create()
-        dialogs.registerChildDialog(dlg)
 
         val resolvedItems = mutableListOf<ResolvedStreamInfo>()
         var doneCount = 0
@@ -1070,6 +1077,7 @@ class OnlineStreamManager(
                 pDebugTv?.visibility = View.GONE
                 totalDurMs = duration
                 if (seekStartMs > 0) seekTo(seekStartMs)
+                dsp.applyAudioFxToSession(audioSessionId)
                 dsp.attachOnlineStream(audioSessionId, null) { spd, ptc ->
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         runCatching {
@@ -1293,12 +1301,18 @@ class OnlineStreamManager(
         val wh = FrameLayout(activity)
         pWebHost = wh
         val cover = TextView(activity).apply {
-            text = "Online Audio Playing"
+            text = "Playing"
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             textSize = 18f
         }
         pAudioCover = cover
+        var onlineControlsHidden = false
+        midBox.setOnClickListener {
+            onlineControlsHidden = !onlineControlsHidden
+            topGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
+            botGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
+        }
         val dbg = TextView(activity).apply {
             text = ""
             setTextColor(Color.YELLOW)
@@ -1391,7 +1405,7 @@ class OnlineStreamManager(
                             player.safeVibrate(25L)
                         }
                         oHoldRun = hr
-                        handler.postDelayed(hr, 320L)
+                        handler.postDelayed(hr, 180L)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
