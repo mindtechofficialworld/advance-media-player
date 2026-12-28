@@ -88,6 +88,26 @@ class PlayerController(
     var currentPosition: Int = 0
     var totalDuration: Int = 0
 
+    var playbackSpeed: Float = 1.0f
+    var playbackPitch: Float = 1.0f
+    var isRepeatActivated = false
+    var isShuffleActivated = false
+    var isCurrentTrackVideo = false
+    var pausedByScreenLock = false
+    var pausedByPhoneCall = false
+    var pausedByToolBackground = false
+    var globalIsPlayerActive = false
+
+    // Queue state
+    val playbackQueueItems = mutableListOf<TrackQueueItem>()
+    val queueIndexByPath = mutableMapOf<String, Int>()
+    var cachedQueueFolderPath: String = ""
+    val shufflePlayedHistory = mutableSetOf<String>()
+    var isNavigatingQueue = false
+    var isPlayingFromPinned = false
+    var isPlayingFromFolder = false
+    var activeFolderPlaybackPath: String = ""
+
     init {
         MediaPlaybackService.onServiceAction = { kc -> handler.post { dispatchMediaKeyAction(kc) } }
         if (PlaybackRuntime.mediaPlayer != null && PlaybackRuntime.globalIsPlayerActive && PlaybackRuntime.currentSoundFilePath != null) {
@@ -129,26 +149,6 @@ class PlayerController(
         PlaybackRuntime.playbackQueueItems.clear()
         PlaybackRuntime.playbackQueueItems.addAll(playbackQueueItems)
     }
-
-    var playbackSpeed: Float = 1.0f
-    var playbackPitch: Float = 1.0f
-    var isRepeatActivated = false
-    var isShuffleActivated = false
-    var isCurrentTrackVideo = false
-    var pausedByScreenLock = false
-    var pausedByPhoneCall = false
-    var pausedByToolBackground = false
-    var globalIsPlayerActive = false
-
-    // Queue state
-    val playbackQueueItems = mutableListOf<TrackQueueItem>()
-    val queueIndexByPath = mutableMapOf<String, Int>()
-    var cachedQueueFolderPath: String = ""
-    val shufflePlayedHistory = mutableSetOf<String>()
-    var isNavigatingQueue = false
-    var isPlayingFromPinned = false
-    var isPlayingFromFolder = false
-    var activeFolderPlaybackPath: String = ""
 
     // Session flags
     var tempSessionBgPlay: Boolean? = null
@@ -1680,7 +1680,7 @@ class PlayerController(
                     android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
                         seekToPosition(currentPosition - 5000); return true
                     }
-                    android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_PROGRESS -> {
+                    android.R.id.accessibilityActionSetProgress -> {
                         val p = args?.getFloat(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE)?.toInt()
                         if (p != null) { seekToPosition(p); return true }
                     }
