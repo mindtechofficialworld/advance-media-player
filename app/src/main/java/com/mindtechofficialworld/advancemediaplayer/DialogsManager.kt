@@ -1197,11 +1197,11 @@ class DialogsManager(
                 if (mime.startsWith("audio/") && muxAudioIdx == -1) {
                     audioTrackIdx = i
                     muxAudioIdx = muxer.addTrack(fmt)
-                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = max(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = maxOf(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                 } else if (!isAudioOnly && mime.startsWith("video/") && muxVideoIdx == -1) {
                     videoTrackIdx = i
                     muxVideoIdx = muxer.addTrack(fmt)
-                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = max(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                    if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = maxOf(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                 }
             }
             firstEx.release()

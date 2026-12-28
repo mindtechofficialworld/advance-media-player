@@ -2258,7 +2258,7 @@ class AiAssistantManager(
         val dlg = AlertDialog.Builder(activity).setTitle(title).setView(ScrollView(activity).apply { addView(root) }).create()
         dialogs.registerChildDialog(dlg)
 
-        val engines = runCatching { tts?.engines?.map { it.label to it.name } ?: emptyList() }.getOrDefault(emptyList())
+        val engines = runCatching { ttsObj?.engines?.map { it.label to it.name } ?: emptyList() }.getOrDefault(emptyList())
         val engNames = listOf("System TTS" to "") + engines
         root.addView(TextView(activity).apply { text = "TTS Engine"; setTextColor(Color.LTGRAY) })
         val spEng = Spinner(activity).apply {
