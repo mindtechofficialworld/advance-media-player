@@ -1409,7 +1409,7 @@ class OnlineStreamManager(
                             if (abs(dx2) > abs(dy2) && abs(dx2) > 12f * d) {
                                 m2DidSeek = true
                                 val deltaMs = ((dx2 / d) * 180f).toInt()
-                                val target = (m2StartPosMs + deltaMs).coerceIn(0, currentDurMs.coerceAtLeast(m2StartPosMs + deltaMs))
+                                val target = (m2StartPosMs + deltaMs).coerceIn(0, totalDurMs.coerceAtLeast(m2StartPosMs + deltaMs))
                                 currentPosMs = target
                                 pSeekBar?.progress = target
                                 pStartTv?.text = player.formatTime(target)
