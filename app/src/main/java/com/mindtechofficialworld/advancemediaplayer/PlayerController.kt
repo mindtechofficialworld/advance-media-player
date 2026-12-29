@@ -1227,12 +1227,10 @@ class PlayerController(
             val cur = if (dsp.isEngineMode) dsp.enginePosMs else runCatching { (mediaPlayer?.currentPosition ?: 0).toLong() }.getOrDefault(0L)
             val totalSegMs = bmSegments.sumOf { (it.endMs - it.startMs).coerceAtLeast(0L) } +
                 if (!isBookmarkPaused && cur > bmRecordStartMs) (cur - bmRecordStartMs) else 0L
-            val stateLabel = when {
-                isBookmarkPaused -> "Paused"
-                isPlaying -> "Recording"
-                else -> "Waiting for Play"
-            }
-            return "Duration: ${formatTime(totalSegMs.toInt())} ($stateLabel)"
+            val secs = totalSegMs / 1000L
+            val mins = secs / 60L
+            val remSec = secs % 60L
+            return String.format(Locale.US, "%d.%02d", mins, remSec)
         }
 
         val root = LinearLayout(activity).apply {
@@ -1976,26 +1974,36 @@ class PlayerController(
                         val dx = ev.rawX - bDownX
                         val dy = ev.rawY - bDownY
                         val distDp = sqrt(dx * dx + dy * dy) / density
+                        val ratePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+                        fun pickPreset(base: Float, deltaSteps: Int): Float {
+                            var baseIdx = 0
+                            var best = Float.MAX_VALUE
+                            for (i in ratePresets.indices) {
+                                val diff = abs(ratePresets[i] - base)
+                                if (diff < best) { best = diff; baseIdx = i }
+                            }
+                            return ratePresets[(baseIdx + deltaSteps).coerceIn(0, ratePresets.lastIndex)]
+                        }
                         if (!bHold && distDp > 18f) {
                             bMoved = true
                             bHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (bHold) {
                             if (abs(dx) >= abs(dy)) {
-                                val deltaSpd = (dx / density) * 0.008f
-                                playbackSpeed = (bStartSpd + deltaSpd).coerceIn(0.25f, 3.0f)
-                                config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
-                                applyImmediateRate()
-                                if (abs(playbackSpeed - bLastVibSpd) >= 0.08f) {
-                                    bLastVibSpd = playbackSpeed
+                                val steps = ((dx / density) / 28f).toInt()
+                                val targetSpd = pickPreset(bStartSpd, steps)
+                                if (targetSpd != playbackSpeed) {
+                                    playbackSpeed = targetSpd
+                                    config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
+                                    applyImmediateRate()
                                     safeVibrate(25L)
                                 }
                             } else {
-                                val deltaPtc = (-dy / density) * 0.005f
-                                playbackPitch = (bStartPtc + deltaPtc).coerceIn(0.5f, 2.0f)
-                                config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
-                                applyImmediateRate()
-                                if (abs(playbackPitch - bLastVibPtc) >= 0.04f) {
-                                    bLastVibPtc = playbackPitch
+                                val steps = ((-dy / density) / 28f).toInt()
+                                val targetPtc = pickPreset(bStartPtc, steps)
+                                if (targetPtc != playbackPitch) {
+                                    playbackPitch = targetPtc
+                                    config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
+                                    applyImmediateRate()
                                     safeVibrate(25L)
                                 }
                             }

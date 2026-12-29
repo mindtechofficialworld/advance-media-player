@@ -591,6 +591,19 @@ class SettingsManager(
             orientation = LinearLayout.VERTICAL
             setPadding(30, 20, 30, 20)
         }
+        val presets = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+        fun addPresetRow(current: Float, onPick: (Float) -> Unit): android.widget.HorizontalScrollView {
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            for (v in presets) {
+                val lbl = if (v == 1.0f) "1.0x" else String.format(Locale.US, "%sx", if (v % 1f == 0f) v.toInt().toString() else v.toString().trimEnd('0'))
+                row.addView(Button(activity).apply {
+                    text = if (kotlin.math.abs(current - v) < 0.01f) "✓ $lbl" else lbl
+                    isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0
+                    setOnClickListener { onPick(v) }
+                })
+            }
+            return android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(row) }
+        }
         val tvSpd = TextView(activity).apply { text = String.format(Locale.US, "Speed: %.2fx", spd) }
         val sbSpd = SeekBar(activity).apply {
             max = 275
@@ -604,20 +617,29 @@ class SettingsManager(
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
         }
-        val tvPtc = TextView(activity).apply { text = String.format(Locale.US, "Pitch: %.2fx", ptc) }
+        val spdPresets = addPresetRow(spd) { v ->
+            spd = v; sbSpd.progress = ((v - 0.25f) * 100f).toInt().coerceIn(0, 275)
+            tvSpd.text = String.format(Locale.US, "Speed: %.2fx", spd)
+        }
+        val tvPtc = TextView(activity).apply { text = String.format(Locale.US, "Pitch: %.2fx", ptc); setPadding(0, 12, 0, 0) }
         val sbPtc = SeekBar(activity).apply {
-            max = 150
-            progress = ((ptc - 0.50f) * 100f).toInt().coerceIn(0, 150)
+            max = 275
+            progress = ((ptc - 0.25f) * 100f).toInt().coerceIn(0, 275)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
-                    ptc = 0.50f + p / 100f
+                    ptc = 0.25f + p / 100f
                     tvPtc.text = String.format(Locale.US, "Pitch: %.2fx", ptc)
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
         }
-        root.addView(tvSpd); root.addView(sbSpd); root.addView(tvPtc); root.addView(sbPtc)
+        val ptcPresets = addPresetRow(ptc) { v ->
+            ptc = v; sbPtc.progress = ((v - 0.25f) * 100f).toInt().coerceIn(0, 275)
+            tvPtc.text = String.format(Locale.US, "Pitch: %.2fx", ptc)
+        }
+        root.addView(tvSpd); root.addView(spdPresets); root.addView(sbSpd)
+        root.addView(tvPtc); root.addView(ptcPresets); root.addView(sbPtc)
 
         val dlg = createTrackedDialog()
             .setTitle("Default Speed & Pitch")

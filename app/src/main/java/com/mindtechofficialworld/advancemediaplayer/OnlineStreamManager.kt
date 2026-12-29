@@ -1051,6 +1051,8 @@ class OnlineStreamManager(
         player.safeSpeak(if (videoMode) "Loading video" else "Loading audio")
 
         openPlayerDialog()
+        val quickTitle = queue.getOrNull(queueIdx)?.title?.takeIf { it.isNotBlank() } ?: currentResolved?.title ?: detectSite(url)
+        pTitleTv?.text = quickTitle
         pDebugTv?.text = "Resolving..."
         pDebugTv?.visibility = View.VISIBLE
 
@@ -1287,26 +1289,26 @@ class OnlineStreamManager(
         topGroup.addView(r0)
 
         val r1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnSpd = compactBtn("1.0x")
+        val btnSpd = compactBtn("normal speed", weighted = false, tSize = 11f)
         pSpeedBtn = btnSpd
-        val btnMode = compactBtn(if (isVideoMode) "Audio" else "Video")
+        val btnMode = compactBtn(if (isVideoMode) "Switch to Audio" else "Switch to Video", weighted = false, tSize = 11f)
         pModeBtn = btnMode
-        val btnEq = compactBtn("Equalizer")
-        val btnLoop = compactBtn("Loop: Off")
+        val btnEq = compactBtn("Equalizer", weighted = false, tSize = 11f)
+        val btnLoop = compactBtn("Loop: Off", weighted = false, tSize = 11f)
         pLoopBtn = btnLoop
-        val btnBm = compactBtn("Start Bookmark")
+        val btnBm = compactBtn("Start Bookmark", weighted = false, tSize = 11f)
         pBmBtn = btnBm
         r1.addView(btnSpd); r1.addView(btnMode); r1.addView(btnEq); r1.addView(btnLoop); r1.addView(btnBm)
-        topGroup.addView(r1)
+        topGroup.addView(android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(r1) })
 
         val r2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnBg = compactBtn("BG Play: ${if (bgPlay) "ON" else "OFF"}")
+        val btnBg = compactBtn("Background Play: ${if (bgPlay) "ON" else "OFF"}", weighted = false, tSize = 11f)
         pBgBtn = btnBg
-        val btnAi = compactBtn("Ask AI")
-        val btnVoice = compactBtn("Voice Cmd")
-        val btnRot = compactBtn("Orientation")
+        val btnAi = compactBtn("Ask AI", weighted = false, tSize = 11f)
+        val btnVoice = compactBtn("Voice Command", weighted = false, tSize = 11f)
+        val btnRot = compactBtn("Change Orientation", weighted = false, tSize = 11f)
         r2.addView(btnBg); r2.addView(btnAi); r2.addView(btnVoice); r2.addView(btnRot)
-        topGroup.addView(r2)
+        topGroup.addView(android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(r2) })
 
         val botGroup = LinearLayout(activity).apply {
             id = View.generateViewId()
@@ -1324,14 +1326,15 @@ class OnlineStreamManager(
         timeRow.addView(stTv); timeRow.addView(enTv)
 
         val trRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val bPrev = compactBtn("Previous", tSize = 10.5f)
-        val bRw = compactBtn("Rewind", tSize = 10.5f)
-        val bPP = compactBtn("Pause", tSize = 11f)
+        val bPrev = compactBtn("Previous", weighted = false, tSize = 11f)
+        val bRw = compactBtn("Rewind 10s", weighted = false, tSize = 11f)
+        val bPP = compactBtn("Pause", weighted = false, tSize = 11f)
         pPlayBtn = bPP
-        val bFw = compactBtn("Forward", tSize = 10.5f)
-        val bNext = compactBtn("Next", tSize = 10.5f)
+        val bFw = compactBtn("Forward 10s", weighted = false, tSize = 11f)
+        val bNext = compactBtn("Next", weighted = false, tSize = 11f)
         trRow.addView(bPrev); trRow.addView(bRw); trRow.addView(bPP); trRow.addView(bFw); trRow.addView(bNext)
-        botGroup.addView(sb); botGroup.addView(timeRow); botGroup.addView(trRow)
+        botGroup.addView(sb); botGroup.addView(timeRow)
+        botGroup.addView(android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(trRow) })
 
         val midBox = FrameLayout(activity).apply {
             layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT).apply {
@@ -1379,10 +1382,24 @@ class OnlineStreamManager(
             var m2StartPosMs = 0
             var m2DidSeek = false
             var m2DidSwipe = false
+            val tapDetector = android.view.GestureDetector(activity, object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onSingleTapUp(e: MotionEvent): Boolean {
+                    val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+                    if (am?.isTouchExplorationEnabled != true) {
+                        toggleControlsVis()
+                        return true
+                    }
+                    return false
+                }
+                override fun onDown(e: MotionEvent): Boolean = true
+            })
             touchOverlay.setOnClickListener { toggleControlsVis() }
             touchOverlay.setOnTouchListener { v, ev ->
                 val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
                 val srOn = am?.isTouchExplorationEnabled == true
+                if (!mTwoFinger && !srOn && tapDetector.onTouchEvent(ev) && ev.actionMasked == MotionEvent.ACTION_UP) {
+                    return@setOnTouchListener true
+                }
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         mDownX = ev.rawX; mDownY = ev.rawY
@@ -1579,24 +1596,34 @@ class OnlineStreamManager(
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = ev.rawX - oDownX; val dy = ev.rawY - oDownY
+                        val ratePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+                        fun pickPreset(base: Float, deltaSteps: Int): Float {
+                            var baseIdx = 0
+                            var best = Float.MAX_VALUE
+                            for (i in ratePresets.indices) {
+                                val diff = abs(ratePresets[i] - base)
+                                if (diff < best) { best = diff; baseIdx = i }
+                            }
+                            return ratePresets[(baseIdx + deltaSteps).coerceIn(0, ratePresets.lastIndex)]
+                        }
                         if (!oHold && sqrt(dx * dx + dy * dy) / density > 18f) {
                             oMoved = true
                             oHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (oHold) {
                             if (abs(dx) >= abs(dy)) {
-                                curSpeed = (oStartSpd + (dx / density) * 0.008f).coerceIn(0.25f, 3.0f)
-                                config.sp.edit().putFloat("playing_hold_speed", curSpeed).apply()
-                                applySpeedPitch()
-                                if (abs(curSpeed - oLastVibSpd) >= 0.08f) {
-                                    oLastVibSpd = curSpeed
+                                val targetSpd = pickPreset(oStartSpd, ((dx / density) / 28f).toInt())
+                                if (targetSpd != curSpeed) {
+                                    curSpeed = targetSpd
+                                    config.sp.edit().putFloat("playing_hold_speed", curSpeed).apply()
+                                    applySpeedPitch()
                                     player.safeVibrate(25L)
                                 }
                             } else {
-                                curPitch = (oStartPtc + (-dy / density) * 0.005f).coerceIn(0.5f, 2.0f)
-                                config.sp.edit().putFloat("playing_hold_pitch", curPitch).apply()
-                                applySpeedPitch()
-                                if (abs(curPitch - oLastVibPtc) >= 0.05f) {
-                                    oLastVibPtc = curPitch
+                                val targetPtc = pickPreset(oStartPtc, ((-dy / density) / 28f).toInt())
+                                if (targetPtc != curPitch) {
+                                    curPitch = targetPtc
+                                    config.sp.edit().putFloat("playing_hold_pitch", curPitch).apply()
+                                    applySpeedPitch()
                                     player.safeVibrate(25L)
                                 }
                             }
@@ -1698,7 +1725,7 @@ class OnlineStreamManager(
     }
 
     private fun applySpeedPitch() {
-        pSpeedBtn?.text = String.format(Locale.US, "%.2fx", curSpeed)
+        pSpeedBtn?.text = if (abs(curSpeed - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", curSpeed)
         if (!useWeb && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             runCatching { mp?.playbackParams = PlaybackParams().setSpeed(curSpeed).setPitch(curPitch) }
         } else if (useWeb) {

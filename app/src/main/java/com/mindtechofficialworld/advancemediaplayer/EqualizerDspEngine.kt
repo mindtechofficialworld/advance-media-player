@@ -92,8 +92,8 @@ data class DspState(
     var bgIds: MutableSet<String> = mutableSetOf(),
     var custom: MutableMap<String, Float> = mutableMapOf(
         "vol" to 0f, "bass" to 0f, "treble" to 0f, "pitch" to 1.0f, "speed" to 1.0f,
-        "echo" to 0f, "delay" to 0f, "feedback" to 0f, "reverb" to 0f, "room" to 50f,
-        "tune" to 0f, "width" to 0f, "pan" to 0f, "bgvol" to 35f
+        "echo" to 50f, "delay" to 50f, "feedback" to 50f, "reverb" to 50f, "room" to 50f,
+        "tune" to 50f, "width" to 0f, "pan" to 0f, "bgvol" to 50f
     )
 )
 
@@ -514,34 +514,58 @@ class EqualizerDspEngine(
 
     fun computeReverbPlan(): ReverbPlan? {
         if (!state.enabled) return null
-        var wet = (state.custom["reverb"] ?: 0f) / 100f
-        var room = (state.custom["room"] ?: 50f) / 100f
+        val revSlider = (state.custom["reverb"] ?: 50f).coerceIn(0f, 100f)
+        val roomSlider = (state.custom["room"] ?: 50f).coerceIn(0f, 100f)
+        val echoSlider = (state.custom["echo"] ?: 50f).coerceIn(0f, 100f)
+        val delaySlider = (state.custom["delay"] ?: 50f).coerceIn(0f, 100f)
+        val fbSlider = (state.custom["feedback"] ?: 50f).coerceIn(0f, 100f)
+        val tuneSlider = (state.custom["tune"] ?: 50f).coerceIn(0f, 100f)
+
+        val revScale = revSlider / 50f
+        val roomScale = roomSlider / 50f
+        val echoScale = echoSlider / 50f
+        val delayScale = (delaySlider / 50f).coerceIn(0.2f, 2.0f)
+        val fbScale = fbSlider / 50f
+        val tuneScale = tuneSlider / 50f
+
+        var wet = if (revSlider > 50f) (revSlider - 50f) / 60f else 0f
+        var room = (roomSlider / 100f).coerceIn(0.05f, 1f)
         var damp = 0.35f
         var predelay = 12
-        var echoWet = (state.custom["echo"] ?: 0f) / 100f
-        var echoDelay = ((state.custom["delay"] ?: 0f) * 5f).toInt()
-        var echoFb = ((state.custom["feedback"] ?: 0f) / 100f).coerceIn(0f, 0.85f)
-        var cho = (state.custom["tune"] ?: 0f) / 100f
+        var echoWet = if (echoSlider > 50f) (echoSlider - 50f) / 60f else 0f
+        var echoDelay = ((delaySlider * 4f).toInt()).coerceIn(40, 600)
+        var echoFb = if (fbSlider > 50f) ((fbSlider - 50f) / 100f).coerceIn(0f, 0.85f) else 0f
+        var cho = if (tuneSlider > 50f) (tuneSlider - 50f) / 60f else 0f
         var cmp = 0f
         var exc = 0f
 
         val vp = voicePresets.firstOrNull { it.id == state.voiceId }
         vp?.rvp?.let { rvpPlans[it] }?.let { p ->
-            wet = max(wet, p.wet); room = max(room, p.room); damp = p.damp; predelay = p.predelayMs
-            echoWet = max(echoWet, p.echoWet); echoDelay = max(echoDelay, p.echoDelayMs)
-            echoFb = max(echoFb, p.echoFb); cho = max(cho, p.cho); cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
+            wet = max(wet, p.wet * revScale)
+            room = max(room, (p.room * roomScale).coerceIn(0.05f, 1f))
+            damp = p.damp; predelay = p.predelayMs
+            echoWet = max(echoWet, p.echoWet * echoScale)
+            echoDelay = max(echoDelay, (p.echoDelayMs * delayScale).toInt().coerceIn(40, 800))
+            echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.88f))
+            cho = max(cho, p.cho * tuneScale)
+            cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
         }
         for (id in state.effects) {
             val fx = audioEffects.firstOrNull { it.id == id } ?: continue
             fx.rvp?.let { rvpPlans[it] }?.let { p ->
-                wet = max(wet, p.wet); room = max(room, p.room); damp = p.damp; predelay = p.predelayMs
-                echoWet = max(echoWet, p.echoWet); echoDelay = max(echoDelay, p.echoDelayMs)
-                echoFb = max(echoFb, p.echoFb); cho = max(cho, p.cho); cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
+                wet = max(wet, p.wet * revScale)
+                room = max(room, (p.room * roomScale).coerceIn(0.05f, 1f))
+                damp = p.damp; predelay = p.predelayMs
+                echoWet = max(echoWet, p.echoWet * echoScale)
+                echoDelay = max(echoDelay, (p.echoDelayMs * delayScale).toInt().coerceIn(40, 800))
+                echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.88f))
+                cho = max(cho, p.cho * tuneScale)
+                cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
             }
         }
         if (wet <= 0.01f && echoWet <= 0.01f && cho <= 0.01f && cmp <= 0.01f && exc <= 0.01f) return null
         if (echoWet > 0.01f && echoDelay < 40) echoDelay = 200
-        return ReverbPlan(wet, room, damp, predelay, echoWet, echoDelay, echoFb, cho, cmp, exc)
+        return ReverbPlan(wet.coerceIn(0f, 1.5f), room.coerceIn(0.05f, 1f), damp, predelay, echoWet.coerceIn(0f, 1.3f), echoDelay, echoFb.coerceIn(0f, 0.88f), cho.coerceIn(0f, 1.2f), cmp, exc)
     }
 
     // --- Background Ambient WAV Generator & Players ---
@@ -967,9 +991,9 @@ class EqualizerDspEngine(
                                         rvR = bR - rvR
                                         apIdxR[a] = (idxR + 1) % apSizesR[a]
                                     }
-                                    val dryGain = max(0.78f, 1f - plan.wet * 0.22f)
-                                    outL = outL * dryGain + rvL * plan.wet * 0.30f
-                                    outR = outR * dryGain + rvR * plan.wet * 0.30f
+                                    val dryGain = 1.0f
+                                    outL = outL * dryGain + rvL * plan.wet * 0.34f
+                                    outR = outR * dryGain + rvR * plan.wet * 0.34f
                                 }
 
                                 if (plan.echoWet > 0.01f) {
@@ -978,12 +1002,12 @@ class EqualizerDspEngine(
                                     echoBufL[echoIdx] = (outL + eL * plan.echoFb).coerceIn(-1.4f, 1.4f)
                                     echoBufR[echoIdx] = (outR + eR * plan.echoFb).coerceIn(-1.4f, 1.4f)
                                     echoIdx = (echoIdx + 1) % echoMaxSamples
-                                    outL += eL * plan.echoWet * 0.75f
-                                    outR += eR * plan.echoWet * 0.75f
+                                    outL += eL * plan.echoWet * 0.78f
+                                    outR += eR * plan.echoWet * 0.78f
                                 }
 
                                 fun softClip(x: Float): Short {
-                                    val limited = kotlin.math.tanh((x * 0.92f).toDouble()).toFloat()
+                                    val limited = kotlin.math.tanh((x * 1.08f).toDouble()).toFloat()
                                     return (limited * 32767f).coerceIn(-32767f, 32767f).toInt().toShort()
                                 }
                                 outSb.put(softClip(outL))
@@ -1235,8 +1259,13 @@ class EqualizerDspEngine(
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
-                                state.eqPreset = preset.name
-                                state.bands = preset.bands.copyOf()
+                                if (state.eqPreset == preset.name && preset.name != "Normal") {
+                                    state.eqPreset = "Normal"
+                                    state.bands = IntArray(5)
+                                } else {
+                                    state.eqPreset = preset.name
+                                    state.bands = preset.bands.copyOf()
+                                }
                                 persistNow()
                                 renderTab(0)
                             }
@@ -1252,7 +1281,7 @@ class EqualizerDspEngine(
                             setTextColor(Color.WHITE)
                             setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
-                                state.voiceId = vp.id
+                                state.voiceId = if (state.voiceId == vp.id && vp.id != "normal") "normal" else vp.id
                                 persistNow()
                                 renderTab(1)
                             }

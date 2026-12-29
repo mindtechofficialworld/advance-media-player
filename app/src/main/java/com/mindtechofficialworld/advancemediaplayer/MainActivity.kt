@@ -639,6 +639,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshHomePinnedGrid() {
+        if (currentTab != "home" || isInsideFolder) {
+            pinnedDividerTop.visibility = View.GONE
+            layoutPinnedHeading.visibility = View.GONE
+            pinnedGridView.visibility = View.GONE
+            pinnedDividerBottom.visibility = View.GONE
+            return
+        }
         activePinnedItems = config.loadPinnedList()
         if (activePinnedItems.isEmpty()) {
             layoutPinnedHeading.text = "No pinned items"
@@ -1850,13 +1857,6 @@ class MainActivity : AppCompatActivity() {
         if (missing.isNotEmpty()) {
             ActivityCompat.requestPermissions(this, missing.toTypedArray(), 101)
         }
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
-            player.notifySpeechDucking(1400L)
-        }
-        return super.dispatchTouchEvent(ev)
     }
 
     override fun onPause() {

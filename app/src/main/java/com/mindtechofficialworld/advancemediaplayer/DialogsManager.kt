@@ -739,12 +739,12 @@ class DialogsManager(
             textSize = 16f
         }
         val sbPtc = SeekBar(activity).apply {
-            max = 150
-            progress = ((player.playbackPitch - 0.50f) * 100f).toInt().coerceIn(0, 150)
+            max = 275
+            progress = ((player.playbackPitch - 0.25f) * 100f).toInt().coerceIn(0, 275)
             contentDescription = "Pitch slider"
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = 0.50f + p / 100f
+                    val v = 0.25f + p / 100f
                     tvPtc.text = String.format(Locale.US, "Pitch: %.2fx", v)
                     if (fromUser) {
                         player.playbackPitch = v
@@ -776,7 +776,7 @@ class DialogsManager(
             })
         }
 
-        val ptcPresets = listOf(0.5f, 0.6f, 0.7f, 0.8f, 0.9f, 1.0f, 1.1f, 1.2f, 1.35f, 1.5f, 1.75f, 2.0f)
+        val ptcPresets = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
         root.addView(TextView(activity).apply { text = "Pitch Presets"; setPadding(0, 14, 0, 6) })
         for (pv in ptcPresets) {
             root.addView(Button(activity).apply {
@@ -788,7 +788,7 @@ class DialogsManager(
                     player.currentSoundFilePath?.let { config.saveTrackPitch(it, pv) }
                     player.dsp.applyRateToActiveTarget()
                     player.updateSpeedAndPitchButtonText()
-                    sbPtc.progress = ((pv - 0.50f) * 100f).toInt().coerceIn(0, 150)
+                    sbPtc.progress = ((pv - 0.25f) * 100f).toInt().coerceIn(0, 275)
                 }
             })
         }

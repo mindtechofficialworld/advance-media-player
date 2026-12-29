@@ -147,12 +147,24 @@ class AiAssistantManager(
     private val starterPromptsPool = listOf(
         "What can you do for me?",
         "Play my favorite songs",
+        "Play my most played track",
         "Set a sleep timer for 30 minutes",
         "Summarize the current track",
         "Explain how Equalizer presets work",
-        "Create a new workout playlist",
         "Forward 2 minutes in current track",
-        "Turn on background play"
+        "Turn on background play",
+        "List my folders and file counts",
+        "Open Online Stream",
+        "Open Bookmarks",
+        "Open Audio tab",
+        "Open Video tab",
+        "Set playback speed to 1.5x",
+        "Set playback speed to normal",
+        "How many songs are in my library?",
+        "Tell me a quick motivational quote",
+        "Help me organize my playlists",
+        "Turn off sleep timer",
+        "Check my AI API status"
     )
 
     private val chatMessages = mutableListOf<AiChatMessage>()
@@ -533,6 +545,54 @@ class AiAssistantManager(
             if (onClickFocused?.invoke() == true) return "Clicked focused item."
         }
 
+        // Smart folder count, list, ordinal track query & playback (English + Hindi/Hinglish)
+        if (low.contains("most played") || low.contains("favorite song") || low.contains("favourite song") || low.contains("sabse jyada") || low.contains("सबसे ज्यादा") || low.contains("फेवरेट")) {
+            val favs = config.loadFavoritesList().filter { File(it).exists() }
+            val recent = config.loadRecentList().filter { File(it).exists() }
+            val target = favs.firstOrNull() ?: recent.firstOrNull()
+            if (target != null) {
+                player.playSound(target, 0)
+                return "Playing ${File(target).name}."
+            }
+            return "No favorite or recently played track found."
+        }
+        if (low.contains("list my folders") || low.contains("how many songs") || low.contains("how many videos") || low.contains("kitni video") || low.contains("kitne gane") || low.contains("कितनी वीडियो") || low.contains("कितने गाने") || low.contains("folder")) {
+            val allFolders = config.scanAllDeviceMediaFolders("all", false)
+            if (low.contains("list my folders") || (low.contains("how many songs") && !low.contains("folder"))) {
+                val total = allFolders.sumOf { it.count }
+                val summary = allFolders.take(10).joinToString(", ") { "${it.name} (${it.count})" }
+                return "Total $total media files across ${allFolders.size} folders: $summary"
+            }
+            val matchedFolder = allFolders.firstOrNull { low.contains(it.name.lowercase(Locale.US)) }
+            if (matchedFolder != null) {
+                val files = File(matchedFolder.path).listFiles()?.filter { it.isFile && config.getMediaTypeByExt(it.name) != null }?.sortedBy { it.name.lowercase(Locale.US) } ?: emptyList()
+                val wantCount = low.contains("how many") || low.contains("count") || low.contains("kitni") || low.contains("kitne") || low.contains("कितनी") || low.contains("कितने")
+                if (wantCount) {
+                    val vCnt = files.count { config.getMediaTypeByExt(it.name) == "video" }
+                    val aCnt = files.count { config.getMediaTypeByExt(it.name) == "audio" }
+                    return "${matchedFolder.name} has ${files.size} media files ($vCnt videos, $aCnt audio)."
+                }
+                val ordinalIdx = when {
+                    low.contains("first") || low.contains("1st") || low.contains("pehli") || low.contains("pehla") || low.contains("पहली") || low.contains("पहला") -> 0
+                    low.contains("second") || low.contains("2nd") || low.contains("dusri") || low.contains("dusra") || low.contains("दूसरी") || low.contains("दूसरा") -> 1
+                    low.contains("third") || low.contains("3rd") || low.contains("tisri") || low.contains("तीसरी") -> 2
+                    low.contains("last") || low.contains("aakhri") || low.contains("आखिरी") -> (files.size - 1).coerceAtLeast(0)
+                    else -> Regex("\\b(\\d+)\\s*(?:st|nd|rd|th|number|no|नंबर)?\\b").find(low)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { it - 1 }
+                }
+                if (ordinalIdx != null && ordinalIdx in files.indices) {
+                    val f = files[ordinalIdx]
+                    val wantPlay = low.contains("play") || low.contains("chala") || low.contains("baja") || low.contains("चला") || low.contains("बजा")
+                    if (wantPlay) {
+                        player.playbackQueueItems.clear()
+                        files.forEach { player.playbackQueueItems.add(TrackQueueItem(it.name, it.absolutePath, "folder")) }
+                        player.playSound(f.absolutePath, 0)
+                        return "Playing #${ordinalIdx + 1} from ${matchedFolder.name}: ${f.name}."
+                    }
+                    return "Track #${ordinalIdx + 1} in ${matchedFolder.name} is ${f.name}."
+                }
+            }
+        }
+
         // Play media by name
         if (matches("play")) {
             val cleaned = low
@@ -614,11 +674,13 @@ class AiAssistantManager(
                 list.sortByDescending {
                     val l = it.lowercase(Locale.US)
                     when {
+                        l.contains("hydrogen") || l.contains("helium") || l.contains("neon") || l.contains("carbon") -> 130
+                        l.contains("gemini-3") -> 125
                         l == "gemini-2.5-flash" -> 120
                         l == "gemini-2.5-flash-lite" -> 115
                         l == "gemini-2.0-flash" -> 110
                         l.contains("2.5-flash") && !l.contains("preview") -> 105
-                        l.contains("2.5-pro") -> 90
+                        l.contains("2.5-pro") -> 95
                         l.contains("2.0-flash") -> 85
                         l.contains("gemma") -> 40
                         else -> 50
@@ -1170,12 +1232,7 @@ class AiAssistantManager(
                 text = "PERSONAL ASSISTANT: ${if (next) "ON" else "OFF"}"
             }
         }
-        val btnRefresh = Button(activity).apply {
-            text = "Refresh Models"
-            isAllCaps = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 }
-        }
-        top.addView(btnClose); top.addView(btnPa); top.addView(btnRefresh)
+        top.addView(btnClose); top.addView(btnPa)
         root.addView(top)
 
         val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 16, 0, 0) }
@@ -1202,25 +1259,7 @@ class AiAssistantManager(
                 })
             }
         }
-        fun refreshModelsFromApi() {
-            btnRefresh.text = "Refreshing..."
-            btnRefresh.isEnabled = false
-            executor.execute {
-                for (p in providers) {
-                    if (getActiveApiKey(p.id).isNotEmpty()) {
-                        fetchLiveModelsForProvider(p)
-                    }
-                }
-                handler.post {
-                    btnRefresh.text = "Refresh Models"
-                    btnRefresh.isEnabled = true
-                    if (dlg.isShowing) populateModels()
-                }
-            }
-        }
-        btnRefresh.setOnClickListener { refreshModelsFromApi() }
         populateModels()
-        refreshModelsFromApi()
         root.addView(ScrollView(activity).apply { addView(listBox) })
         dlg.show()
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
@@ -1464,12 +1503,20 @@ class AiAssistantManager(
         disclaimerTv = tvDisc
         root.addView(tvDisc)
 
-        botBar.addView(btnLeftAction)
-        botBar.addView(etInput)
-        botBar.addView(btnMic)
-        botBar.addView(btnSend)
-        botBar.addView(btnStop)
-        if (mode == "home") botBar.addView(btnLive)
+        botBar.orientation = LinearLayout.VERTICAL
+        val inputRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val actionRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        inputRow.addView(etInput)
+        inputRow.addView(btnSend)
+        inputRow.addView(btnStop)
+        btnLeftAction.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        btnMic.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        btnLive.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        actionRow.addView(btnLeftAction)
+        actionRow.addView(btnMic)
+        if (mode == "home") actionRow.addView(btnLive)
+        botBar.addView(inputRow)
+        botBar.addView(actionRow)
         root.addView(botBar)
 
         val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
@@ -1624,10 +1671,22 @@ class AiAssistantManager(
                 if (msg.text.isNotEmpty()) {
                     val codeRegex = Regex("```(?:[a-zA-Z0-9_+-]*\\n)?([\\s\\S]*?)```")
                     var lastEnd = 0
+                    fun addParagraphViews(textBlock: String) {
+                        val paras = textBlock.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotEmpty() }
+                        for (p in paras) {
+                            card.addView(TextView(activity).apply {
+                                text = p
+                                setTextColor(Color.WHITE)
+                                textSize = 14f
+                                isFocusable = true
+                                setPadding(0, 4, 0, 8)
+                            })
+                        }
+                    }
                     for (m in codeRegex.findAll(msg.text)) {
                         val before = msg.text.substring(lastEnd, m.range.first).trim()
                         if (before.isNotEmpty()) {
-                            card.addView(TextView(activity).apply { text = before; setTextColor(Color.WHITE); textSize = 14f })
+                            addParagraphViews(before)
                         }
                         val codeTxt = m.groupValues[1].trim()
                         val codeBox = LinearLayout(activity).apply {
@@ -1638,7 +1697,7 @@ class AiAssistantManager(
                         }
                         codeBox.addView(TextView(activity).apply {
                             text = codeTxt; setTextColor(Color.parseColor("#A5D6A7")); textSize = 13f
-                            typeface = android.graphics.Typeface.MONOSPACE
+                            typeface = android.graphics.Typeface.MONOSPACE; isFocusable = true
                         })
                         codeBox.addView(Button(activity).apply {
                             text = "Copy Code"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
@@ -1652,7 +1711,7 @@ class AiAssistantManager(
                     }
                     val tail = msg.text.substring(lastEnd).trim()
                     if (tail.isNotEmpty()) {
-                        card.addView(TextView(activity).apply { text = tail; setTextColor(Color.WHITE); textSize = 14f })
+                        addParagraphViews(tail)
                     }
 
                     val acts = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 0) }
@@ -1808,10 +1867,24 @@ class AiAssistantManager(
             return
         }
         row.visibility = View.VISIBLE
+        row.orientation = LinearLayout.VERTICAL
         for (f in pendingAttachments.toList()) {
             val kind = if (config.getMediaTypeByExt(f.name) == "video") "Video" else "Audio"
-            row.addView(Button(activity).apply {
-                text = "[$kind] ${f.name.take(18)} ✕"
+            val itemRow = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(4, 2, 4, 2)
+            }
+            itemRow.addView(TextView(activity).apply {
+                text = "[$kind] ${f.name}"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                isSingleLine = true
+                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            itemRow.addView(Button(activity).apply {
+                text = "Remove"
                 isAllCaps = false
                 textSize = 11f
                 minWidth = 0
@@ -1821,17 +1894,14 @@ class AiAssistantManager(
                     refreshAttachmentPreview()
                 }
             })
+            row.addView(itemRow)
         }
     }
 
     private fun openAudioVideoAttachmentPicker() {
-        val folders = config.scanAllDeviceMediaFolders("all", false)
+        val folders = mutableListOf<MediaFolderItem>()
         val allFiles = mutableListOf<File>()
-        for (fld in folders) {
-            File(fld.path).listFiles()?.forEach { f ->
-                if (f.isFile && config.getMediaTypeByExt(f.name) != null) allFiles.add(f)
-            }
-        }
+        var isLoading = true
         val maxBytes = 1024L * 1024L * 1024L // 1 GB max per file
         var filterType = "all" // "all" | "audio" | "video"
         var sortMode = "newest"
@@ -1906,6 +1976,10 @@ class AiAssistantManager(
             btnDone.visibility = if (pendingAttachments.isNotEmpty()) View.VISIBLE else View.GONE
 
             listBox.removeAllViews()
+            if (isLoading) {
+                listBox.addView(TextView(activity).apply { text = "Loading media files..."; setTextColor(Color.LTGRAY); setPadding(16, 24, 16, 24) })
+                return
+            }
             var list = allFiles.filter { f ->
                 val extType = config.getMediaTypeByExt(f.name)
                 (filterType == "all" || extType == filterType) &&
@@ -2012,6 +2086,21 @@ class AiAssistantManager(
         refresh()
         dlg.show()
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        executor.execute {
+            val scannedFolders = config.scanAllDeviceMediaFolders("all", false)
+            val scannedFiles = mutableListOf<File>()
+            for (fld in scannedFolders) {
+                File(fld.path).listFiles()?.forEach { f ->
+                    if (f.isFile && config.getMediaTypeByExt(f.name) != null) scannedFiles.add(f)
+                }
+            }
+            handler.post {
+                folders.clear(); folders.addAll(scannedFolders)
+                allFiles.clear(); allFiles.addAll(scannedFiles)
+                isLoading = false
+                if (dlg.isShowing) refresh()
+            }
+        }
     }
 
     // --- Fullscreen AI Settings UI (matching screenshots 085702-085847) ---
@@ -2359,7 +2448,23 @@ class AiAssistantManager(
             onUpdated(); dlg.dismiss()
         }
 
-        bodyBox.addView(btnToggle); bodyBox.addView(btnEdit); bodyBox.addView(btnRemove); bodyBox.addView(detailsBox)
+        val btnRefreshModels = Button(activity).apply {
+            text = "REFRESH MODELS"
+            isAllCaps = false
+            setOnClickListener {
+                text = "REFRESHING MODELS..."
+                isEnabled = false
+                executor.execute {
+                    val models = fetchLiveModelsForProvider(p)
+                    handler.post {
+                        text = "REFRESH MODELS (${models.size} found)"
+                        isEnabled = true
+                        refreshDetails()
+                    }
+                }
+            }
+        }
+        bodyBox.addView(btnToggle); bodyBox.addView(btnRefreshModels); bodyBox.addView(btnEdit); bodyBox.addView(btnRemove); bodyBox.addView(detailsBox)
         root.addView(ScrollView(activity).apply { addView(bodyBox) })
         refreshDetails()
         dlg.show()
@@ -2564,6 +2669,7 @@ class AiAssistantManager(
         bargeThread = null
         runCatching { liveDlg?.dismiss() }
         liveDlg = null
+        handler.post { renderChat() }
         if (wasActive && !silent) {
             player.safeVibrate(260L)
             playModernTone("close")
@@ -2623,19 +2729,7 @@ class AiAssistantManager(
     }
 
     private fun suppressRecognizerBeepTemporarily() {
-        runCatching {
-            val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            val prevNotif = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-            val prevSys = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
-            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
-            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
-            handler.postDelayed({
-                runCatching {
-                    am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, prevNotif, 0)
-                    am.setStreamVolume(AudioManager.STREAM_SYSTEM, prevSys, 0)
-                }
-            }, 420L)
-        }
+        // Intentionally left empty: never alter system, notification, or ringer volumes without user action.
     }
 
     private fun openLiveModeWindow() {
@@ -2644,10 +2738,20 @@ class AiAssistantManager(
             setBackgroundColor(Color.parseColor("#181A1F"))
             setPadding(24, 24, 24, 24)
         }
+        val stateHeading = TextView(activity).apply {
+            text = "Listening..."
+            setTextColor(Color.parseColor("#80CBC4"))
+            textSize = 20f
+            gravity = Gravity.CENTER
+            isFocusable = true
+            setPadding(8, 12, 8, 12)
+        }
+        liveStatusTv = stateHeading
+        root.addView(stateHeading)
         val tv = Button(activity).apply {
-            text = "Listening...\n\nTap to interrupt & speak"
+            text = "Tap to interrupt & speak"
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#181A1F"))
+            setBackgroundColor(Color.parseColor("#20232A"))
             isAllCaps = false
             textSize = 22f
             gravity = Gravity.CENTER
@@ -2662,7 +2766,6 @@ class AiAssistantManager(
                 }
             }
         }
-        liveStatusTv = tv
         root.addView(tv)
 
         val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -2679,7 +2782,7 @@ class AiAssistantManager(
                 if (liveMicMuted) {
                     suppressRecognizerBeepTemporarily()
                     runCatching { liveSpeechRecognizer?.cancel() }
-                    tv.text = "Microphone Muted\n\nTap to interrupt & speak"
+                    stateHeading.text = "Microphone Muted"
                 } else {
                     startLiveListeningCycle(liveGen)
                 }
@@ -2737,7 +2840,7 @@ class AiAssistantManager(
         if (!isLiveModeActive || gen != liveGen || liveMicMuted) return
         handler.post {
             if (!isLiveModeActive || gen != liveGen) return@post
-            liveStatusTv?.text = "Listening...\n\nTap to interrupt & speak"
+            liveStatusTv?.text = "Listening..."
             suppressRecognizerBeepTemporarily()
             runCatching { liveSpeechRecognizer?.destroy() }
             val sr = SpeechRecognizer.createSpeechRecognizer(activity)
@@ -2807,7 +2910,7 @@ class AiAssistantManager(
     private fun speakLiveAndResume(text: String, gen: Int) {
         if (!isLiveModeActive || gen != liveGen) return
         liveIsSpeaking = true
-        liveStatusTv?.text = "Speaking...\n\nTap to interrupt & speak"
+        liveStatusTv?.text = "Speaking..."
         startLiveBargeMonitor(gen)
         speak(text, "live") {
             liveIsSpeaking = false
