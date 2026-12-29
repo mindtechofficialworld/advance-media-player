@@ -115,19 +115,19 @@ class AiAssistantManager(
             "gemini", "Google Gemini", "gemini",
             "https://generativelanguage.googleapis.com/v1beta",
             "Free key: aistudio.google.com/apikey",
-            listOf("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+            listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
         ),
         AiProviderDef(
             "groq", "Groq", "openai",
             "https://api.groq.com/openai/v1",
             "Free key: console.groq.com/keys",
-            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b")
+            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it")
         ),
         AiProviderDef(
             "openrouter", "OpenRouter", "openai",
             "https://openrouter.ai/api/v1",
             "Free key: openrouter.ai/keys. Free models end with :free",
-            listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free", "deepseek/deepseek-r1-0528:free")
+            listOf("meta-llama/llama-3.3-70b-instruct:free", "google/gemma-3-27b-it:free", "deepseek/deepseek-r1-0528:free", "qwen/qwen3-235b-a22b:free")
         ),
         AiProviderDef(
             "openai", "OpenAI (ChatGPT)", "openai",
@@ -559,6 +559,87 @@ class AiAssistantManager(
         return sp.getString("key_$pid", "") ?: ""
     }
 
+    private fun getAvailableModelsForProvider(prov: AiProviderDef): List<String> {
+        val cached = sp.getString("cached_models_${prov.id}", "") ?: ""
+        val parsed = cached.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        return if (parsed.isNotEmpty()) (parsed + prov.defaultModels).distinct() else prov.defaultModels
+    }
+
+    private fun fetchLiveModelsForProvider(prov: AiProviderDef): List<String> {
+        val key = getActiveApiKey(prov.id)
+        if (key.isEmpty()) return prov.defaultModels
+        return runCatching {
+            val url = if (prov.kind == "gemini") {
+                URL("${prov.baseUrl}/models?key=$key")
+            } else {
+                URL("${prov.baseUrl}/models")
+            }
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                if (prov.kind != "gemini") {
+                    setRequestProperty("Authorization", "Bearer $key")
+                    if (prov.id == "openrouter") setRequestProperty("X-Title", "AI Assistant")
+                }
+            }
+            if (conn.responseCode !in 200..299) return@runCatching prov.defaultModels
+            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val json = JSONObject(text)
+            val list = mutableListOf<String>()
+            if (prov.kind == "gemini") {
+                val arr = json.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("name").removePrefix("models/")
+                    val methods = obj.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
+                    val low = id.lowercase(Locale.US)
+                    if (!methods.contains("generateContent")) continue
+                    if (low.contains("imagen") || low.contains("veo") || low.contains("image") ||
+                        low.contains("embedding") || low.contains("aqa") || low.contains("tts") ||
+                        low.contains("robotics") || low.contains("computer-use") || low.contains("1.0") ||
+                        low.contains("1.5")
+                    ) continue
+                    list.add(id)
+                }
+                list.sortByDescending {
+                    when {
+                        it.contains("2.5-pro") -> 100
+                        it.contains("2.5-flash") && !it.contains("lite") -> 95
+                        it.contains("2.5") -> 90
+                        it.contains("3") -> 98
+                        it.contains("2.0-flash") && !it.contains("lite") -> 80
+                        it.contains("2.0") -> 75
+                        else -> 50
+                    }
+                }
+            } else {
+                val arr = json.optJSONArray("data") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id")
+                    val low = id.lowercase(Locale.US)
+                    if (id.isEmpty()) continue
+                    if (prov.id == "openrouter") {
+                        val pricing = obj.optJSONObject("pricing")
+                        val isFree = low.endsWith(":free") || (pricing?.optString("prompt") == "0" && pricing.optString("completion") == "0")
+                        if (!isFree) continue
+                    }
+                    if (low.contains("whisper") || low.contains("tts") || low.contains("guard") ||
+                        low.contains("playai") || low.contains("dall-e") || low.contains("sora") ||
+                        low.contains("embedding") || low.contains("imagen") || low.contains("video")
+                    ) continue
+                    list.add(id)
+                }
+            }
+            if (list.isNotEmpty()) {
+                val finalList = list.distinct().take(40)
+                sp.edit().putString("cached_models_${prov.id}", finalList.joinToString(",")).apply()
+                finalList
+            } else prov.defaultModels
+        }.getOrDefault(prov.defaultModels)
+    }
+
     private fun callLlmSync(
         prompt: String,
         systemPrompt: String,
@@ -572,25 +653,39 @@ class AiAssistantManager(
         }
 
         val lastSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
-        val ordered = if (lastSel != "AUTO" && lastSel.contains("|")) {
+        val attempts = mutableListOf<Pair<AiProviderDef, String>>()
+        if (lastSel != "AUTO" && lastSel.contains("|")) {
             val pid = lastSel.substringBefore("|")
             val mod = lastSel.substringAfter("|")
             val p = enabled.firstOrNull { it.id == pid }
-            if (p != null) listOf(p to mod) else enabled.map { it to it.defaultModels.first() }
-        } else {
-            val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
-            val sorted = if (hasMedia) {
-                enabled.sortedByDescending { if (it.id == "gemini") 100 else 0 }
-            } else {
-                enabled.sortedByDescending { p ->
-                    val cd = providerCooldownUntil[p.id] ?: 0L
-                    if (System.currentTimeMillis() < cd) -100 else if (p.id == "gemini") 10 else 5
+            if (p != null) {
+                attempts.add(p to mod)
+                for (m in p.defaultModels) {
+                    if (m != mod) attempts.add(p to m)
                 }
             }
-            sorted.map { it to (sp.getString("pref_${it.id}", null) ?: it.defaultModels.first()) }
+        }
+        val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
+        val sorted = if (hasMedia) {
+            enabled.sortedByDescending { if (it.id == "gemini") 100 else 0 }
+        } else {
+            enabled.sortedByDescending { p ->
+                val cd = providerCooldownUntil[p.id] ?: 0L
+                if (System.currentTimeMillis() < cd) -100 else if (p.id == "gemini") 10 else 5
+            }
+        }
+        for (p in sorted) {
+            val pref = sp.getString("pref_${p.id}", null)
+            val candModels = (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(2)).distinct()
+            for (m in candModels) {
+                if (attempts.none { it.first.id == p.id && it.second == m }) {
+                    attempts.add(p to m)
+                }
+            }
         }
 
-        for ((prov, model) in ordered) {
+        val errors = mutableListOf<String>()
+        for ((prov, model) in attempts) {
             val key = getActiveApiKey(prov.id)
             val res = if (prov.kind == "gemini") {
                 callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap)
@@ -598,8 +693,9 @@ class AiAssistantManager(
                 callOpenAiCompat(prov, model, key, prompt, systemPrompt, history)
             }
             if (res.first) return Triple(true, res.second, "${prov.name} ($model)")
+            errors.add("${prov.name} ($model): ${res.second}")
         }
-        return Triple(false, "All configured AI providers failed or timed out.", "")
+        return Triple(false, "All configured AI providers failed:\n${errors.take(3).joinToString("\n")}", "")
     }
 
     private fun uploadMediaToGeminiFast(apiKey: String, file: File, mime: String): String? {
@@ -733,11 +829,14 @@ class AiAssistantManager(
                 }
             }
             handler.post { uploadProgressTv?.visibility = View.GONE }
-            userParts.put(JSONObject().put("text", prompt))
+            val isGemma = model.contains("gemma", ignoreCase = true)
+            userParts.put(JSONObject().put("text", if (isGemma) "$systemPrompt\n\n$prompt" else prompt))
             contents.put(JSONObject().put("role", "user").put("parts", userParts))
 
             val body = JSONObject().apply {
-                put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                if (!isGemma) {
+                    put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                }
                 put("contents", contents)
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -1057,25 +1156,39 @@ class AiAssistantManager(
         root.addView(top)
 
         val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 16, 0, 0) }
-        val curSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
-        val opts = mutableListOf("AUTO - BEST AI FOR EACH MESSAGE" to "AUTO")
-        for (p in providers) {
-            if (getActiveApiKey(p.id).isNotEmpty()) {
-                for (m in p.defaultModels) {
-                    opts.add("${p.name.uppercase(Locale.US)} - ${m.uppercase(Locale.US)}" to "${p.id}|$m")
+        fun populateModels() {
+            listBox.removeAllViews()
+            val curSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
+            val opts = mutableListOf("AUTO - BEST AI FOR EACH MESSAGE" to "AUTO")
+            for (p in providers) {
+                if (getActiveApiKey(p.id).isNotEmpty()) {
+                    for (m in getAvailableModelsForProvider(p)) {
+                        opts.add("${p.name.uppercase(Locale.US)} - ${m.uppercase(Locale.US)}" to "${p.id}|$m")
+                    }
                 }
             }
+            for ((lbl, valKey) in opts) {
+                listBox.addView(Button(activity).apply {
+                    text = if (valKey == curSel) "SELECTED: $lbl" else lbl
+                    isAllCaps = false
+                    setOnClickListener {
+                        sp.edit().putString("last_selection", valKey).apply()
+                        modelTopBtn?.text = getModelShortLabel()
+                        dlg.dismiss()
+                    }
+                })
+            }
         }
-        for ((lbl, valKey) in opts) {
-            listBox.addView(Button(activity).apply {
-                text = if (valKey == curSel) "SELECTED: $lbl" else lbl
-                isAllCaps = false
-                setOnClickListener {
-                    sp.edit().putString("last_selection", valKey).apply()
-                    modelTopBtn?.text = getModelShortLabel()
-                    dlg.dismiss()
+        populateModels()
+        executor.execute {
+            var changed = false
+            for (p in providers) {
+                if (getActiveApiKey(p.id).isNotEmpty()) {
+                    fetchLiveModelsForProvider(p)
+                    changed = true
                 }
-            })
+            }
+            if (changed) handler.post { if (dlg.isShowing) populateModels() }
         }
         root.addView(ScrollView(activity).apply { addView(listBox) })
         dlg.show()
@@ -1308,6 +1421,17 @@ class AiAssistantManager(
             visibility = if (mode == "home") View.VISIBLE else View.GONE
         }
 
+        val tvDisc = TextView(activity).apply {
+            text = "AI can make mistakes. So double check it."
+            setTextColor(Color.GRAY)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(8, 4, 8, 4)
+            visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        disclaimerTv = tvDisc
+        root.addView(tvDisc)
+
         botBar.addView(btnLeftAction)
         botBar.addView(etInput)
         botBar.addView(btnMic)
@@ -1316,17 +1440,9 @@ class AiAssistantManager(
         if (mode == "home") botBar.addView(btnLive)
         root.addView(botBar)
 
-        val tvDisc = TextView(activity).apply {
-            text = "AI can make mistakes. So double check it."
-            setTextColor(Color.GRAY)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root)
         }
-        disclaimerTv = tvDisc
-        root.addView(tvDisc)
-
-        val dlg = AlertDialog.Builder(activity).setView(root).create()
         aiDlg = dlg
         dialogs.registerChildDialog(dlg)
 
@@ -1341,7 +1457,23 @@ class AiAssistantManager(
             override fun afterTextChanged(s: Editable?) {}
         })
 
-        btnBack.setOnClickListener { dlg.dismiss() }
+        fun handleAiBack() {
+            if (mode == "home" && chatMessages.isNotEmpty()) {
+                chatMessages.clear()
+                pendingAttachments.clear()
+                refreshAttachmentPreview()
+                renderChat()
+            } else {
+                dlg.dismiss()
+            }
+        }
+        btnBack.setOnClickListener { handleAiBack() }
+        dlg.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                handleAiBack()
+                true
+            } else false
+        }
         btnNewChat.setOnClickListener {
             AlertDialog.Builder(activity)
                 .setTitle("New chat")
@@ -1502,6 +1634,16 @@ class AiAssistantManager(
                     acts.addView(Button(activity).apply {
                         text = "Bad Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
                         setOnClickListener { text = "Bad ✓" }
+                    })
+                    acts.addView(Button(activity).apply {
+                        text = "Share Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        setOnClickListener {
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, msg.text)
+                            }
+                            activity.startActivity(Intent.createChooser(sendIntent, "Share Response"))
+                        }
                     })
                     acts.addView(Button(activity).apply {
                         text = "Play"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
@@ -2015,8 +2157,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
-        top.addView(TextView(activity).apply { text = "Add new API key"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
+        top.addView(TextView(activity).apply { text = "Add new API key"; setTextColor(Color.WHITE); textSize = 18f; setPadding(4, 0, 0, 8) })
         root.addView(top)
 
         val spProv = Spinner(activity).apply {
@@ -2113,19 +2254,30 @@ class AiAssistantManager(
 
         val bodyBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 12, 0, 0) }
         val btnToggle = Button(activity).apply { isAllCaps = false }
-        val btnSelectModel = Button(activity).apply { text = "SELECT MODEL"; isAllCaps = false }
         val btnEdit = Button(activity).apply { text = "EDIT"; isAllCaps = false }
         val btnRemove = Button(activity).apply { text = "REMOVE"; isAllCaps = false }
-        val infoTv = TextView(activity).apply {
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            setPadding(8, 16, 8, 16)
+        val detailsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(8, 12, 8, 12) }
+
+        fun addInfoBlock(heading: String, value: String) {
+            detailsBox.addView(TextView(activity).apply {
+                text = heading
+                setTextColor(Color.parseColor("#80CBC4"))
+                textSize = 13f
+                isFocusable = true
+                setPadding(0, 10, 0, 2)
+            })
+            detailsBox.addView(TextView(activity).apply {
+                text = value
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                isFocusable = true
+                setPadding(0, 0, 0, 6)
+            })
         }
 
         fun refreshDetails() {
             val key = sp.getString("key_${p.id}", "") ?: ""
             val disabled = sp.getBoolean("key_disabled_${p.id}", false)
-            val prefModel = sp.getString("pref_${p.id}", p.defaultModels.first()) ?: p.defaultModels.first()
             val todayReq = sp.getInt("ai_today_req_${p.id}", 0)
             val totalReq = sp.getInt("ai_total_req_${p.id}", 0)
             val totalTok = sp.getLong("ai_total_tok_${p.id}", 0L)
@@ -2136,29 +2288,19 @@ class AiAssistantManager(
                 else -> "Enabled"
             }
             btnToggle.text = if (disabled) "Status: Disabled (Tap to Enable)" else "Status: Enabled (Tap to Disable)"
-            infoTv.text = """
-                Provider: ${p.name}
-                Status: $status
-                Selected Model: $prefModel (${p.defaultModels.size} models)
-                Credit Balance: Account balance API not provided; tracked via Tokens & Requests
-                Total Tokens Used: $totalTok (Last request: $lastTok)
-                Requests Today: $todayReq | Total Requests: $totalReq
-                Key Saved: ${if (key.isEmpty()) "No" else "Yes"}
-            """.trimIndent()
+            detailsBox.removeAllViews()
+            addInfoBlock("Provider", p.name)
+            addInfoBlock("Status", status)
+            addInfoBlock("Credit Balance", "Account balance API not provided; tracked via Tokens & Requests")
+            addInfoBlock("Total Tokens Used", "$totalTok (Last request: $lastTok)")
+            addInfoBlock("Requests", "Today: $todayReq | Total: $totalReq")
+            addInfoBlock("Key Saved", if (key.isEmpty()) "No" else "Yes")
         }
 
         btnToggle.setOnClickListener {
             val next = !sp.getBoolean("key_disabled_${p.id}", false)
             sp.edit().putBoolean("key_disabled_${p.id}", next).apply()
             refreshDetails(); onUpdated()
-        }
-        btnSelectModel.setOnClickListener {
-            val cur = sp.getString("pref_${p.id}", p.defaultModels.first())
-            val labels = p.defaultModels.map { if (it == cur) "$it selected" else it }.toTypedArray()
-            AlertDialog.Builder(activity).setTitle("Select Model").setItems(labels) { _, w ->
-                sp.edit().putString("pref_${p.id}", p.defaultModels[w]).apply()
-                refreshDetails()
-            }.setNegativeButton("Cancel", null).show()
         }
         btnEdit.setOnClickListener {
             val et = EditText(activity).apply { hint = p.hint; setText(sp.getString("key_${p.id}", "") ?: "") }
@@ -2177,7 +2319,7 @@ class AiAssistantManager(
             onUpdated(); dlg.dismiss()
         }
 
-        bodyBox.addView(btnToggle); bodyBox.addView(btnSelectModel); bodyBox.addView(btnEdit); bodyBox.addView(btnRemove); bodyBox.addView(infoTv)
+        bodyBox.addView(btnToggle); bodyBox.addView(btnEdit); bodyBox.addView(btnRemove); bodyBox.addView(detailsBox)
         root.addView(ScrollView(activity).apply { addView(bodyBox) })
         refreshDetails()
         dlg.show()
@@ -2287,7 +2429,7 @@ class AiAssistantManager(
                 tv.text = "$label: $cur%"
                 sb.progress = cur - minVal
             }
-            val bMinus = Button(activity).apply { text = "-"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur - 1) } }
+            val bMinus = Button(activity).apply { text = "Decrease"; contentDescription = "Decrease $label"; isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur - 1) } }
             sb = SeekBar(activity).apply {
                 max = maxVal - minVal; progress = cur - minVal
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2297,7 +2439,7 @@ class AiAssistantManager(
                     override fun onStopTrackingTouch(s: SeekBar?) {}
                 })
             }
-            val bPlus = Button(activity).apply { text = "+"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur + 1) } }
+            val bPlus = Button(activity).apply { text = "Increase"; contentDescription = "Increase $label"; isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0; setOnClickListener { applyVal(cur + 1) } }
             row.addView(bMinus); row.addView(sb); row.addView(bPlus)
             root.addView(tv); root.addView(row)
         }
@@ -2485,32 +2627,34 @@ class AiAssistantManager(
 
         val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val btnMic = Button(activity).apply {
-            text = "Mic ON"
+            text = "Mute Microphone"
             isAllCaps = false
+            textSize = 12f
             minWidth = 0
             minimumWidth = 0
             setOnClickListener {
                 liveMicMuted = !liveMicMuted
-                text = if (liveMicMuted) "Mic OFF" else "Mic ON"
+                text = if (liveMicMuted) "Unmute Microphone" else "Mute Microphone"
                 playModernTone(if (liveMicMuted) "mic_off" else "mic_on")
                 if (liveMicMuted) {
                     suppressRecognizerBeepTemporarily()
                     runCatching { liveSpeechRecognizer?.cancel() }
-                    tv.text = "Microphone OFF"
+                    tv.text = "Microphone Muted\n\nTap to interrupt & speak"
                 } else {
                     startLiveListeningCycle(liveGen)
                 }
             }
         }
         val etLive = EditText(activity).apply {
-            hint = "Type message"
+            hint = "Ask me anything..."
             setTextColor(Color.WHITE)
             setHintTextColor(Color.LTGRAY)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnEnd = Button(activity).apply {
-            text = "End Live"
+            text = "End"
             isAllCaps = false
+            textSize = 12f
             minWidth = 0
             minimumWidth = 0
             setOnClickListener {
@@ -2526,21 +2670,22 @@ class AiAssistantManager(
         etLive.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
-                btnEnd.text = if (s.isNullOrBlank()) "End Live" else "Send"
+                btnEnd.text = if (s.isNullOrBlank()) "End" else "Send"
             }
             override fun afterTextChanged(s: Editable?) {}
         })
         btnRow.addView(btnMic); btnRow.addView(etLive); btnRow.addView(btnEnd)
         root.addView(btnRow)
 
-        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root)
+        }
         liveDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnDismissListener {
             if (!config.isBgLiveConversationEnabled()) stopLiveMode(true)
         }
         dlg.show()
-        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     private fun startLiveListeningCycle(gen: Int) {

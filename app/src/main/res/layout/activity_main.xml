@@ -720,12 +720,12 @@
                     android:paddingTop="3dp"
                     android:paddingRight="3dp"
                     android:paddingBottom="3dp"
-                    android:text="Bookmark"
+                    android:text="Start Bookmark"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
             </LinearLayout>
 
-            <!-- Row 2b: Background Play | AI | Voice Command | Change Orientation -->
+            <!-- Row 2b: Background Play | Ask AI | Voice Command | Change Orientation -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -753,7 +753,7 @@
                     android:paddingTop="3dp"
                     android:paddingRight="3dp"
                     android:paddingBottom="3dp"
-                    android:text="AI"
+                    android:text="Ask AI"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
 

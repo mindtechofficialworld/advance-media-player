@@ -278,14 +278,12 @@ class SettingsManager(
                     "history_toggle" -> {
                         val next = !config.isSaveHistoryEnabled()
                         config.setSaveHistoryEnabled(next)
-                        player.safeSpeak(if (next) "Save Recent History ON" else "Save Recent History OFF")
                         openHistorySubScreen()
                     }
                     "recent_limit" -> showRecentLimitDialog { openHistorySubScreen() }
                     "clear_recent" -> dialogs.showConfirmDeleteDialog("Are you sure you want to clear all recent history?") {
                         config.saveRecentList(emptyList())
                         config.sp.edit().putString("last_played_track", "").apply()
-                        player.safeSpeak("Recent history cleared")
                     }
                 }
             }
@@ -312,13 +310,11 @@ class SettingsManager(
                 config.sp.edit().putBoolean("bg_play_enabled", next).remove("temp_session_bg_play").apply()
                 player.tempSessionBgPlay = null
                 player.updatePlayerBgPlayButtonUI()
-                player.safeSpeak(if (next) "Background Play ON" else "Background Play OFF")
                 openSettingsSection("playback")
             }
             "auto_play" -> {
                 val next = !config.isAutoPlayEnabled()
                 player.applyGlobalAutoPlaySetting(next)
-                player.safeSpeak(if (next) "Auto Play ON" else "Auto Play OFF")
                 openSettingsSection("playback")
             }
             "fade_in_out" -> {

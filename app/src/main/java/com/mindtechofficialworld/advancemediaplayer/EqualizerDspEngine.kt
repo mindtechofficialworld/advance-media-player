@@ -434,8 +434,13 @@ class EqualizerDspEngine(
         }
     }
 
+    fun setEngineVolume(gain: Float) {
+        val g = gain.coerceIn(0f, 1f)
+        runCatching { engineTrack?.setVolume(g) }
+    }
+
     fun applyAudioFxToSession(sessionId: Int) {
-        if (sessionId <= 0) return
+        if (sessionId < 0) return
         if (attachedSessionId != sessionId) {
             freeAudioFxSafe()
             attachedSessionId = sessionId
@@ -874,8 +879,16 @@ class EqualizerDspEngine(
                     val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val nf = codec.outputFormat
-                        sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            val newSr = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            if (newSr > 0 && newSr != sampleRate) {
+                                sampleRate = newSr
+                                runCatching { track.playbackRate = sampleRate }
+                            }
+                        }
+                        if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        }
                     } else if (outIdx >= 0) {
                         val outBuf = codec.getOutputBuffer(outIdx)!!
                         if (info.size > 0) {
@@ -1141,13 +1154,11 @@ class EqualizerDspEngine(
                 state.enabled = next
                 saveDspState()
                 refreshApplyAllBtn()
-                onSpeak?.invoke(if (next) "Equalizer: ON" else "Equalizer: OFF")
             } else {
                 val next = !config.isEqApplyAllEnabled()
                 config.setEqApplyAllEnabled(next)
                 if (next) config.saveGlobalEqConfig(state.eqPreset, state.bands.toList())
                 refreshApplyAllBtn()
-                onSpeak?.invoke(if (next) "Apply All: ON" else "Apply All: OFF")
             }
         }
         refreshAutoBtn()
@@ -1379,7 +1390,6 @@ class EqualizerDspEngine(
             refreshAutoBtn()
             refreshApplyAllBtn()
             renderTab(currentTab)
-            onSpeak?.invoke("Reset done")
         }
 
         renderTab(0)

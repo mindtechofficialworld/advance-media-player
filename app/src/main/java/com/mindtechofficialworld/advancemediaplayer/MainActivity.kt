@@ -464,6 +464,7 @@ class MainActivity : AppCompatActivity() {
         player.registerReceivers()
         player.registerShakeDetector()
         player.ensureMediaSession()
+        checkForAppUpdateInBackground()
     }
 
     private fun wireUiListeners() {
@@ -646,10 +647,10 @@ class MainActivity : AppCompatActivity() {
         }
         layoutPinnedHeading.text = "Pinned List (${activePinnedItems.size})"
         pinnedGridView.visibility = View.VISIBLE
-        val rows = ceil(activePinnedItems.size / 2.0).toInt().coerceIn(1, 6)
+        val rows = ceil(activePinnedItems.size / 2.0).toInt().coerceAtLeast(1)
         val density = resources.displayMetrics.density
         pinnedGridView.layoutParams = pinnedGridView.layoutParams.apply {
-            height = (rows * 48 * density).toInt()
+            height = (rows * 64 * density).toInt()
         }
         pinnedGridView.adapter = object : BaseAdapter() {
             override fun getCount() = activePinnedItems.size
@@ -1072,18 +1073,22 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             textSize = 16f
             setPadding(8, 0, 8, 0)
-        }
-        val etSearch = EditText(this).apply {
-            hint = "search..."
-            isSingleLine = true
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnSearch = Button(this).apply { text = "Search"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
         val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
-        top.addView(btnUp); top.addView(tvT); top.addView(etSearch); top.addView(btnSearch); top.addView(btnMore)
+        top.addView(btnUp); top.addView(tvT); top.addView(btnSearch); top.addView(btnMore)
         root.addView(top)
+
+        val etSearch = EditText(this).apply {
+            hint = "Search bookmarks..."
+            isSingleLine = true
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        root.addView(etSearch)
 
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply {
@@ -1091,8 +1096,23 @@ class MainActivity : AppCompatActivity() {
             addView(listBox)
         })
 
-        val dlg = AlertDialog.Builder(this).setView(root).create()
+        val dlg = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply { setContentView(root) }
         dialogs.registerChildDialog(dlg)
+        btnSearch.setOnClickListener {
+            if (etSearch.visibility == View.VISIBLE) {
+                etSearch.setText("")
+                etSearch.visibility = View.GONE
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
+            } else {
+                etSearch.visibility = View.VISIBLE
+                etSearch.requestFocus()
+                etSearch.post {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                    imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
         var bmSortMode = "newest"
         var bmSearchQ = ""
 
@@ -1561,6 +1581,10 @@ class MainActivity : AppCompatActivity() {
         val q = query.trim().lowercase()
         if (q.isEmpty()) {
             activeSearchQueueItems = null
+            if (currentTab == "home" && !isInsideFolder) {
+                layoutSubHeading.text = "Recently Played"
+                layoutNoResultsHeading.visibility = View.GONE
+            }
             refreshCurrentActiveListView()
             return
         }
@@ -1589,6 +1613,9 @@ class MainActivity : AppCompatActivity() {
             queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
             activeSearchQueueItems = found
             displayItems = found.map { DisplayRowItem(it.displayName, isFile = true, filePath = it.filePath, contextMode = "folder") }.toMutableList()
+            layoutSubHeading.text = if (found.isEmpty()) "Search result 0" else "Search result ${found.size} ${if (found.size == 1) "item" else "items"}"
+            layoutNoResultsHeading.text = "No search results found"
+            layoutNoResultsHeading.visibility = if (found.isEmpty()) View.VISIBLE else View.GONE
             bindMainListView()
             return
         }
@@ -1840,6 +1867,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (!player.isBackgroundAllowedNow() && player.isPlaying) {
+            player.pausedByToolBackground = true
+            player.stopPauseButtonClicked(true)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (player.pausedByToolBackground && !player.isPlaying) {
+            player.pausedByToolBackground = false
+            player.stopPauseButtonClicked(true)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (player.isDedicatedPlayerVisible() && player.isCurrentTrackVideo) {
+            if (newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+                player.setPlayerControlsHidden(true)
+            } else if (newConfig.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
+                player.setPlayerControlsHidden(false)
+            }
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         if (player.isBackgroundAllowedNow() && player.isPlaying) {
@@ -1847,6 +1901,114 @@ class MainActivity : AppCompatActivity() {
                 MediaPlaybackService.startOrUpdate(this, File(p).name, true)
             }
         }
+    }
+
+    private fun checkForAppUpdateInBackground() {
+        Thread {
+            runCatching {
+                val url = java.net.URL("https://api.github.com/repos/mindtechofficialworld/advance-media-player/releases/latest")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "AdvanceMediaPlayer-Updater")
+                }
+                if (conn.responseCode !in 200..299) return@Thread
+                val json = org.json.JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val tag = json.optString("tag_name", "").removePrefix("v").trim()
+                if (tag.isEmpty()) return@Thread
+                val curVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "0" }.getOrDefault("0")
+                if (!isRemoteVersionNewer(tag, curVer)) return@Thread
+                val assets = json.optJSONArray("assets") ?: return@Thread
+                var apkUrl = ""
+                var apkName = "update.apk"
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val nm = a.optString("name", "")
+                    if (nm.endsWith(".apk", true)) {
+                        apkUrl = a.optString("browser_download_url", "")
+                        apkName = nm
+                        break
+                    }
+                }
+                if (apkUrl.isEmpty()) return@Thread
+                handler.post {
+                    if (isFinishing || isDestroyed) return@post
+                    AlertDialog.Builder(this)
+                        .setTitle("Update Available (v$tag)")
+                        .setMessage("A new version of Advance Media Player is available. Update now?")
+                        .setPositiveButton("Update Now") { _, _ -> downloadAndInstallUpdate(apkUrl, apkName) }
+                        .setNegativeButton("Later", null)
+                        .show()
+                }
+            }
+        }.start()
+    }
+
+    private fun isRemoteVersionNewer(remote: String, local: String): Boolean {
+        val rParts = remote.split(".").mapNotNull { it.toIntOrNull() }
+        val lParts = local.split(".").mapNotNull { it.toIntOrNull() }
+        val len = maxOf(rParts.size, lParts.size)
+        for (i in 0 until len) {
+            val rv = rParts.getOrElse(i) { 0 }
+            val lv = lParts.getOrElse(i) { 0 }
+            if (rv != lv) return rv > lv
+        }
+        return false
+    }
+
+    private fun downloadAndInstallUpdate(apkUrl: String, apkName: String) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 28, 40, 28) }
+        val tvProg = TextView(this).apply { text = "Downloading update: 0%"; textSize = 15f; setPadding(0, 0, 0, 12) }
+        val pb = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
+        box.addView(tvProg); box.addView(pb)
+        val dlg = AlertDialog.Builder(this).setTitle("Updating App").setView(box).setCancelable(false).create()
+        dlg.show()
+        Thread {
+            runCatching {
+                val dir = File(cacheDir, "updates").apply { mkdirs() }
+                val outFile = File(dir, apkName)
+                val conn = (java.net.URL(apkUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 60_000
+                    instanceFollowRedirects = true
+                }
+                val total = conn.contentLengthLong.coerceAtLeast(1L)
+                val buf = ByteArray(65536)
+                var readTotal = 0L
+                var lastPct = -1
+                conn.inputStream.use { ins ->
+                    outFile.outputStream().use { outs ->
+                        while (true) {
+                            val n = ins.read(buf)
+                            if (n <= 0) break
+                            outs.write(buf, 0, n)
+                            readTotal += n
+                            val pct = ((readTotal * 100L) / total).toInt().coerceIn(0, 100)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                handler.post {
+                                    pb.progress = pct
+                                    tvProg.text = "Downloading update: $pct%"
+                                }
+                            }
+                        }
+                    }
+                }
+                handler.post {
+                    dlg.dismiss()
+                    val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(intent)
+                }
+            }.onFailure {
+                handler.post { dlg.dismiss() }
+            }
+        }.start()
     }
 
     override fun onDestroy() {

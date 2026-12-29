@@ -647,14 +647,16 @@ class OnlineStreamManager(
             setTextColor(Color.WHITE)
             textSize = 17f
             setPadding(12, 0, 12, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val etSearch = EditText(activity).apply {
-            hint = "search..."
+            hint = "Search saved links..."
             isSingleLine = true
             setTextColor(Color.WHITE)
             setHintTextColor(Color.GRAY)
             contentDescription = "Search saved links"
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val btnSearch = Button(activity).apply {
             text = "Search"
@@ -662,16 +664,24 @@ class OnlineStreamManager(
             minWidth = 0
             minimumWidth = 0
             setOnClickListener {
-                etSearch.requestFocus()
                 val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-                imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-                searchQuery = etSearch.text.toString()
-                refreshSavedList()
+                if (etSearch.visibility == View.VISIBLE) {
+                    etSearch.setText("")
+                    etSearch.visibility = View.GONE
+                    searchQuery = ""
+                    refreshSavedList()
+                    imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
+                } else {
+                    etSearch.visibility = View.VISIBLE
+                    etSearch.requestFocus()
+                    etSearch.post { imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT) }
+                }
             }
         }
         val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
-        header.addView(btnBack); header.addView(tvTitle); header.addView(etSearch); header.addView(btnSearch); header.addView(btnSettings)
+        header.addView(btnBack); header.addView(tvTitle); header.addView(btnSearch); header.addView(btnSettings)
         root.addView(header)
+        root.addView(etSearch)
 
         val linkEdit = EditText(activity).apply {
             hint = "Paste one or more audio/video links here"
@@ -1277,7 +1287,7 @@ class OnlineStreamManager(
         val btnEq = Button(activity).apply { text = "Equalizer"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         val btnLoop = Button(activity).apply { text = "Loop: Off"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pLoopBtn = btnLoop
-        val btnBm = Button(activity).apply { text = "Bookmark"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnBm = Button(activity).apply { text = "Start Bookmark"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pBmBtn = btnBm
         r1.addView(btnSpd); r1.addView(btnMode); r1.addView(btnEq); r1.addView(btnLoop); r1.addView(btnBm)
         topGroup.addView(r1)
@@ -1437,9 +1447,10 @@ class OnlineStreamManager(
             var oLastVibPtc = 1.0f
             var oHoldRun: Runnable? = null
 
-            bPP.setOnTouchListener { _, ev ->
+            bPP.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
                         oDownX = ev.rawX; oDownY = ev.rawY
                         oHold = false; oMoved = false
                         val hr = Runnable {
@@ -1590,26 +1601,22 @@ class OnlineStreamManager(
         if (!bmRecording) {
             bmRecording = true
             bmStartMs = currentPosMs.toLong()
-            pBmBtn?.text = "Stop BM"
-            player.safeSpeak("Bookmark started")
+            pBmBtn?.text = "Stop Bookmark"
         } else {
             bmRecording = false
-            pBmBtn?.text = "Bookmark"
+            pBmBtn?.text = "Start Bookmark"
             val endMs = currentPosMs.toLong().coerceAtLeast(bmStartMs + 500L)
             val streamUrl = currentDirectStreamUrl
-            if (streamUrl != null && config.getBookmarkMode() == "advance" && endMs > bmStartMs + 500L) {
-                player.safeSpeak("Trimming bookmark")
+            if (streamUrl != null && endMs > bmStartMs + 500L) {
                 val safeName = r.title.replace(Regex("[^a-zA-Z0-9_\\- ]"), "_").take(32)
                 executor.execute {
                     val clipPath = trimOnlineStreamToClip(streamUrl, r.headers, "${safeName}_BM", bmStartMs, endMs)
                     handler.post {
                         config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, clipPath ?: "")
-                        player.safeSpeak(if (clipPath != null) "Online bookmark trimmed & saved" else "Bookmark saved")
                     }
                 }
             } else {
                 config.addBookmark(r.title, r.originalUrl, bmStartMs, endMs, "")
-                player.safeSpeak("Bookmark saved")
             }
         }
     }

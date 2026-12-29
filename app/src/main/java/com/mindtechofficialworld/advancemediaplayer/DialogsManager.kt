@@ -1182,12 +1182,15 @@ class DialogsManager(
         val dir = config.getBookmarksStorageDir()
         val ext = if (isAudioOnly) "m4a" else "mp4"
         val cleanName = baseName.replace(Regex("[^a-zA-Z0-9_\\- ]"), "_").trim().ifEmpty { "bookmark" }
+        val distinctFiles = segments.map { it.filePath }.distinct()
+        if (distinctFiles.size > 1) {
+            val m4aFile = File(dir, "${cleanName}_${System.currentTimeMillis()}.m4a")
+            return if (transcodeAudioSegmentsToM4a(segments, m4aFile)) m4aFile.absolutePath else null
+        }
         val dstFile = File(dir, "${cleanName}_${System.currentTimeMillis()}.$ext")
         return runCatching {
             val firstEx = MediaExtractor().apply { setDataSource(segments[0].filePath) }
             val muxer = MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-            var audioTrackIdx = -1
-            var videoTrackIdx = -1
             var muxAudioIdx = -1
             var muxVideoIdx = -1
             var maxBuf = 256 * 1024
@@ -1195,11 +1198,9 @@ class DialogsManager(
                 val fmt = firstEx.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                 if (mime.startsWith("audio/") && muxAudioIdx == -1) {
-                    audioTrackIdx = i
                     muxAudioIdx = muxer.addTrack(fmt)
                     if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = maxOf(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                 } else if (!isAudioOnly && mime.startsWith("video/") && muxVideoIdx == -1) {
-                    videoTrackIdx = i
                     muxVideoIdx = muxer.addTrack(fmt)
                     if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxBuf = maxOf(maxBuf, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                 }
@@ -1226,14 +1227,20 @@ class DialogsManager(
                     }
                 }
                 if (segMap.isEmpty()) { ex.release(); continue }
-                ex.seekTo(seg.startMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                ex.seekTo(seg.startMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 var maxWrittenPtsUs = 0L
-                while (true) {
+                val trackDone = mutableSetOf<Int>()
+                while (trackDone.size < segMap.size) {
                     val sz = ex.readSampleData(buf, 0)
                     if (sz < 0) break
+                    val tIdx = ex.sampleTrackIndex
                     val pts = ex.sampleTime
-                    if (pts > seg.endMs * 1000L) break
-                    val mIdx = segMap[ex.sampleTrackIndex]
+                    if (pts > seg.endMs * 1000L) {
+                        trackDone.add(tIdx)
+                        ex.advance()
+                        continue
+                    }
+                    val mIdx = segMap[tIdx]
                     if (mIdx != null && pts >= seg.startMs * 1000L) {
                         val relPts = (pts - seg.startMs * 1000L).coerceAtLeast(0L)
                         info.offset = 0
@@ -1251,6 +1258,178 @@ class DialogsManager(
             muxer.stop(); muxer.release()
             if (dstFile.exists() && dstFile.length() > 1024L) dstFile.absolutePath else null
         }.getOrNull()
+    }
+
+    private fun transcodeAudioSegmentsToM4a(segments: List<BookmarkSegment>, dstFile: File): Boolean {
+        return runCatching {
+            val targetSr = 44100
+            val targetCh = 2
+            val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, targetSr, targetCh).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, android.media.MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+            }
+            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                start()
+            }
+            val muxer = MediaMuxer(dstFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            var muxTrackIdx = -1
+            var muxStarted = false
+            val encInfo = MediaCodec.BufferInfo()
+            var totalSamplesWritten = 0L
+
+            fun drainEncoder(endOfStream: Boolean) {
+                if (endOfStream) {
+                    val inIdx = encoder.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        encoder.queueInputBuffer(inIdx, 0, 0, (totalSamplesWritten * 1_000_000L) / targetSr, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                    }
+                }
+                while (true) {
+                    val outIdx = encoder.dequeueOutputBuffer(encInfo, if (endOfStream) 10_000 else 0)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (!muxStarted) {
+                            muxTrackIdx = muxer.addTrack(encoder.outputFormat)
+                            muxer.start()
+                            muxStarted = true
+                        }
+                    } else if (outIdx >= 0) {
+                        val outBuf = encoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxStarted) {
+                            outBuf.position(encInfo.offset)
+                            outBuf.limit(encInfo.offset + encInfo.size)
+                            muxer.writeSampleData(muxTrackIdx, outBuf, encInfo)
+                        }
+                        encoder.releaseOutputBuffer(outIdx, false)
+                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            val pcmCarry = java.io.ByteArrayOutputStream()
+            fun feedPcmBytes(bytes: ByteArray, len: Int) {
+                pcmCarry.write(bytes, 0, len)
+                var all = pcmCarry.toByteArray()
+                var offset = 0
+                val chunkSize = 4096
+                while (offset + chunkSize <= all.size) {
+                    val inIdx = encoder.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = encoder.getInputBuffer(inIdx)!!
+                        inBuf.clear()
+                        inBuf.put(all, offset, chunkSize)
+                        val ptsUs = (totalSamplesWritten * 1_000_000L) / targetSr
+                        encoder.queueInputBuffer(inIdx, 0, chunkSize, ptsUs, 0)
+                        totalSamplesWritten += (chunkSize / (2 * targetCh))
+                        offset += chunkSize
+                    }
+                    drainEncoder(false)
+                }
+                pcmCarry.reset()
+                if (offset < all.size) pcmCarry.write(all, offset, all.size - offset)
+            }
+
+            for (seg in segments) {
+                if (!File(seg.filePath).exists() || seg.endMs <= seg.startMs) continue
+                val ex = MediaExtractor().apply { setDataSource(seg.filePath) }
+                var aTrack = -1
+                var aFmt: MediaFormat? = null
+                for (i in 0 until ex.trackCount) {
+                    val fmt = ex.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("audio/")) { aTrack = i; aFmt = fmt; break }
+                }
+                if (aTrack == -1 || aFmt == null) { ex.release(); continue }
+                ex.selectTrack(aTrack)
+                ex.seekTo(seg.startMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                val mime = aFmt.getString(MediaFormat.KEY_MIME)!!
+                val decoder = MediaCodec.createDecoderByType(mime).apply {
+                    configure(aFmt, null, null, 0)
+                    start()
+                }
+                var srcSr = if (aFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) aFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetSr
+                var srcCh = if (aFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) aFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else targetCh
+                val decInfo = MediaCodec.BufferInfo()
+                var inputDone = false
+                var outputDone = false
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inIdx = decoder.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = decoder.getInputBuffer(inIdx)!!
+                            val sz = ex.readSampleData(inBuf, 0)
+                            val pts = ex.sampleTime
+                            if (sz < 0 || pts > seg.endMs * 1000L) {
+                                decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                decoder.queueInputBuffer(inIdx, 0, sz, pts, 0)
+                                ex.advance()
+                            }
+                        }
+                    }
+                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 10_000)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val nf = decoder.outputFormat
+                        if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcSr = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) srcCh = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    } else if (outIdx >= 0) {
+                        val outBuf = decoder.getOutputBuffer(outIdx)
+                        if (outBuf != null && decInfo.size > 0 && decInfo.presentationTimeUs >= seg.startMs * 1000L) {
+                            val raw = ByteArray(decInfo.size)
+                            outBuf.position(decInfo.offset)
+                            outBuf.get(raw)
+                            val converted = resamplePcm16(raw, srcSr, srcCh, targetSr, targetCh)
+                            feedPcmBytes(converted, converted.size)
+                        }
+                        decoder.releaseOutputBuffer(outIdx, false)
+                        if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                    }
+                }
+                decoder.stop(); decoder.release()
+                ex.release()
+            }
+            val rem = pcmCarry.toByteArray()
+            if (rem.isNotEmpty()) {
+                val inIdx = encoder.dequeueInputBuffer(10_000)
+                if (inIdx >= 0) {
+                    val inBuf = encoder.getInputBuffer(inIdx)!!
+                    inBuf.clear(); inBuf.put(rem)
+                    encoder.queueInputBuffer(inIdx, 0, rem.size, (totalSamplesWritten * 1_000_000L) / targetSr, 0)
+                    totalSamplesWritten += (rem.size / (2 * targetCh))
+                }
+            }
+            drainEncoder(true)
+            encoder.stop(); encoder.release()
+            if (muxStarted) { muxer.stop(); muxer.release() } else muxer.release()
+            dstFile.exists() && dstFile.length() > 1024L
+        }.getOrDefault(false)
+    }
+
+    private fun resamplePcm16(src: ByteArray, srcSr: Int, srcCh: Int, dstSr: Int, dstCh: Int): ByteArray {
+        val srcFrames = src.size / (2 * srcCh.coerceAtLeast(1))
+        if (srcFrames <= 0) return ByteArray(0)
+        if (srcSr == dstSr && srcCh == dstCh) return src
+        val dstFrames = ((srcFrames.toLong() * dstSr) / srcSr.coerceAtLeast(8000)).toInt().coerceAtLeast(1)
+        val out = ByteArray(dstFrames * 2 * dstCh)
+        for (i in 0 until dstFrames) {
+            val srcPos = (i.toDouble() * srcFrames) / dstFrames
+            val idx = srcPos.toInt().coerceIn(0, srcFrames - 1)
+            val base = idx * 2 * srcCh
+            val l = ((src[base + 1].toInt() shl 8) or (src[base].toInt() and 0xFF)).toShort()
+            val r = if (srcCh >= 2 && base + 3 < src.size) {
+                ((src[base + 3].toInt() shl 8) or (src[base + 2].toInt() and 0xFF)).toShort()
+            } else l
+            val outBase = i * 4
+            out[outBase] = (l.toInt() and 0xFF).toByte()
+            out[outBase + 1] = ((l.toInt() shr 8) and 0xFF).toByte()
+            out[outBase + 2] = (r.toInt() and 0xFF).toByte()
+            out[outBase + 3] = ((r.toInt() shr 8) and 0xFF).toByte()
+        }
+        return out
     }
 
     fun saveBookmarkFileToDevice(bm: BookmarkItem) {

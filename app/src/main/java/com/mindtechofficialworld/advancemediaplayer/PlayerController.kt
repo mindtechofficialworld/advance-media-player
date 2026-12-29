@@ -614,19 +614,23 @@ class PlayerController(
         }
     }
 
-    // --- Effective Volume & Ducking ---
+    private var fadeMultiplier = 1.0f
+    private var fadeAnimator: android.animation.ValueAnimator? = null
+
     fun applyEffectiveMediaVolume() {
         val muteVideo = isCurrentTrackVideo && config.isVideoMuteOnStartEnabled() && !videoUnmutedManually
         if (muteVideo) {
             runCatching { mediaPlayer?.setVolume(0f, 0f) }
-            runCatching { dsp.javaClass }
+            dsp.setEngineVolume(0f)
             return
         }
         val pan = dsp.getEffectivePan()
-        val leftGain = (if (pan > 0f) 1f - pan else 1f) * duckingMultiplier
-        val rightGain = (if (pan < 0f) 1f + pan else 1f) * duckingMultiplier
+        val mult = (duckingMultiplier * fadeMultiplier).coerceIn(0f, 1f)
+        val leftGain = (if (pan > 0f) 1f - pan else 1f) * mult
+        val rightGain = (if (pan < 0f) 1f + pan else 1f) * mult
         if (dsp.isEngineMode) {
             runCatching { mediaPlayer?.setVolume(0f, 0f) }
+            dsp.setEngineVolume(mult)
         } else {
             runCatching { mediaPlayer?.setVolume(leftGain.coerceIn(0f, 1f), rightGain.coerceIn(0f, 1f)) }
         }
@@ -718,7 +722,7 @@ class PlayerController(
                 updateVideoSurfaceSize()
             }
             setOnErrorListener { _, _, _ -> true }
-            setOnCompletionListener { handleMediaTrackCompleted() }
+            setOnCompletionListener { if (!dsp.isEngineMode) handleMediaTrackCompleted() }
         }
         isPrepared = false
 
@@ -805,14 +809,54 @@ class PlayerController(
     fun stopPauseButtonClicked(fromSystemEvent: Boolean = false) {
         val mp = mediaPlayer ?: return
         if (!isPrepared) return
+        fadeAnimator?.cancel()
+        fadeAnimator = null
         if (isPlaying) {
             currentPosition = if (dsp.isEngineMode) dsp.enginePosMs.toInt() else runCatching { mp.currentPosition }.getOrDefault(currentPosition)
             currentSoundFilePath?.let { config.saveTrackPosition(it, currentPosition) }
-            if (dsp.isEngineMode) dsp.pauseEngine()
-            runCatching { if (mp.isPlaying) mp.pause() }
-            dsp.stopBackgroundAmbient()
-            isPlaying = false
+            val doPauseNow = {
+                if (dsp.isEngineMode) dsp.pauseEngine()
+                runCatching { if (mp.isPlaying) mp.pause() }
+                dsp.stopBackgroundAmbient()
+                fadeMultiplier = 1.0f
+                applyEffectiveMediaVolume()
+                isPlaying = false
+                if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+                    handler.removeCallbacks(autoHideRunnable)
+                    setPlayerControlsHidden(false)
+                }
+                syncToRuntime()
+                updatePlayerUIAll()
+                updateHomeMiniPlayerUI()
+                updateMediaSessionPlaybackState(true, false)
+                if (isBackgroundAllowedNow()) {
+                    currentSoundFilePath?.let { MediaPlaybackService.startOrUpdate(activity, File(it).name, false) }
+                }
+            }
+            if (!fromSystemEvent && config.isFadeInOutEnabled()) {
+                isPlaying = false
+                updatePlayerUIAll()
+                fadeAnimator = android.animation.ValueAnimator.ofFloat(fadeMultiplier, 0f).apply {
+                    duration = 280L
+                    addUpdateListener { anim ->
+                        fadeMultiplier = anim.animatedValue as Float
+                        applyEffectiveMediaVolume()
+                    }
+                    addListener(object : android.animation.AnimatorListenerAdapter() {
+                        override fun onAnimationEnd(animation: android.animation.Animator) {
+                            doPauseNow()
+                        }
+                    })
+                    start()
+                }
+                return
+            } else {
+                doPauseNow()
+                return
+            }
         } else {
+            val useFade = !fromSystemEvent && config.isFadeInOutEnabled()
+            fadeMultiplier = if (useFade) 0.05f else 1.0f
             if (dsp.isEngineMode) {
                 dsp.resumeEngine()
                 if (isCurrentTrackVideo) runCatching { mp.start() }
@@ -821,11 +865,24 @@ class PlayerController(
             }
             dsp.applyRateToActiveTarget()
             applyEffectiveMediaVolume()
+            if (useFade) {
+                fadeAnimator = android.animation.ValueAnimator.ofFloat(0.05f, 1.0f).apply {
+                    duration = 420L
+                    addUpdateListener { anim ->
+                        fadeMultiplier = anim.animatedValue as Float
+                        applyEffectiveMediaVolume()
+                    }
+                    start()
+                }
+            }
             dsp.syncBackgroundAmbient(true)
             isPlaying = true
             pausedByPhoneCall = false
             pausedByScreenLock = false
             pausedByToolBackground = false
+            if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+                scheduleAutoHideControlsTimer()
+            }
         }
         syncToRuntime()
         updatePlayerUIAll()
@@ -1092,7 +1149,6 @@ class PlayerController(
             bmRecordStartMs = cur
             bmSegments.clear()
             btnPlayerBookmark?.text = "Stop Bookmark"
-            safeSpeak("Bookmark recording started")
         } else {
             if (!isBookmarkPaused && cur > bmRecordStartMs + 150L) {
                 bmSegments.add(BookmarkSegment(path, bmRecordStartMs, cur))
@@ -1112,7 +1168,6 @@ class PlayerController(
                 }
             } else {
                 config.addBookmark(baseName, path, startMs, endMs, "")
-                safeSpeak("Bookmark saved")
             }
         }
     }
@@ -1407,8 +1462,8 @@ class PlayerController(
                                 stopPauseButtonClicked(true)
                             }
                         }
-                        Intent.ACTION_USER_PRESENT, Intent.ACTION_SCREEN_ON -> {
-                            if (pausedByScreenLock && !isPlaying && isToolWindowOpen()) {
+                        Intent.ACTION_USER_PRESENT -> {
+                            if (pausedByScreenLock && !isPlaying) {
                                 pausedByScreenLock = false
                                 stopPauseButtonClicked(true)
                             }
@@ -1418,7 +1473,6 @@ class PlayerController(
             }
             val filter = IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
             activity.registerReceiver(screenOffReceiver, filter)
@@ -1531,16 +1585,21 @@ class PlayerController(
             var holdStartPitch = 1.0f
             var lastVibSpeed = 2.0f
             var lastVibPitch = 1.0f
+            var twoFingerActive = false
+            var twoFingerDownY = 0f
 
             playingArea.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
                         downX = ev.x
                         downY = ev.y
                         downAt = System.currentTimeMillis()
                         scrubActive = false
                         holdActive = false
+                        twoFingerActive = false
                         val hr = Runnable {
+                            if (twoFingerActive) return@Runnable
                             holdActive = true
                             baseSpeedBeforeHold = playbackSpeed
                             basePitchBeforeHold = playbackPitch
@@ -1555,10 +1614,31 @@ class PlayerController(
                             safeVibrate(25L)
                         }
                         holdRunnable = hr
-                        handler.postDelayed(hr, 380L)
+                        handler.postDelayed(hr, 220L)
+                        true
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (ev.pointerCount >= 2) {
+                            twoFingerActive = true
+                            holdRunnable?.let { handler.removeCallbacks(it) }
+                            twoFingerDownY = (ev.getY(0) + ev.getY(1)) / 2f
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        if (twoFingerActive && ev.pointerCount >= 2) {
+                            val curY = (ev.getY(0) + ev.getY(1)) / 2f
+                            val dy2 = curY - twoFingerDownY
+                            if (abs(dy2) > 45f * density) {
+                                twoFingerActive = false
+                                if (dy2 < 0) playNextTrack() else playPreviousTrack()
+                                return@setOnTouchListener true
+                            }
+                        }
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
+                        if (twoFingerActive) return@setOnTouchListener true
                         val dx = ev.x - downX
                         val dy = ev.y - downY
                         val distDp = sqrt(dx * dx + dy * dy) / density
