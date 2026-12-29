@@ -1096,7 +1096,7 @@ class MainActivity : AppCompatActivity() {
             addView(listBox)
         })
 
-        val dlg = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply { setContentView(root) }
+        val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).setView(root).create()
         dialogs.registerChildDialog(dlg)
         btnSearch.setOnClickListener {
             if (etSearch.visibility == View.VISIBLE) {

@@ -1440,9 +1440,9 @@ class AiAssistantManager(
         if (mode == "home") botBar.addView(btnLive)
         root.addView(botBar)
 
-        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-            setContentView(root)
-        }
+        val dlg = AlertDialog.Builder(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            .setView(root)
+            .create()
         aiDlg = dlg
         dialogs.registerChildDialog(dlg)
 
@@ -2677,9 +2677,9 @@ class AiAssistantManager(
         btnRow.addView(btnMic); btnRow.addView(etLive); btnRow.addView(btnEnd)
         root.addView(btnRow)
 
-        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
-            setContentView(root)
-        }
+        val dlg = AlertDialog.Builder(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+            .setView(root)
+            .create()
         liveDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnDismissListener {
