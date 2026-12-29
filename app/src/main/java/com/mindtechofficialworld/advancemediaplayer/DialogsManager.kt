@@ -52,7 +52,7 @@ class DialogsManager(
     private val player: PlayerController
 ) {
     private val handler = Handler(Looper.getMainLooper())
-    val activeChildDialogs = mutableListOf<AlertDialog>()
+    val activeChildDialogs = mutableListOf<android.app.Dialog>()
 
     var layoutUndoDeleteBar: View? = null
     var tvUndoDeleteMsg: TextView? = null
@@ -85,7 +85,7 @@ class DialogsManager(
     var clearActiveBookmarkState: (() -> Unit)? = null
     var onFolderTreePickerRequested: ((List<String>, Boolean, () -> Unit) -> Unit)? = null
 
-    fun registerChildDialog(d: AlertDialog) {
+    fun registerChildDialog(d: android.app.Dialog) {
         activeChildDialogs.add(d)
         d.setOnDismissListener { activeChildDialogs.remove(d) }
     }

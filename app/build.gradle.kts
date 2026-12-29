@@ -11,8 +11,8 @@ android {
         applicationId = "com.mindtechofficialworld.advancemediaplayer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.0.0"
+        versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 2
+        versionName = (project.findProperty("appVersionName") as? String) ?: "1.0.0"
     }
 
     signingConfigs {

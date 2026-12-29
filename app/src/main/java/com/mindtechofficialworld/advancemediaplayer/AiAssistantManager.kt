@@ -32,6 +32,7 @@ import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -160,7 +161,7 @@ class AiAssistantManager(
     private val providerCooldownUntil = mutableMapOf<String, Long>()
 
     // UI Refs
-    private var aiDlg: AlertDialog? = null
+    private var aiDlg: android.app.Dialog? = null
     private var chatContainer: LinearLayout? = null
     private var chatScroll: ScrollView? = null
     private var inputEt: EditText? = null
@@ -178,7 +179,7 @@ class AiAssistantManager(
     private var liveMicMuted = false
     @Volatile
     private var liveIsSpeaking = false
-    private var liveDlg: AlertDialog? = null
+    private var liveDlg: android.app.Dialog? = null
     private var liveStatusTv: TextView? = null
     private var liveSpeechRecognizer: SpeechRecognizer? = null
     private var oneShotRecognizer: SpeechRecognizer? = null
@@ -559,10 +560,23 @@ class AiAssistantManager(
         return sp.getString("key_$pid", "") ?: ""
     }
 
+    private fun isNonChatModel(id: String): Boolean {
+        val low = id.lowercase(Locale.US)
+        val blocked = listOf(
+            "imagen", "veo", "image", "video", "music", "lyria", "song", "audio",
+            "voice", "tts", "orpheus", "whisper", "transcribe", "speech", "realtime",
+            "nano", "banana", "omni", "embedding", "embed", "rerank", "moderation",
+            "guard", "safeguard", "prompt-guard", "playai", "dall-e", "sora", "aqa",
+            "robotics", "computer-use", "compound", "1.0", "1.5"
+        )
+        return blocked.any { low.contains(it) }
+    }
+
     private fun getAvailableModelsForProvider(prov: AiProviderDef): List<String> {
         val cached = sp.getString("cached_models_${prov.id}", "") ?: ""
-        val parsed = cached.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        return if (parsed.isNotEmpty()) (parsed + prov.defaultModels).distinct() else prov.defaultModels
+        val parsed = cached.split(",").map { it.trim() }.filter { it.isNotEmpty() && !isNonChatModel(it) }
+        val merged = (parsed + prov.defaultModels).filter { !isNonChatModel(it) }.distinct()
+        return if (merged.isNotEmpty()) merged else prov.defaultModels
     }
 
     private fun fetchLiveModelsForProvider(prov: AiProviderDef): List<String> {
@@ -593,23 +607,20 @@ class AiAssistantManager(
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("name").removePrefix("models/")
                     val methods = obj.optJSONArray("supportedGenerationMethods")?.toString() ?: ""
-                    val low = id.lowercase(Locale.US)
                     if (!methods.contains("generateContent")) continue
-                    if (low.contains("imagen") || low.contains("veo") || low.contains("image") ||
-                        low.contains("embedding") || low.contains("aqa") || low.contains("tts") ||
-                        low.contains("robotics") || low.contains("computer-use") || low.contains("1.0") ||
-                        low.contains("1.5")
-                    ) continue
+                    if (isNonChatModel(id)) continue
                     list.add(id)
                 }
                 list.sortByDescending {
+                    val l = it.lowercase(Locale.US)
                     when {
-                        it.contains("2.5-pro") -> 100
-                        it.contains("2.5-flash") && !it.contains("lite") -> 95
-                        it.contains("2.5") -> 90
-                        it.contains("3") -> 98
-                        it.contains("2.0-flash") && !it.contains("lite") -> 80
-                        it.contains("2.0") -> 75
+                        l == "gemini-2.5-flash" -> 120
+                        l == "gemini-2.5-flash-lite" -> 115
+                        l == "gemini-2.0-flash" -> 110
+                        l.contains("2.5-flash") && !l.contains("preview") -> 105
+                        l.contains("2.5-pro") -> 90
+                        l.contains("2.0-flash") -> 85
+                        l.contains("gemma") -> 40
                         else -> 50
                     }
                 }
@@ -618,18 +629,25 @@ class AiAssistantManager(
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id")
-                    val low = id.lowercase(Locale.US)
-                    if (id.isEmpty()) continue
+                    if (id.isEmpty() || isNonChatModel(id)) continue
                     if (prov.id == "openrouter") {
                         val pricing = obj.optJSONObject("pricing")
-                        val isFree = low.endsWith(":free") || (pricing?.optString("prompt") == "0" && pricing.optString("completion") == "0")
+                        val isFree = id.lowercase(Locale.US).endsWith(":free") ||
+                            (pricing?.optString("prompt") == "0" && pricing.optString("completion") == "0")
                         if (!isFree) continue
                     }
-                    if (low.contains("whisper") || low.contains("tts") || low.contains("guard") ||
-                        low.contains("playai") || low.contains("dall-e") || low.contains("sora") ||
-                        low.contains("embedding") || low.contains("imagen") || low.contains("video")
-                    ) continue
                     list.add(id)
+                }
+                list.sortByDescending {
+                    val l = it.lowercase(Locale.US)
+                    when {
+                        l.contains("llama-3.3-70b") -> 110
+                        l.contains("llama-3.1-8b") -> 105
+                        l.contains("llama-4") -> 100
+                        l.contains("qwen") -> 90
+                        l.contains("deepseek") -> 85
+                        else -> 50
+                    }
                 }
             }
             if (list.isNotEmpty()) {
@@ -659,9 +677,9 @@ class AiAssistantManager(
             val mod = lastSel.substringAfter("|")
             val p = enabled.firstOrNull { it.id == pid }
             if (p != null) {
-                attempts.add(p to mod)
+                if (!isNonChatModel(mod)) attempts.add(p to mod)
                 for (m in p.defaultModels) {
-                    if (m != mod) attempts.add(p to m)
+                    if (m != mod && !isNonChatModel(m)) attempts.add(p to m)
                 }
             }
         }
@@ -675,10 +693,10 @@ class AiAssistantManager(
             }
         }
         for (p in sorted) {
-            val pref = sp.getString("pref_${p.id}", null)
-            val candModels = (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(2)).distinct()
+            val pref = sp.getString("pref_${p.id}", null)?.takeIf { !isNonChatModel(it) }
+            val candModels = (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(3)).distinct()
             for (m in candModels) {
-                if (attempts.none { it.first.id == p.id && it.second == m }) {
+                if (!isNonChatModel(m) && attempts.none { it.first.id == p.id && it.second == m }) {
                     attempts.add(p to m)
                 }
             }
@@ -1152,7 +1170,12 @@ class AiAssistantManager(
                 text = "PERSONAL ASSISTANT: ${if (next) "ON" else "OFF"}"
             }
         }
-        top.addView(btnClose); top.addView(btnPa)
+        val btnRefresh = Button(activity).apply {
+            text = "Refresh Models"
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { leftMargin = 8 }
+        }
+        top.addView(btnClose); top.addView(btnPa); top.addView(btnRefresh)
         root.addView(top)
 
         val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 16, 0, 0) }
@@ -1179,19 +1202,28 @@ class AiAssistantManager(
                 })
             }
         }
-        populateModels()
-        executor.execute {
-            var changed = false
-            for (p in providers) {
-                if (getActiveApiKey(p.id).isNotEmpty()) {
-                    fetchLiveModelsForProvider(p)
-                    changed = true
+        fun refreshModelsFromApi() {
+            btnRefresh.text = "Refreshing..."
+            btnRefresh.isEnabled = false
+            executor.execute {
+                for (p in providers) {
+                    if (getActiveApiKey(p.id).isNotEmpty()) {
+                        fetchLiveModelsForProvider(p)
+                    }
+                }
+                handler.post {
+                    btnRefresh.text = "Refresh Models"
+                    btnRefresh.isEnabled = true
+                    if (dlg.isShowing) populateModels()
                 }
             }
-            if (changed) handler.post { if (dlg.isShowing) populateModels() }
         }
+        btnRefresh.setOnClickListener { refreshModelsFromApi() }
+        populateModels()
+        refreshModelsFromApi()
         root.addView(ScrollView(activity).apply { addView(listBox) })
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
     private fun openPlayerAskAiHelp() {
@@ -1440,9 +1472,9 @@ class AiAssistantManager(
         if (mode == "home") botBar.addView(btnLive)
         root.addView(botBar)
 
-        val dlg = AlertDialog.Builder(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-            .setView(root)
-            .create()
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         aiDlg = dlg
         dialogs.registerChildDialog(dlg)
 
@@ -1515,7 +1547,11 @@ class AiAssistantManager(
 
         renderChat()
         dlg.show()
-        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dlg.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.BLACK))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
     }
 
     private fun renderChat() {
@@ -1657,7 +1693,11 @@ class AiAssistantManager(
                             }
                         }
                     })
-                    card.addView(acts)
+                    val actsScroll = android.widget.HorizontalScrollView(activity).apply {
+                        isHorizontalScrollBarEnabled = false
+                        addView(acts)
+                    }
+                    card.addView(actsScroll)
                 }
             }
             box.addView(card)
@@ -2677,15 +2717,20 @@ class AiAssistantManager(
         btnRow.addView(btnMic); btnRow.addView(etLive); btnRow.addView(btnEnd)
         root.addView(btnRow)
 
-        val dlg = AlertDialog.Builder(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-            .setView(root)
-            .create()
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         liveDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnDismissListener {
             if (!config.isBgLiveConversationEnabled()) stopLiveMode(true)
         }
         dlg.show()
+        dlg.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.parseColor("#181A1F")))
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
     }
 
     private fun startLiveListeningCycle(gen: Int) {

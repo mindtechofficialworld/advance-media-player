@@ -636,12 +636,65 @@ class PlayerController(
         }
     }
 
-    fun notifySpeechDucking(durationMs: Long = 1400L) {
+    private val duckRestoreRunnable = Runnable {
+        duckingMultiplier = 1.0f
+        applyEffectiveMediaVolume()
+    }
+
+    private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+
+    fun ensureAudioFocusForPlayback() {
+        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (audioFocusListener == null) {
+            audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        if (config.isAudioDuckingEnabled()) {
+                            duckingMultiplier = 0.25f
+                            applyEffectiveMediaVolume()
+                        }
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        duckingMultiplier = 1.0f
+                        applyEffectiveMediaVolume()
+                    }
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                        if (config.isAudioDuckingEnabled()) {
+                            duckingMultiplier = 0.15f
+                            applyEffectiveMediaVolume()
+                        }
+                    }
+                }
+            }
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAcceptsDelayedFocusGain(true)
+                    .setOnAudioFocusChangeListener(audioFocusListener!!)
+                    .build()
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        }
+    }
+
+    fun notifySpeechDucking(durationMs: Long = 1600L) {
+        if (!config.isAudioDuckingEnabled()) return
         speechDuckUntilMs = max(speechDuckUntilMs, System.currentTimeMillis() + durationMs)
         updateDuckingState()
     }
 
     fun updateDuckingState() {
+        handler.removeCallbacks(duckRestoreRunnable)
         if (!config.isAudioDuckingEnabled()) {
             duckingMultiplier = 1.0f
             applyEffectiveMediaVolume()
@@ -651,8 +704,7 @@ class PlayerController(
         if (now < speechDuckUntilMs) {
             duckingMultiplier = 0.25f
             applyEffectiveMediaVolume()
-            val rem = speechDuckUntilMs - now + 30L
-            handler.postDelayed({ updateDuckingState() }, rem)
+            handler.postDelayed(duckRestoreRunnable, (speechDuckUntilMs - now).coerceAtLeast(100L))
         } else {
             duckingMultiplier = 1.0f
             applyEffectiveMediaVolume()
@@ -660,10 +712,8 @@ class PlayerController(
     }
 
     fun attachTouchDuckingDetector(rootView: View?) {
-        rootView?.setOnTouchListener { _, ev ->
-            if (ev.action == MotionEvent.ACTION_DOWN) notifySpeechDucking(1400L)
-            false
-        }
+        // Handled globally via MainActivity.dispatchTouchEvent + ensureAudioFocusForPlayback
+        ensureAudioFocusForPlayback()
     }
 
     // --- Core Playback ---
@@ -1700,6 +1750,15 @@ class PlayerController(
                         }
                         val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
                         val isTouchExplore = am?.isTouchExplorationEnabled == true
+                        if (!isTouchExplore && !scrubActive && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            val dxF = ev.x - downX
+                            val dyF = ev.y - downY
+                            if (abs(dyF) > abs(dxF) * 1.3f && abs(dyF) > 55f * density) {
+                                // Screen reader OFF: 1-finger swipe UP -> Next, DOWN -> Previous
+                                if (dyF < 0) playNextTrack() else playPreviousTrack()
+                                return@setOnTouchListener true
+                            }
+                        }
                         val now = System.currentTimeMillis()
                         if (!isTouchExplore && now - lastTapAt < 320L && abs(ev.x - lastTapX) < 60f * density) {
                             lastTapAt = 0L
@@ -1887,9 +1946,11 @@ class PlayerController(
                 updateSpeedAndPitchButtonText()
             }
 
-            btn.setOnTouchListener { _, ev ->
+            btn.setOnClickListener { stopPauseButtonClicked() }
+            btn.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
                         bDownX = ev.rawX
                         bDownY = ev.rawY
                         bHold = false
@@ -1908,14 +1969,14 @@ class PlayerController(
                             safeVibrate(25L)
                         }
                         bHoldRun = hr
-                        handler.postDelayed(hr, 180L)
-                        true
+                        handler.postDelayed(hr, 240L)
+                        false
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = ev.rawX - bDownX
                         val dy = ev.rawY - bDownY
                         val distDp = sqrt(dx * dx + dy * dy) / density
-                        if (!bHold && distDp > 16f) {
+                        if (!bHold && distDp > 18f) {
                             bMoved = true
                             bHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (bHold) {
@@ -1938,8 +1999,9 @@ class PlayerController(
                                     safeVibrate(25L)
                                 }
                             }
+                            return@setOnTouchListener true
                         }
-                        true
+                        false
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         bHoldRun?.let { handler.removeCallbacks(it) }
@@ -1951,10 +2013,7 @@ class PlayerController(
                             safeVibrate(25L)
                             return@setOnTouchListener true
                         }
-                        if (!bMoved && ev.actionMasked == MotionEvent.ACTION_UP) {
-                            stopPauseButtonClicked()
-                        }
-                        true
+                        false
                     }
                     else -> false
                 }

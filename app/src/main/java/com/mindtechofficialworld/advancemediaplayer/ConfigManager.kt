@@ -1045,6 +1045,13 @@ class ConfigManager(private val context: Context) {
             if (!isFolder && !isFile) continue
             val itemPath = if (isFolder) entry.removePrefix("folder::") else entry.removePrefix("file::")
             if (isPathPendingDelete(itemPath)) continue
+            if (isFolder && (itemPath == "__ALL_AUDIO__" || itemPath == "__ALL_VIDEO__")) {
+                val nm = if (itemPath == "__ALL_AUDIO__") "All Audio" else "All Video"
+                val filterType = if (itemPath == "__ALL_AUDIO__") "audio" else "video"
+                val cnt = scanAllDeviceMediaFolders(filterType, false).sumOf { it.count }
+                items.add(PinnedItem(true, itemPath, nm, cnt))
+                continue
+            }
             val f = File(itemPath)
             if (!f.exists()) continue
             if (isFolder) {
@@ -1075,8 +1082,12 @@ class ConfigManager(private val context: Context) {
             savePinnedList(items)
             false
         } else {
-            val f = File(path)
-            items.add(0, PinnedItem(isFolder, path, f.name, 0))
+            val nm = when (path) {
+                "__ALL_AUDIO__" -> "All Audio"
+                "__ALL_VIDEO__" -> "All Video"
+                else -> File(path).name
+            }
+            items.add(0, PinnedItem(isFolder, path, nm, 0))
             savePinnedList(items)
             true
         }

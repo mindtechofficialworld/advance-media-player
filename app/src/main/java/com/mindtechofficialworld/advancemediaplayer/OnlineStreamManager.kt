@@ -127,8 +127,8 @@ class OnlineStreamManager(
     private var bmStartMs = 0L
 
     // Main screen UI refs
-    private var mainDlg: AlertDialog? = null
-    private var playerDlg: AlertDialog? = null
+    private var mainDlg: android.app.Dialog? = null
+    private var playerDlg: android.app.Dialog? = null
     private var savedListContainer: LinearLayout? = null
     private var searchQuery = ""
     private var miniTitleTv: TextView? = null
@@ -642,46 +642,28 @@ class OnlineStreamManager(
             gravity = Gravity.CENTER_VERTICAL
         }
         val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false }
+        val densityTop = activity.resources.displayMetrics.density
         val tvTitle = TextView(activity).apply {
             text = "Online Stream"
             setTextColor(Color.WHITE)
-            textSize = 17f
-            setPadding(12, 0, 12, 0)
+            textSize = 15f
+            isSingleLine = true
+            setPadding((6 * densityTop).toInt(), 0, (4 * densityTop).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val etSearch = EditText(activity).apply {
-            hint = "Search saved links..."
+            hint = "search"
             isSingleLine = true
+            textSize = 12f
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
+            setHintTextColor(Color.parseColor("#90A4AE"))
             contentDescription = "Search saved links"
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setPadding((6 * densityTop).toInt(), (2 * densityTop).toInt(), (6 * densityTop).toInt(), (2 * densityTop).toInt())
+            layoutParams = LinearLayout.LayoutParams((86 * densityTop).toInt(), (36 * densityTop).toInt())
         }
-        val btnSearch = Button(activity).apply {
-            text = "Search"
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            setOnClickListener {
-                val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-                if (etSearch.visibility == View.VISIBLE) {
-                    etSearch.setText("")
-                    etSearch.visibility = View.GONE
-                    searchQuery = ""
-                    refreshSavedList()
-                    imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
-                } else {
-                    etSearch.visibility = View.VISIBLE
-                    etSearch.requestFocus()
-                    etSearch.post { imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT) }
-                }
-            }
-        }
-        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
-        header.addView(btnBack); header.addView(tvTitle); header.addView(btnSearch); header.addView(btnSettings)
+        val btnSettings = Button(activity).apply { text = "Settings"; isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0 }
+        header.addView(btnBack); header.addView(tvTitle); header.addView(etSearch); header.addView(btnSettings)
         root.addView(header)
-        root.addView(etSearch)
 
         val linkEdit = EditText(activity).apply {
             hint = "Paste one or more audio/video links here"
@@ -736,7 +718,9 @@ class OnlineStreamManager(
         miniBox.addView(miniTop); miniBox.addView(miniBtns)
         root.addView(miniBox)
 
-        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         mainDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnDismissListener {
@@ -1254,9 +1238,30 @@ class OnlineStreamManager(
 
     private fun openPlayerDialog() {
         if (playerDlg?.isShowing == true) return
+        val d = activity.resources.displayMetrics.density
+        val padH = (3 * d).toInt()
+        val padV = (5 * d).toInt()
+        fun compactBtn(lbl: String, weighted: Boolean = true, tSize: Float = 10f): Button = Button(activity).apply {
+            text = lbl
+            isAllCaps = false
+            textSize = tSize
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = (38 * d).toInt()
+            minimumHeight = (38 * d).toInt()
+            setPadding(padH, padV, padH, padV)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            if (weighted) {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    setMargins((1 * d).toInt(), (1 * d).toInt(), (1 * d).toInt(), (1 * d).toInt())
+                }
+            }
+        }
+
         val root = RelativeLayout(activity).apply {
             setBackgroundColor(Color.BLACK)
-            setPadding(16, 16, 16, 16)
+            setPadding((6 * d).toInt(), (6 * d).toInt(), (6 * d).toInt(), (6 * d).toInt())
         }
         val topGroup = LinearLayout(activity).apply {
             id = View.generateViewId()
@@ -1266,38 +1271,40 @@ class OnlineStreamManager(
             }
         }
         val r0 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnUp = Button(activity).apply { text = "Navigate up"; isAllCaps = false }
+        val btnUp = compactBtn("Navigate up", weighted = false, tSize = 11f)
         val tvT = TextView(activity).apply {
             text = currentResolved?.title ?: "Online Stream"
             setTextColor(Color.WHITE)
-            textSize = 16f
+            textSize = 14f
             isSingleLine = true
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setPadding((8 * d).toInt(), 0, (8 * d).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         pTitleTv = tvT
-        val btnMore = Button(activity).apply { text = "More Options"; isAllCaps = false }
+        val btnMore = compactBtn("More Options", weighted = false, tSize = 11f)
         r0.addView(btnUp); r0.addView(tvT); r0.addView(btnMore)
         topGroup.addView(r0)
 
         val r1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnSpd = Button(activity).apply { text = "normal speed"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnSpd = compactBtn("1.0x")
         pSpeedBtn = btnSpd
-        val btnMode = Button(activity).apply { text = if (isVideoMode) "Switch to Audio" else "Switch to Video"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnMode = compactBtn(if (isVideoMode) "Audio" else "Video")
         pModeBtn = btnMode
-        val btnEq = Button(activity).apply { text = "Equalizer"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val btnLoop = Button(activity).apply { text = "Loop: Off"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnEq = compactBtn("Equalizer")
+        val btnLoop = compactBtn("Loop: Off")
         pLoopBtn = btnLoop
-        val btnBm = Button(activity).apply { text = "Start Bookmark"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnBm = compactBtn("Start Bookmark")
         pBmBtn = btnBm
         r1.addView(btnSpd); r1.addView(btnMode); r1.addView(btnEq); r1.addView(btnLoop); r1.addView(btnBm)
         topGroup.addView(r1)
 
         val r2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnBg = Button(activity).apply { text = "Background Play: ${if (bgPlay) "ON" else "OFF"}"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnBg = compactBtn("BG Play: ${if (bgPlay) "ON" else "OFF"}")
         pBgBtn = btnBg
-        val btnAi = Button(activity).apply { text = "Ask AI"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val btnVoice = Button(activity).apply { text = "Voice Command"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val btnRot = Button(activity).apply { text = "Change Orientation"; isAllCaps = false; textSize = 11f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val btnAi = compactBtn("Ask AI")
+        val btnVoice = compactBtn("Voice Cmd")
+        val btnRot = compactBtn("Orientation")
         r2.addView(btnBg); r2.addView(btnAi); r2.addView(btnVoice); r2.addView(btnRot)
         topGroup.addView(r2)
 
@@ -1310,19 +1317,19 @@ class OnlineStreamManager(
         }
         val sb = SeekBar(activity)
         pSeekBar = sb
-        val timeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val stTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val enTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); gravity = Gravity.END; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val timeRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding((4 * d).toInt(), 0, (4 * d).toInt(), 0) }
+        val stTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); textSize = 12f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val enTv = TextView(activity).apply { text = "00:00"; setTextColor(Color.WHITE); textSize = 12f; gravity = Gravity.END; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
         pStartTv = stTv; pEndTv = enTv
         timeRow.addView(stTv); timeRow.addView(enTv)
 
         val trRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val bPrev = Button(activity).apply { text = "Previous"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val bRw = Button(activity).apply { text = "Rewind 10s"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val bPP = Button(activity).apply { text = "Pause"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bPrev = compactBtn("Previous", tSize = 10.5f)
+        val bRw = compactBtn("Rewind", tSize = 10.5f)
+        val bPP = compactBtn("Pause", tSize = 11f)
         pPlayBtn = bPP
-        val bFw = Button(activity).apply { text = "Forward 10s"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-        val bNext = Button(activity).apply { text = "Next"; isAllCaps = false; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        val bFw = compactBtn("Forward", tSize = 10.5f)
+        val bNext = compactBtn("Next", tSize = 10.5f)
         trRow.addView(bPrev); trRow.addView(bRw); trRow.addView(bPP); trRow.addView(bFw); trRow.addView(bNext)
         botGroup.addView(sb); botGroup.addView(timeRow); botGroup.addView(trRow)
 
@@ -1343,23 +1350,125 @@ class OnlineStreamManager(
             textSize = 18f
         }
         pAudioCover = cover
-        var onlineControlsHidden = false
-        midBox.setOnClickListener {
-            onlineControlsHidden = !onlineControlsHidden
-            topGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
-            botGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
-        }
         val dbg = TextView(activity).apply {
             text = ""
             setTextColor(Color.YELLOW)
             gravity = Gravity.CENTER
         }
         pDebugTv = dbg
-        midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg)
+
+        var onlineControlsHidden = false
+        val touchOverlay = View(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Playing area. Tap to hide or show controls."
+        }
+        fun toggleControlsVis() {
+            onlineControlsHidden = !onlineControlsHidden
+            topGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
+            botGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
+        }
+        run {
+            var mDownX = 0f
+            var mDownY = 0f
+            var mMoved = false
+            var mTwoFinger = false
+            var m2StartX = 0f
+            var m2StartY = 0f
+            var m2StartPosMs = 0
+            var m2DidSeek = false
+            var m2DidSwipe = false
+            touchOverlay.setOnClickListener { toggleControlsVis() }
+            touchOverlay.setOnTouchListener { v, ev ->
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+                val srOn = am?.isTouchExplorationEnabled == true
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        mDownX = ev.rawX; mDownY = ev.rawY
+                        mMoved = false; mTwoFinger = false; m2DidSeek = false; m2DidSwipe = false
+                        false
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (ev.pointerCount >= 2) {
+                            mTwoFinger = true
+                            m2StartX = (ev.getX(0) + ev.getX(1)) / 2f
+                            m2StartY = (ev.getY(0) + ev.getY(1)) / 2f
+                            m2StartPosMs = currentPosMs
+                            m2DidSeek = false; m2DidSwipe = false
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (mTwoFinger && ev.pointerCount >= 2) {
+                            val cx = (ev.getX(0) + ev.getX(1)) / 2f
+                            val cy = (ev.getY(0) + ev.getY(1)) / 2f
+                            val dx2 = cx - m2StartX
+                            val dy2 = cy - m2StartY
+                            if (abs(dx2) > abs(dy2) && abs(dx2) > 12f * d) {
+                                m2DidSeek = true
+                                val deltaMs = ((dx2 / d) * 180f).toInt()
+                                val target = (m2StartPosMs + deltaMs).coerceIn(0, currentDurMs.coerceAtLeast(m2StartPosMs + deltaMs))
+                                currentPosMs = target
+                                pSeekBar?.progress = target
+                                pStartTv?.text = player.formatTime(target)
+                            } else if (abs(dy2) > 55f * d && !m2DidSwipe && !m2DidSeek) {
+                                m2DidSwipe = true
+                                // Up -> Next, Down -> Previous
+                                if (dy2 < 0) playNext() else playPrev()
+                            }
+                            return@setOnTouchListener true
+                        }
+                        val dx = ev.rawX - mDownX; val dy = ev.rawY - mDownY
+                        if (sqrt(dx * dx + dy * dy) / d > 24f) mMoved = true
+                        false
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (mTwoFinger) {
+                            if (m2DidSeek) {
+                                if (!useWeb) runCatching { mp?.seekTo(currentPosMs) }
+                                else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${currentPosMs / 1000.0};", null)
+                            }
+                            mTwoFinger = false
+                            return@setOnTouchListener true
+                        }
+                        if (mMoved && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            val dx = ev.rawX - mDownX; val dy = ev.rawY - mDownY
+                            if (!srOn && abs(dy) > abs(dx) * 1.3f && abs(dy) > 55f * d) {
+                                // Screen reader OFF: 1-finger UP -> Next, DOWN -> Previous
+                                if (dy < 0) playNext() else playPrev()
+                                return@setOnTouchListener true
+                            }
+                        }
+                        false
+                    }
+                    else -> false
+                }
+            }
+            touchOverlay.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.isScrollable = true
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                }
+                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                    when (action) {
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> { playNext(); return true }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> { playPrev(); return true }
+                    }
+                    return super.performAccessibilityAction(host, action, args)
+                }
+            }
+        }
+        midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg); midBox.addView(touchOverlay)
 
         root.addView(topGroup); root.addView(botGroup); root.addView(midBox)
 
-        val dlg = AlertDialog.Builder(activity).setView(root).create()
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         playerDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnDismissListener {
@@ -1447,6 +1556,7 @@ class OnlineStreamManager(
             var oLastVibPtc = 1.0f
             var oHoldRun: Runnable? = null
 
+            bPP.setOnClickListener { togglePlayPause() }
             bPP.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -1464,12 +1574,12 @@ class OnlineStreamManager(
                             player.safeVibrate(25L)
                         }
                         oHoldRun = hr
-                        handler.postDelayed(hr, 180L)
-                        true
+                        handler.postDelayed(hr, 260L)
+                        false
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val dx = ev.rawX - oDownX; val dy = ev.rawY - oDownY
-                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 16f) {
+                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 18f) {
                             oMoved = true
                             oHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (oHold) {
@@ -1490,8 +1600,9 @@ class OnlineStreamManager(
                                     player.safeVibrate(25L)
                                 }
                             }
+                            return@setOnTouchListener true
                         }
-                        true
+                        false
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         oHoldRun?.let { handler.removeCallbacks(it) }
@@ -1502,8 +1613,7 @@ class OnlineStreamManager(
                             player.safeVibrate(25L)
                             return@setOnTouchListener true
                         }
-                        if (!oMoved && ev.actionMasked == MotionEvent.ACTION_UP) togglePlayPause()
-                        true
+                        false
                     }
                     else -> false
                 }

@@ -652,6 +652,7 @@ class MainActivity : AppCompatActivity() {
         pinnedGridView.layoutParams = pinnedGridView.layoutParams.apply {
             height = (rows * 64 * density).toInt()
         }
+        pinnedGridView.requestLayout()
         pinnedGridView.adapter = object : BaseAdapter() {
             override fun getCount() = activePinnedItems.size
             override fun getItem(p: Int) = activePinnedItems[p]
@@ -1066,29 +1067,30 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
             setPadding(16, 16, 16, 16)
         }
+        val densityTop = resources.displayMetrics.density
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnUp = Button(this).apply { text = "Navigate up"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
+        val btnUp = Button(this).apply { text = "Navigate up"; isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0 }
         val tvT = TextView(this).apply {
             text = "Bookmarks"
             setTextColor(Color.WHITE)
-            textSize = 16f
-            setPadding(8, 0, 8, 0)
+            textSize = 15f
+            isSingleLine = true
+            setPadding((6 * densityTop).toInt(), 0, (4 * densityTop).toInt(), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnSearch = Button(this).apply { text = "Search"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
-        val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
-        top.addView(btnUp); top.addView(tvT); top.addView(btnSearch); top.addView(btnMore)
-        root.addView(top)
-
         val etSearch = EditText(this).apply {
-            hint = "Search bookmarks..."
+            hint = "search"
             isSingleLine = true
+            textSize = 12f
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.GRAY)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setHintTextColor(Color.parseColor("#90A4AE"))
+            contentDescription = "Search bookmarks"
+            setPadding((6 * densityTop).toInt(), (2 * densityTop).toInt(), (6 * densityTop).toInt(), (2 * densityTop).toInt())
+            layoutParams = LinearLayout.LayoutParams((86 * densityTop).toInt(), (36 * densityTop).toInt())
         }
-        root.addView(etSearch)
+        val btnMore = Button(this).apply { text = "More Options"; isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0 }
+        top.addView(btnUp); top.addView(tvT); top.addView(etSearch); top.addView(btnMore)
+        root.addView(top)
 
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(ScrollView(this).apply {
@@ -1096,23 +1098,10 @@ class MainActivity : AppCompatActivity() {
             addView(listBox)
         })
 
-        val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).setView(root).create()
-        dialogs.registerChildDialog(dlg)
-        btnSearch.setOnClickListener {
-            if (etSearch.visibility == View.VISIBLE) {
-                etSearch.setText("")
-                etSearch.visibility = View.GONE
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-                imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
-            } else {
-                etSearch.visibility = View.VISIBLE
-                etSearch.requestFocus()
-                etSearch.post {
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
-                    imm?.showSoftInput(etSearch, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-                }
-            }
+        val dlg = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
+        dialogs.registerChildDialog(dlg)
         var bmSortMode = "newest"
         var bmSearchQ = ""
 
@@ -1185,10 +1174,6 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnUp.setOnClickListener { dlg.dismiss() }
-        btnSearch.setOnClickListener {
-            bmSearchQ = etSearch.text.toString()
-            refresh()
-        }
         etSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {
@@ -1867,6 +1852,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            player.notifySpeechDucking(1400L)
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onPause() {
         super.onPause()
         if (!player.isBackgroundAllowedNow() && player.isPlaying) {
@@ -1959,28 +1951,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun downloadAndInstallUpdate(apkUrl: String, apkName: String) {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val activeConn = java.util.concurrent.atomic.AtomicReference<java.net.HttpURLConnection?>(null)
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 28, 40, 28) }
         val tvProg = TextView(this).apply { text = "Downloading update: 0%"; textSize = 15f; setPadding(0, 0, 0, 12) }
         val pb = android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
         box.addView(tvProg); box.addView(pb)
-        val dlg = AlertDialog.Builder(this).setTitle("Updating App").setView(box).setCancelable(false).create()
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Updating App")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Cancel") { d, _ ->
+                cancelled.set(true)
+                Thread { runCatching { activeConn.get()?.disconnect() } }.start()
+                d.dismiss()
+            }
+            .create()
         dlg.show()
         Thread {
+            val dir = File(cacheDir, "updates").apply { mkdirs() }
+            val outFile = File(dir, apkName)
             runCatching {
-                val dir = File(cacheDir, "updates").apply { mkdirs() }
-                val outFile = File(dir, apkName)
                 val conn = (java.net.URL(apkUrl).openConnection() as java.net.HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 60_000
                     instanceFollowRedirects = true
                 }
+                activeConn.set(conn)
                 val total = conn.contentLengthLong.coerceAtLeast(1L)
                 val buf = ByteArray(65536)
                 var readTotal = 0L
                 var lastPct = -1
                 conn.inputStream.use { ins ->
                     outFile.outputStream().use { outs ->
-                        while (true) {
+                        while (!cancelled.get()) {
                             val n = ins.read(buf)
                             if (n <= 0) break
                             outs.write(buf, 0, n)
@@ -1989,15 +1993,22 @@ class MainActivity : AppCompatActivity() {
                             if (pct != lastPct) {
                                 lastPct = pct
                                 handler.post {
-                                    pb.progress = pct
-                                    tvProg.text = "Downloading update: $pct%"
+                                    if (!cancelled.get() && dlg.isShowing) {
+                                        pb.progress = pct
+                                        tvProg.text = "Downloading update: $pct%"
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                if (cancelled.get()) {
+                    runCatching { outFile.delete() }
+                    return@runCatching
+                }
                 handler.post {
-                    dlg.dismiss()
+                    if (cancelled.get()) return@post
+                    runCatching { dlg.dismiss() }
                     val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
                     val intent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, "application/vnd.android.package-archive")
@@ -2006,7 +2017,8 @@ class MainActivity : AppCompatActivity() {
                     startActivity(intent)
                 }
             }.onFailure {
-                handler.post { dlg.dismiss() }
+                runCatching { outFile.delete() }
+                handler.post { runCatching { dlg.dismiss() } }
             }
         }.start()
     }
