@@ -1342,21 +1342,27 @@ class OnlineStreamManager(
                 addRule(RelativeLayout.ABOVE, botGroup.id)
             }
         }
-        val sv = SurfaceView(activity)
+        val sv = SurfaceView(activity).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
         pSurfaceView = sv
-        val wh = FrameLayout(activity)
+        val wh = FrameLayout(activity).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
         pWebHost = wh
         val cover = TextView(activity).apply {
             text = "Playing"
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            textSize = 18f
+            textSize = 20f
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         pAudioCover = cover
         val dbg = TextView(activity).apply {
             text = ""
             setTextColor(Color.YELLOW)
             gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         pDebugTv = dbg
 
@@ -1365,7 +1371,8 @@ class OnlineStreamManager(
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             isClickable = true
             isFocusable = true
-            contentDescription = "Playing area. Tap to hide or show controls."
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            contentDescription = "Playing"
         }
         fun toggleControlsVis() {
             onlineControlsHidden = !onlineControlsHidden
@@ -1715,7 +1722,29 @@ class OnlineStreamManager(
                 override fun onStopTrackingTouch(s: SeekBar?) {}
             })
         }
-        root.addView(tvS); root.addView(sbS); root.addView(tvP); root.addView(sbP)
+        val presets = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+        fun makePresetRow(cur: Float, onPick: (Float) -> Unit): android.widget.HorizontalScrollView {
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            for (v in presets) {
+                val lbl = if (v == 1.0f) "1.0x" else String.format(Locale.US, "%sx", if (v % 1f == 0f) v.toInt().toString() else v.toString().trimEnd('0'))
+                row.addView(Button(activity).apply {
+                    text = if (abs(cur - v) < 0.01f) "✓ $lbl" else lbl
+                    isAllCaps = false; textSize = 11f; minWidth = 0; minimumWidth = 0
+                    setOnClickListener { onPick(v) }
+                })
+            }
+            return android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(row) }
+        }
+        root.addView(tvS); root.addView(sbS)
+        root.addView(makePresetRow(curSpeed) { v ->
+            curSpeed = v; sbS.progress = ((v - 0.25f) * 100f).toInt().coerceIn(0, 275)
+            tvS.text = String.format(Locale.US, "Speed: %.2fx", curSpeed); applySpeedPitch()
+        })
+        root.addView(tvP); root.addView(sbP)
+        root.addView(makePresetRow(curPitch) { v ->
+            curPitch = v; sbP.progress = ((v - 0.25f) * 100f).toInt().coerceIn(0, 275)
+            tvP.text = String.format(Locale.US, "Pitch: %.2fx", curPitch); applySpeedPitch()
+        })
         val dlg = AlertDialog.Builder(activity).setTitle("Speed & Pitch").setView(root)
             .setPositiveButton("Close", null)
             .setNegativeButton("Reset") { _, _ -> curSpeed = 1f; curPitch = 1f; applySpeedPitch() }

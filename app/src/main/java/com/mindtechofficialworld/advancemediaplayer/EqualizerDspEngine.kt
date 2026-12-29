@@ -521,9 +521,9 @@ class EqualizerDspEngine(
         val fbSlider = (state.custom["feedback"] ?: 50f).coerceIn(0f, 100f)
         val tuneSlider = (state.custom["tune"] ?: 50f).coerceIn(0f, 100f)
 
-        val revScale = revSlider / 50f
-        val roomScale = roomSlider / 50f
-        val echoScale = echoSlider / 50f
+        val revScale = (revSlider / 50f) * 1.25f
+        val roomScale = (roomSlider / 50f) * 1.15f
+        val echoScale = (echoSlider / 50f) * 1.15f
         val delayScale = (delaySlider / 50f).coerceIn(0.2f, 2.0f)
         val fbScale = fbSlider / 50f
         val tuneScale = tuneSlider / 50f
@@ -1351,11 +1351,12 @@ class EqualizerDspEngine(
                                     tv.text = "$label: $v"
                                     if (fromUser) {
                                         state.custom[key] = v.toFloat()
-                                        persistNow()
                                     }
                                 }
                                 override fun onStartTrackingTouch(s: SeekBar?) {}
-                                override fun onStopTrackingTouch(s: SeekBar?) {}
+                                override fun onStopTrackingTouch(s: SeekBar?) {
+                                    persistNow()
+                                }
                             })
                         }
                         contentBox.addView(tv)
@@ -1376,11 +1377,12 @@ class EqualizerDspEngine(
                                     if (fromUser) {
                                         state.bands[i] = v
                                         state.eqPreset = "Custom"
-                                        persistNow()
                                     }
                                 }
                                 override fun onStartTrackingTouch(s: SeekBar?) {}
-                                override fun onStopTrackingTouch(s: SeekBar?) {}
+                                override fun onStopTrackingTouch(s: SeekBar?) {
+                                    persistNow()
+                                }
                             })
                         }
                         contentBox.addView(bTv)

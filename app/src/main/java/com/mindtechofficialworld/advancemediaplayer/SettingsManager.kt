@@ -638,8 +638,8 @@ class SettingsManager(
             ptc = v; sbPtc.progress = ((v - 0.25f) * 100f).toInt().coerceIn(0, 275)
             tvPtc.text = String.format(Locale.US, "Pitch: %.2fx", ptc)
         }
-        root.addView(tvSpd); root.addView(spdPresets); root.addView(sbSpd)
-        root.addView(tvPtc); root.addView(ptcPresets); root.addView(sbPtc)
+        root.addView(tvSpd); root.addView(sbSpd); root.addView(spdPresets)
+        root.addView(tvPtc); root.addView(sbPtc); root.addView(ptcPresets)
 
         val dlg = createTrackedDialog()
             .setTitle("Default Speed & Pitch")

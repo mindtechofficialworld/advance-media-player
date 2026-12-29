@@ -1371,7 +1371,7 @@ class AiAssistantManager(
         }
         modelTopBtn = btnModelTop
         val btnTopRight = Button(activity).apply {
-            text = if (mode == "home") (if (chatMessages.isNotEmpty()) "More Options" else "Settings") else "Help"
+            text = if (mode == "home") (if (chatMessages.isNotEmpty()) "More" else "Settings") else "Help"
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
@@ -1608,7 +1608,7 @@ class AiAssistantManager(
         disclaimerTv?.visibility = if (hasMsgs) View.VISIBLE else View.GONE
         newChatBtn?.visibility = if (currentAiMode == "home" && hasMsgs) View.VISIBLE else View.GONE
         quickPromptRow?.visibility = if (hasMsgs) View.GONE else View.VISIBLE
-        if (currentAiMode == "home") topRightBtn?.text = if (hasMsgs) "More Options" else "Settings"
+        if (currentAiMode == "home") topRightBtn?.text = if (hasMsgs) "More" else "Settings"
 
         if (!hasMsgs) {
             if (currentAiMode == "home") {
@@ -1669,7 +1669,7 @@ class AiAssistantManager(
                     })
                 }
                 if (msg.text.isNotEmpty()) {
-                    val codeRegex = Regex("```(?:[a-zA-Z0-9_+-]*\\n)?([\\s\\S]*?)```")
+                    val codeRegex = Regex("```([a-zA-Z0-9_+-]*)\\n?([\\s\\S]*?)```")
                     var lastEnd = 0
                     fun addParagraphViews(textBlock: String) {
                         val paras = textBlock.split(Regex("\\n\\s*\\n")).map { it.trim() }.filter { it.isNotEmpty() }
@@ -1688,22 +1688,59 @@ class AiAssistantManager(
                         if (before.isNotEmpty()) {
                             addParagraphViews(before)
                         }
-                        val codeTxt = m.groupValues[1].trim()
+                        val langRaw = m.groupValues[1].trim().ifEmpty { "CODE" }
+                        val langUpper = langRaw.uppercase(Locale.US)
+                        val langLower = langRaw.lowercase(Locale.US)
+                        val codeTxt = m.groupValues[2].trim()
+                        val previewLines = codeTxt.lines().take(3).joinToString("\n")
                         val codeBox = LinearLayout(activity).apply {
                             orientation = LinearLayout.VERTICAL
                             setBackgroundColor(Color.parseColor("#111318"))
                             setPadding(12, 10, 12, 10)
                             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, 6, 0, 6) }
                         }
-                        codeBox.addView(TextView(activity).apply {
-                            text = codeTxt; setTextColor(Color.parseColor("#A5D6A7")); textSize = 13f
-                            typeface = android.graphics.Typeface.MONOSPACE; isFocusable = true
-                        })
                         codeBox.addView(Button(activity).apply {
-                            text = "Copy Code"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            text = "COPY $langUpper"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
                             setOnClickListener {
                                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("code", codeTxt))
+                                cm?.setPrimaryClip(ClipData.newPlainText(langLower, codeTxt))
+                            }
+                        })
+                        codeBox.addView(TextView(activity).apply {
+                            text = "$langLower - tap to open full text\n$previewLines"
+                            setTextColor(Color.parseColor("#A5D6A7"))
+                            textSize = 13f
+                            typeface = android.graphics.Typeface.MONOSPACE
+                            isFocusable = true
+                            setPadding(4, 8, 4, 4)
+                            setOnClickListener {
+                                val fullRoot = LinearLayout(activity).apply {
+                                    orientation = LinearLayout.VERTICAL
+                                    setBackgroundColor(Color.parseColor("#111318"))
+                                    setPadding(20, 20, 20, 20)
+                                }
+                                val fTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                                val fullDlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+                                fTop.addView(Button(activity).apply { text = "Close"; isAllCaps = false; setOnClickListener { fullDlg.dismiss() } })
+                                fTop.addView(TextView(activity).apply { text = langUpper; setTextColor(Color.WHITE); textSize = 16f; setPadding(12, 0, 12, 0); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
+                                fTop.addView(Button(activity).apply {
+                                    text = "COPY $langUpper"; isAllCaps = false
+                                    setOnClickListener {
+                                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText(langLower, codeTxt))
+                                    }
+                                })
+                                fullRoot.addView(fTop)
+                                fullRoot.addView(ScrollView(activity).apply {
+                                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                                    addView(TextView(activity).apply {
+                                        text = codeTxt; setTextColor(Color.parseColor("#A5D6A7")); textSize = 13f
+                                        typeface = android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(4, 12, 4, 12)
+                                    })
+                                })
+                                fullDlg.setContentView(fullRoot, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                                dialogs.registerChildDialog(fullDlg)
+                                fullDlg.show()
                             }
                         })
                         card.addView(codeBox)
@@ -1714,24 +1751,29 @@ class AiAssistantManager(
                         addParagraphViews(tail)
                     }
 
-                    val acts = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 0) }
-                    acts.addView(Button(activity).apply {
-                        text = "Copy"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                    val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 2) }
+                    row1.addView(Button(activity).apply {
+                        text = "Copy Message"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         setOnClickListener {
                             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
                         }
                     })
-                    acts.addView(Button(activity).apply {
-                        text = "Good Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                    row1.addView(Button(activity).apply {
+                        text = "Good Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         setOnClickListener { text = "Good ✓" }
                     })
-                    acts.addView(Button(activity).apply {
-                        text = "Bad Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                    row1.addView(Button(activity).apply {
+                        text = "Bad Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         setOnClickListener { text = "Bad ✓" }
                     })
-                    acts.addView(Button(activity).apply {
+                    val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 2, 0, 4) }
+                    row2.addView(Button(activity).apply {
                         text = "Share Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         setOnClickListener {
                             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
@@ -1740,8 +1782,9 @@ class AiAssistantManager(
                             activity.startActivity(Intent.createChooser(sendIntent, "Share Response"))
                         }
                     })
-                    acts.addView(Button(activity).apply {
+                    row2.addView(Button(activity).apply {
                         text = "Play"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         setOnClickListener {
                             if (text == "Pause") {
                                 stopSpeaking()
@@ -1752,11 +1795,8 @@ class AiAssistantManager(
                             }
                         }
                     })
-                    val actsScroll = android.widget.HorizontalScrollView(activity).apply {
-                        isHorizontalScrollBarEnabled = false
-                        addView(acts)
-                    }
-                    card.addView(actsScroll)
+                    card.addView(row1)
+                    card.addView(row2)
                 }
             }
             box.addView(card)
@@ -1803,8 +1843,17 @@ class AiAssistantManager(
         refreshAttachmentPreview()
 
         val waitIdx = chatMessages.size
-        val firstActiveProv = providers.firstOrNull { getActiveApiKey(it.id).isNotEmpty() }?.name ?: "AI"
-        chatMessages.add(AiChatMessage("assistant", "", "Processing $firstActiveProv (Waiting...)"))
+        val firstActiveProvObj = providers.firstOrNull { getActiveApiKey(it.id).isNotEmpty() }
+        val activeSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
+        val activeModelLbl = if (activeSel != "AUTO" && activeSel.contains("|")) {
+            activeSel.substringAfter("|")
+        } else {
+            firstActiveProvObj?.let { sp.getString("pref_${it.id}", null) ?: getAvailableModelsForProvider(it).firstOrNull() } ?: "Auto"
+        }
+        val activeProvName = if (activeSel != "AUTO" && activeSel.contains("|")) {
+            providers.firstOrNull { it.id == activeSel.substringBefore("|") }?.name ?: firstActiveProvObj?.name ?: "AI"
+        } else firstActiveProvObj?.name ?: "AI"
+        chatMessages.add(AiChatMessage("assistant", "", "Processing $activeProvName ($activeModelLbl)..."))
         renderChat()
 
         var frameBmp: Bitmap? = null
@@ -1959,6 +2008,7 @@ class AiAssistantManager(
             text = "Attach Selected Files"
             isAllCaps = false
             setOnClickListener {
+                if (player.isPlaying) player.stopPauseButtonClicked(true)
                 refreshAttachmentPreview()
                 sendBtn?.visibility = if (pendingAttachments.isNotEmpty() || !inputEt?.text.isNullOrBlank()) View.VISIBLE else View.GONE
                 dlg.dismiss()

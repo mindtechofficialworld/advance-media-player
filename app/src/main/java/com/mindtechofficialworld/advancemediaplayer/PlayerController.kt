@@ -1700,7 +1700,10 @@ class PlayerController(
                                 }
                                 if (slideMode == "unlimited") {
                                     val deltaMs = ((dx / density) * 140f).toInt()
-                                    seekToPosition(scrubStartPos + deltaMs)
+                                    val previewPos = (scrubStartPos + deltaMs).coerceIn(0, totalDuration.coerceAtLeast(scrubStartPos + deltaMs))
+                                    currentPosition = previewPos
+                                    idProgress?.progress = previewPos
+                                    idStartTime?.text = formatTime(previewPos)
                                 }
                             }
                         } else if (holdActive) {
@@ -1743,7 +1746,11 @@ class PlayerController(
                             val slideMode = config.getSlideSeekMode()
                             if (slideMode == "rewind_forward") {
                                 if (ev.x - downX > 0) fastForward10Seconds() else rewind10Seconds()
+                            } else if (slideMode == "unlimited") {
+                                val deltaMs = (((ev.x - downX) / density) * 140f).toInt()
+                                seekToPosition(scrubStartPos + deltaMs)
                             }
+                            scrubActive = false
                             return@setOnTouchListener true
                         }
                         val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -1779,28 +1786,8 @@ class PlayerController(
                 }
             }
 
-            // Accessibility (TalkBack / Jieshuo) Scroll Up/Down for Next/Previous
             playingArea.isFocusable = true
-            playingArea.accessibilityDelegate = object : View.AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.isScrollable = true
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
-                }
-
-                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
-                    when (action) {
-                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> {
-                            playNextTrack(); return true
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> {
-                            playPreviousTrack(); return true
-                        }
-                    }
-                    return super.performAccessibilityAction(host, action, args)
-                }
-            }
+            playingArea.setOnClickListener { setPlayerControlsHidden(!controlsHidden) }
         }
 
         // Accessibility (TalkBack / Jieshuo) SeekBar swipe up/down & volume scrubbing
@@ -2032,26 +2019,26 @@ class PlayerController(
     fun detectContinuousCompoundGesture(ev: MotionEvent): Boolean {
         if (!config.isGestureControlsEnabled()) return false
         val density = activity.resources.displayMetrics.density
-        val minLegPx = 38f * density
+        val minLegPx = 32f * density
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                traceStartX = ev.x
-                traceStartY = ev.y
+                traceStartX = ev.rawX
+                traceStartY = ev.rawY
                 traceMaxLeg1X = 0f
                 traceMaxLeg1Y = 0f
                 traceLastTimeMs = System.currentTimeMillis()
             }
             MotionEvent.ACTION_MOVE -> {
-                val dx = ev.x - traceStartX
-                val dy = ev.y - traceStartY
+                val dx = ev.rawX - traceStartX
+                val dy = ev.rawY - traceStartY
                 if (abs(dx) > abs(traceMaxLeg1X)) traceMaxLeg1X = dx
                 if (abs(dy) > abs(traceMaxLeg1Y)) traceMaxLeg1Y = dy
             }
             MotionEvent.ACTION_UP -> {
                 val dt = System.currentTimeMillis() - traceLastTimeMs
-                if (dt > 1100L) return false
-                val endDx = ev.x - traceStartX
-                val endDy = ev.y - traceStartY
+                if (dt > 1200L) return false
+                val endDx = ev.rawX - traceStartX
+                val endDy = ev.rawY - traceStartY
                 val key: String? = when {
                     traceMaxLeg1Y < -minLegPx && endDy > traceMaxLeg1Y + minLegPx -> "swipe_up_down"
                     traceMaxLeg1Y > minLegPx && endDy < traceMaxLeg1Y - minLegPx -> "swipe_down_up"

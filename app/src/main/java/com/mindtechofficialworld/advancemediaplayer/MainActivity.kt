@@ -1859,6 +1859,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        player.detectContinuousCompoundGesture(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onPause() {
         super.onPause()
         if (!player.isBackgroundAllowedNow() && player.isPlaying) {
