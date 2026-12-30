@@ -45,6 +45,13 @@ jobs:
           APK_NAME="AdvanceMediaPlayer-v1.0.${{ github.run_number }}-signed.apk"
           cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
           rm -f "${{ github.workspace }}/release.keystore"
+          BUILD_TOOLS="$(ls -d ${ANDROID_HOME}/build-tools/* | sort -V | tail -n 1)"
+          echo "Using build-tools: ${BUILD_TOOLS}"
+          "${BUILD_TOOLS}/zipalign" -c 4 "dist/${APK_NAME}"
+          "${BUILD_TOOLS}/apksigner" verify --verbose --print-certs "dist/${APK_NAME}"
+          "${BUILD_TOOLS}/aapt2" dump badging "dist/${APK_NAME}" | head -n 10
+          ls -lh "dist/${APK_NAME}"
+          sha256sum "dist/${APK_NAME}"
           echo "APK_NAME=${APK_NAME}" >> "$GITHUB_ENV"
 
       - name: Upload Signed APK Artifact
