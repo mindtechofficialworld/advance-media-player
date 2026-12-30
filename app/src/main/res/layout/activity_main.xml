@@ -72,7 +72,7 @@
             android:paddingRight="5dp"
             android:paddingBottom="1dp"
             android:singleLine="true"
-            android:text="Sort"
+            android:text="Sort By"
             android:textAllCaps="false"
             android:textSize="10sp" />
 
@@ -401,7 +401,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="More"
+            android:text="More Options"
             android:textAllCaps="false" />
     </LinearLayout>
 

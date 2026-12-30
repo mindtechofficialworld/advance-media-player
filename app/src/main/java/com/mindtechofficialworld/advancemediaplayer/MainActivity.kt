@@ -319,7 +319,7 @@ class MainActivity : AppCompatActivity() {
         aiAssistant = AiAssistantManager(this, config, player, dsp, dialogs, onlineStream)
 
         // Wire cross-module callbacks
-        player.onSpeak = { msg -> aiAssistant.speak(msg, "cmd") }
+        player.onSpeak = { /* Non-AI toggles/notifications stay silent; system screen reader handles them */ }
         player.onUpdateFavoriteUI = { updateFavoriteButtonUI() }
         player.onRegisterChildDialog = { dialogs.registerChildDialog(it) }
         player.isAnyChildDialogShowing = { dialogs.isAnyChildDialogShowing() }
@@ -1860,7 +1860,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        player.detectContinuousCompoundGesture(ev)
+        if (player.detectContinuousCompoundGesture(ev)) {
+            val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+            super.dispatchTouchEvent(cancel)
+            cancel.recycle()
+            return true
+        }
         return super.dispatchTouchEvent(ev)
     }
 
@@ -1883,7 +1888,7 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         if (player.isDedicatedPlayerVisible() && player.isCurrentTrackVideo) {
-            if (newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE) {
+            if (newConfig.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE && config.getAutoHideControlsSec() != 0) {
                 player.setPlayerControlsHidden(true)
             } else if (newConfig.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT) {
                 player.setPlayerControlsHidden(false)

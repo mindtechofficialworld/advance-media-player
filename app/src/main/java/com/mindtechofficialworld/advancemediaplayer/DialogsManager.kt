@@ -10,6 +10,7 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.provider.MediaStore
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
@@ -399,10 +400,24 @@ class DialogsManager(
             val target = getUniqueDestFile(destDir, src.name)
             var ok = false
             if (isMove) {
-                ok = src.renameTo(target)
+                if (src.absolutePath == target.absolutePath) continue
+                ok = src.renameTo(target) && !src.exists() && target.exists()
                 if (!ok) {
-                    ok = if (isFolder) copyRecursive(src, destDir) else copySingleFileBuffered(src, target)
-                    if (ok) deleteDirectoryRecursive(src)
+                    val copied = if (isFolder) copyRecursive(src, destDir) else (copySingleFileBuffered(src, target) && target.exists() && target.length() == src.length())
+                    if (copied) {
+                        var deleted = deleteDirectoryRecursive(src)
+                        if (src.exists() && !isFolder) {
+                            runCatching {
+                                activity.contentResolver.delete(
+                                    MediaStore.Files.getContentUri("external"),
+                                    "${MediaStore.MediaColumns.DATA}=?",
+                                    arrayOf(srcPath)
+                                )
+                            }
+                            deleted = src.delete() || !src.exists()
+                        }
+                        ok = deleted && !src.exists()
+                    }
                 }
                 if (ok) {
                     config.updatePathAcrossStorage(srcPath, target.absolutePath, isFolder)
@@ -522,7 +537,6 @@ class DialogsManager(
                     sortMode = opts[which].second
                     refresh()
                 }
-                .setNegativeButton("Cancel", null)
                 .create()
             registerChildDialog(sDlg)
             sDlg.show()
@@ -705,7 +719,6 @@ class DialogsManager(
                     else -> applyFileSorting?.invoke(mode)
                 }
             }
-            .setNegativeButton("Cancel", null)
             .create()
         registerChildDialog(dlg)
         dlg.show()

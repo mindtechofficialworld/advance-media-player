@@ -1371,12 +1371,15 @@ class AiAssistantManager(
         }
         modelTopBtn = btnModelTop
         val btnTopRight = Button(activity).apply {
-            text = if (mode == "home") (if (chatMessages.isNotEmpty()) "More" else "Settings") else "Help"
+            text = if (mode == "home") (if (chatMessages.isNotEmpty()) "More Options" else "Settings") else "Help"
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
+            textSize = 11f
+            setPadding(12, 8, 12, 8)
         }
         topRightBtn = btnTopRight
+        if (mode == "home" && chatMessages.isNotEmpty()) tvTitle.visibility = View.GONE
         topBar.addView(btnBack)
         topBar.addView(tvTitle)
         if (mode == "home") {
@@ -1439,57 +1442,97 @@ class AiAssistantManager(
         attachPreviewRow = previewRow
         root.addView(previewRow)
 
-        val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val padH = (5 * density).toInt()
+        val padV = (7 * density).toInt()
+        val btnMargin = (2 * density).toInt()
+        val botBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (4 * density).toInt(), 0, 0)
+        }
         val btnLeftAction = Button(activity).apply {
             text = if (mode == "home") "Add Attachment" else "Model"
             isAllCaps = false
-            textSize = 11f
+            textSize = 9.5f
+            maxLines = 2
             minWidth = 0
             minimumWidth = 0
-            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            minHeight = (38 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, 0, btnMargin, 0)
+            }
         }
         val etInput = EditText(activity).apply {
             hint = "Ask me anything"
-            maxLines = 4
-            minWidth = (110 * density).toInt()
+            textSize = 13f
+            maxLines = 3
+            minWidth = (72 * density).toInt()
             setTextColor(Color.WHITE)
             setHintTextColor(Color.LTGRAY)
-            setPadding((10 * density).toInt(), (8 * density).toInt(), (10 * density).toInt(), (8 * density).toInt())
+            setPadding((6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt())
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         inputEt = etInput
         val btnMic = Button(activity).apply {
             text = "Voice Dictation"
             isAllCaps = false
-            textSize = 11f
+            textSize = 9.5f
+            maxLines = 2
             minWidth = 0
             minimumWidth = 0
-            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            minHeight = (38 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(btnMargin, 0, 0, 0)
+            }
         }
         val btnSend = Button(activity).apply {
             text = "Send"
             isAllCaps = false
+            textSize = 9.5f
             minWidth = 0
             minimumWidth = 0
+            minHeight = (38 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(btnMargin, 0, 0, 0)
+            }
         }
         sendBtn = btnSend
         val btnStop = Button(activity).apply {
             text = "Stop"
             isAllCaps = false
+            textSize = 9.5f
             minWidth = 0
             minimumWidth = 0
+            minHeight = (38 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(btnMargin, 0, 0, 0)
+            }
         }
         stopBtn = btnStop
         val btnLive = Button(activity).apply {
             text = "Live Mode"
             isAllCaps = false
-            textSize = 11f
+            textSize = 9.5f
+            maxLines = 2
             minWidth = 0
             minimumWidth = 0
-            setPadding((8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt(), (8 * density).toInt())
+            minHeight = (38 * density).toInt()
+            minimumHeight = (38 * density).toInt()
+            setPadding(padH, padV, padH, padV)
             visibility = if (mode == "home") View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(btnMargin, 0, 0, 0)
+            }
         }
 
         val tvDisc = TextView(activity).apply {
@@ -1503,20 +1546,12 @@ class AiAssistantManager(
         disclaimerTv = tvDisc
         root.addView(tvDisc)
 
-        botBar.orientation = LinearLayout.VERTICAL
-        val inputRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val actionRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        inputRow.addView(etInput)
-        inputRow.addView(btnSend)
-        inputRow.addView(btnStop)
-        btnLeftAction.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        btnMic.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        btnLive.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        actionRow.addView(btnLeftAction)
-        actionRow.addView(btnMic)
-        if (mode == "home") actionRow.addView(btnLive)
-        botBar.addView(inputRow)
-        botBar.addView(actionRow)
+        botBar.addView(btnLeftAction)
+        botBar.addView(etInput)
+        botBar.addView(btnSend)
+        botBar.addView(btnStop)
+        botBar.addView(btnMic)
+        if (mode == "home") botBar.addView(btnLive)
         root.addView(botBar)
 
         val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
@@ -1570,7 +1605,7 @@ class AiAssistantManager(
             if (mode == "home") {
                 if (chatMessages.isNotEmpty()) {
                     val opts = arrayOf("Share Chat", "Settings", "Help")
-                    AlertDialog.Builder(activity).setTitle("More options").setItems(opts) { _, w ->
+                    AlertDialog.Builder(activity).setTitle("More Options").setItems(opts) { _, w ->
                         when (w) {
                             0 -> shareChatAsTxt()
                             1 -> openAiSettingsDialog()
@@ -1595,6 +1630,8 @@ class AiAssistantManager(
         renderChat()
         dlg.show()
         dlg.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
             setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.BLACK))
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
@@ -1607,8 +1644,9 @@ class AiAssistantManager(
         val hasMsgs = chatMessages.isNotEmpty()
         disclaimerTv?.visibility = if (hasMsgs) View.VISIBLE else View.GONE
         newChatBtn?.visibility = if (currentAiMode == "home" && hasMsgs) View.VISIBLE else View.GONE
+        titleTopTv?.visibility = if (currentAiMode == "home" && hasMsgs) View.GONE else View.VISIBLE
         quickPromptRow?.visibility = if (hasMsgs) View.GONE else View.VISIBLE
-        if (currentAiMode == "home") topRightBtn?.text = if (hasMsgs) "More" else "Settings"
+        if (currentAiMode == "home") topRightBtn?.text = if (hasMsgs) "More Options" else "Settings"
 
         if (!hasMsgs) {
             if (currentAiMode == "home") {

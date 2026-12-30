@@ -136,6 +136,8 @@ class EqualizerDspEngine(
     @Volatile
     var enginePaused = false
         private set
+    @Volatile
+    private var livePlan: ReverbPlan? = null
 
     // Auto Pan
     private var autoPanEnabled = false
@@ -521,32 +523,32 @@ class EqualizerDspEngine(
         val fbSlider = (state.custom["feedback"] ?: 50f).coerceIn(0f, 100f)
         val tuneSlider = (state.custom["tune"] ?: 50f).coerceIn(0f, 100f)
 
-        val revScale = (revSlider / 50f) * 1.25f
-        val roomScale = (roomSlider / 50f) * 1.15f
-        val echoScale = (echoSlider / 50f) * 1.15f
+        val revScale = (revSlider / 50f).coerceIn(0f, 1.8f)
+        val roomScale = (roomSlider / 50f).coerceIn(0.2f, 1.5f)
+        val echoScale = (echoSlider / 50f).coerceIn(0f, 1.5f)
         val delayScale = (delaySlider / 50f).coerceIn(0.2f, 2.0f)
-        val fbScale = fbSlider / 50f
-        val tuneScale = tuneSlider / 50f
+        val fbScale = (fbSlider / 50f).coerceIn(0f, 1.2f)
+        val tuneScale = (tuneSlider / 50f).coerceIn(0f, 1.5f)
 
-        var wet = if (revSlider > 50f) (revSlider - 50f) / 60f else 0f
-        var room = (roomSlider / 100f).coerceIn(0.05f, 1f)
-        var damp = 0.35f
+        var wet = if (revSlider > 50f) (revSlider - 50f) / 70f else 0f
+        var room = (roomSlider / 100f).coerceIn(0.05f, 0.92f)
+        var damp = 0.42f
         var predelay = 12
-        var echoWet = if (echoSlider > 50f) (echoSlider - 50f) / 60f else 0f
+        var echoWet = if (echoSlider > 50f) (echoSlider - 50f) / 70f else 0f
         var echoDelay = ((delaySlider * 4f).toInt()).coerceIn(40, 600)
-        var echoFb = if (fbSlider > 50f) ((fbSlider - 50f) / 100f).coerceIn(0f, 0.85f) else 0f
-        var cho = if (tuneSlider > 50f) (tuneSlider - 50f) / 60f else 0f
+        var echoFb = if (fbSlider > 50f) ((fbSlider - 50f) / 110f).coerceIn(0f, 0.72f) else 0f
+        var cho = if (tuneSlider > 50f) (tuneSlider - 50f) / 70f else 0f
         var cmp = 0f
         var exc = 0f
 
         val vp = voicePresets.firstOrNull { it.id == state.voiceId }
         vp?.rvp?.let { rvpPlans[it] }?.let { p ->
             wet = max(wet, p.wet * revScale)
-            room = max(room, (p.room * roomScale).coerceIn(0.05f, 1f))
+            room = max(room, (p.room * roomScale).coerceIn(0.05f, 0.92f))
             damp = p.damp; predelay = p.predelayMs
             echoWet = max(echoWet, p.echoWet * echoScale)
             echoDelay = max(echoDelay, (p.echoDelayMs * delayScale).toInt().coerceIn(40, 800))
-            echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.88f))
+            echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.72f))
             cho = max(cho, p.cho * tuneScale)
             cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
         }
@@ -554,18 +556,18 @@ class EqualizerDspEngine(
             val fx = audioEffects.firstOrNull { it.id == id } ?: continue
             fx.rvp?.let { rvpPlans[it] }?.let { p ->
                 wet = max(wet, p.wet * revScale)
-                room = max(room, (p.room * roomScale).coerceIn(0.05f, 1f))
+                room = max(room, (p.room * roomScale).coerceIn(0.05f, 0.92f))
                 damp = p.damp; predelay = p.predelayMs
                 echoWet = max(echoWet, p.echoWet * echoScale)
                 echoDelay = max(echoDelay, (p.echoDelayMs * delayScale).toInt().coerceIn(40, 800))
-                echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.88f))
+                echoFb = max(echoFb, (p.echoFb * fbScale).coerceIn(0f, 0.72f))
                 cho = max(cho, p.cho * tuneScale)
                 cmp = max(cmp, p.cmp); exc = max(exc, p.exc)
             }
         }
         if (wet <= 0.01f && echoWet <= 0.01f && cho <= 0.01f && cmp <= 0.01f && exc <= 0.01f) return null
         if (echoWet > 0.01f && echoDelay < 40) echoDelay = 200
-        return ReverbPlan(wet.coerceIn(0f, 1.5f), room.coerceIn(0.05f, 1f), damp, predelay, echoWet.coerceIn(0f, 1.3f), echoDelay, echoFb.coerceIn(0f, 0.88f), cho.coerceIn(0f, 1.2f), cmp, exc)
+        return ReverbPlan(wet.coerceIn(0f, 1.1f), room.coerceIn(0.05f, 0.92f), damp, predelay, echoWet.coerceIn(0f, 0.95f), echoDelay, echoFb.coerceIn(0f, 0.72f), cho.coerceIn(0f, 0.9f), cmp, exc)
     }
 
     // --- Background Ambient WAV Generator & Players ---
@@ -715,11 +717,15 @@ class EqualizerDspEngine(
     // --- Hybrid PCM DSP Engine (AudioTrack + Schroeder Reverb/Echo/Chorus/Compressor/Exciter) ---
     fun syncEngineState(filePath: String?, startPosMs: Long, isMainPlaying: Boolean) {
         val plan = computeReverbPlan()
+        livePlan = plan
         if (plan == null || filePath.isNullOrEmpty() || onlineSessionId != 0) {
             if (isEngineMode) toMediaPlayer()
             return
         }
         if (!isMainPlaying) return
+        if (isEngineMode && engineTrack != null && engineGenThread?.isAlive == true) {
+            return
+        }
         startEnginePlayback(filePath, startPosMs, plan)
     }
 
@@ -736,6 +742,7 @@ class EqualizerDspEngine(
     fun seekEngine(posMs: Long) {
         val path = getCurrentFilePath() ?: return
         val plan = computeReverbPlan() ?: return
+        livePlan = plan
         if (isEngineMode) {
             startEnginePlayback(path, posMs, plan)
         }
@@ -757,6 +764,7 @@ class EqualizerDspEngine(
         engineGenId++
         isEngineMode = false
         enginePaused = false
+        livePlan = null
         runCatching { engineTrack?.pause(); engineTrack?.flush(); engineTrack?.release() }
         engineTrack = null
         engineGenThread = null
@@ -765,6 +773,7 @@ class EqualizerDspEngine(
     private fun startEnginePlayback(filePath: String, startPosMs: Long, plan: ReverbPlan) {
         stopEngineInternal()
         engineCancelled = false
+        livePlan = plan
         val myGen = ++engineGenId
         isEngineMode = true
         enginePosMs = startPosMs
@@ -814,11 +823,11 @@ class EqualizerDspEngine(
                 codec.configure(format, null, null, 0)
                 codec.start()
 
-                val minBuf = AudioTrack.getMinBufferSize(
+                val minBuf = (AudioTrack.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
-                ).coerceAtLeast(16384)
+                ) * 4).coerceAtLeast(32768)
                 track = AudioTrack(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -861,9 +870,9 @@ class EqualizerDspEngine(
                 val apIdxL = IntArray(2)
                 val apIdxR = IntArray(2)
 
-                val echoMaxSamples = max(1, (sampleRate * (plan.echoDelayMs / 1000f)).toInt())
-                val echoBufL = FloatArray(echoMaxSamples)
-                val echoBufR = FloatArray(echoMaxSamples)
+                val echoBufCap = max(1, (sampleRate * 0.9f).toInt())
+                val echoBufL = FloatArray(echoBufCap)
+                val echoBufR = FloatArray(echoBufCap)
                 var echoIdx = 0
 
                 val choMax = max(1, (sampleRate * 0.04f).toInt())
@@ -922,93 +931,101 @@ class EqualizerDspEngine(
                             val outBytes = ByteArray(nFrames * 4)
                             val outSb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
-                            val fbGain = 0.7f + plan.room * 0.25f
-                            val damp1 = plan.damp * 0.5f
+                            val curPlan = livePlan ?: plan
+                            val fbGain = (0.68f + curPlan.room * 0.22f).coerceIn(0f, 0.90f)
+                            val damp1 = (curPlan.damp * 0.5f).coerceIn(0.05f, 0.65f)
                             val damp2 = 1f - damp1
+                            val curEchoLen = (sampleRate * (curPlan.echoDelayMs / 1000f)).toInt().coerceIn(1, echoBufCap)
 
                             for (f in 0 until nFrames) {
                                 var l = shortBuf.get(f * channels) / 32768f
                                 var r = if (channels > 1) shortBuf.get(f * channels + 1) / 32768f else l
 
-                                if (plan.cmp > 0.01f) {
+                                if (curPlan.cmp > 0.01f) {
                                     val pk = max(abs(l), abs(r))
                                     env = if (pk > env) env * 0.9f + pk * 0.1f else env * 0.9995f
                                     if (env > 0.3f) {
-                                        val ratio = 1f + plan.cmp * 3f
-                                        val g = (0.3f + (env - 0.3f) / ratio) / env * (1f + plan.cmp * 0.3f)
+                                        val ratio = 1f + curPlan.cmp * 3f
+                                        val g = (0.3f + (env - 0.3f) / ratio) / env * (1f + curPlan.cmp * 0.25f)
                                         l *= g; r *= g
                                     }
                                 }
-                                if (plan.exc > 0.01f) {
+                                if (curPlan.exc > 0.01f) {
                                     val hl = l - prevL; prevL = l
                                     val hr = r - prevR; prevR = r
-                                    l += hl * plan.exc * 0.45f
-                                    r += hr * plan.exc * 0.45f
+                                    l += hl * curPlan.exc * 0.35f
+                                    r += hr * curPlan.exc * 0.35f
                                 }
-                                if (plan.cho > 0.01f) {
+                                if (curPlan.cho > 0.01f) {
                                     choBufL[choIdx] = l; choBufR[choIdx] = r
                                     choPhase += 2.0 * PI * 0.45 / sampleRate
                                     val dL = ((0.017 + 0.003 * sin(choPhase)) * sampleRate).toInt().coerceIn(1, choMax - 1)
                                     val dR = ((0.017 + 0.003 * cos(choPhase)) * sampleRate).toInt().coerceIn(1, choMax - 1)
                                     val pL = (choIdx - dL + choMax) % choMax
                                     val pR = (choIdx - dR + choMax) % choMax
-                                    l = l * (1f - plan.cho * 0.3f) + choBufL[pL] * plan.cho * 0.5f
-                                    r = r * (1f - plan.cho * 0.3f) + choBufR[pR] * plan.cho * 0.5f
+                                    l = l * (1f - curPlan.cho * 0.25f) + choBufL[pL] * curPlan.cho * 0.4f
+                                    r = r * (1f - curPlan.cho * 0.25f) + choBufR[pR] * curPlan.cho * 0.4f
                                     choIdx = (choIdx + 1) % choMax
                                 }
 
                                 var outL = l
                                 var outR = r
 
-                                if (plan.wet > 0.01f) {
+                                if (curPlan.wet > 0.01f) {
                                     var rvL = 0f
                                     var rvR = 0f
                                     for (c in 0 until 4) {
                                         val idxL = combIdxL[c]
                                         val bufOutL = combsL[c][idxL]
                                         combFiltL[c] = bufOutL * damp2 + combFiltL[c] * damp1
-                                        combsL[c][idxL] = l * 0.2f + combFiltL[c] * fbGain
+                                        combsL[c][idxL] = (l * 0.14f + combFiltL[c] * fbGain).coerceIn(-1.2f, 1.2f)
                                         combIdxL[c] = (idxL + 1) % combSizesL[c]
                                         rvL += bufOutL
 
                                         val idxR = combIdxR[c]
                                         val bufOutR = combsR[c][idxR]
                                         combFiltR[c] = bufOutR * damp2 + combFiltR[c] * damp1
-                                        combsR[c][idxR] = r * 0.2f + combFiltR[c] * fbGain
+                                        combsR[c][idxR] = (r * 0.14f + combFiltR[c] * fbGain).coerceIn(-1.2f, 1.2f)
                                         combIdxR[c] = (idxR + 1) % combSizesR[c]
                                         rvR += bufOutR
                                     }
+                                    rvL *= 0.25f
+                                    rvR *= 0.25f
                                     for (a in 0 until 2) {
                                         val idxL = apIdxL[a]
                                         val bL = apsL[a][idxL]
-                                        apsL[a][idxL] = rvL + bL * 0.5f
-                                        rvL = bL - rvL
+                                        val inL = rvL
+                                        apsL[a][idxL] = (inL + bL * 0.5f).coerceIn(-1.2f, 1.2f)
+                                        rvL = (bL - inL).coerceIn(-1.2f, 1.2f)
                                         apIdxL[a] = (idxL + 1) % apSizesL[a]
 
                                         val idxR = apIdxR[a]
                                         val bR = apsR[a][idxR]
-                                        apsR[a][idxR] = rvR + bR * 0.5f
-                                        rvR = bR - rvR
+                                        val inR = rvR
+                                        apsR[a][idxR] = (inR + bR * 0.5f).coerceIn(-1.2f, 1.2f)
+                                        rvR = (bR - inR).coerceIn(-1.2f, 1.2f)
                                         apIdxR[a] = (idxR + 1) % apSizesR[a]
                                     }
-                                    val dryGain = 1.0f
-                                    outL = outL * dryGain + rvL * plan.wet * 0.34f
-                                    outR = outR * dryGain + rvR * plan.wet * 0.34f
+                                    val wetMix = (curPlan.wet * 0.72f).coerceIn(0f, 0.85f)
+                                    outL = outL * (1f - wetMix * 0.2f) + rvL * wetMix
+                                    outR = outR * (1f - wetMix * 0.2f) + rvR * wetMix
                                 }
 
-                                if (plan.echoWet > 0.01f) {
-                                    val eL = echoBufL[echoIdx]
-                                    val eR = echoBufR[echoIdx]
-                                    echoBufL[echoIdx] = (outL + eL * plan.echoFb).coerceIn(-1.4f, 1.4f)
-                                    echoBufR[echoIdx] = (outR + eR * plan.echoFb).coerceIn(-1.4f, 1.4f)
-                                    echoIdx = (echoIdx + 1) % echoMaxSamples
-                                    outL += eL * plan.echoWet * 0.78f
-                                    outR += eR * plan.echoWet * 0.78f
+                                if (curPlan.echoWet > 0.01f) {
+                                    val readIdx = (echoIdx - curEchoLen + echoBufCap) % echoBufCap
+                                    val eL = echoBufL[readIdx]
+                                    val eR = echoBufR[readIdx]
+                                    echoBufL[echoIdx] = (outL + eL * curPlan.echoFb).coerceIn(-1.0f, 1.0f)
+                                    echoBufR[echoIdx] = (outR + eR * curPlan.echoFb).coerceIn(-1.0f, 1.0f)
+                                    echoIdx = (echoIdx + 1) % echoBufCap
+                                    outL += eL * curPlan.echoWet * 0.52f
+                                    outR += eR * curPlan.echoWet * 0.52f
                                 }
 
                                 fun softClip(x: Float): Short {
-                                    val limited = kotlin.math.tanh((x * 1.08f).toDouble()).toFloat()
-                                    return (limited * 32767f).coerceIn(-32767f, 32767f).toInt().toShort()
+                                    if (x.isNaN() || x.isInfinite()) return 0
+                                    val limited = kotlin.math.tanh((x * 0.85f).toDouble()).toFloat()
+                                    return (limited * 32000f).coerceIn(-32767f, 32767f).toInt().toShort()
                                 }
                                 outSb.put(softClip(outL))
                                 outSb.put(softClip(outR))
@@ -1203,8 +1220,10 @@ class EqualizerDspEngine(
         }
         contentScroll.addView(contentBox)
 
-        fun persistNow() {
-            state.enabled = true
+        fun persistNow(updateLiveOnly: Boolean = false) {
+            if (!updateLiveOnly) {
+                state.enabled = true
+            }
             saveDspState()
             if (isSettingsMode) {
                 config.setSettingsEqEnabled(state.enabled)
@@ -1229,15 +1248,21 @@ class EqualizerDspEngine(
                     )
                 )
             }
-            val sid = if (onlineSessionId > 0) onlineSessionId else (getMediaPlayer()?.audioSessionId ?: 0)
+            val sid = if (onlineSessionId > 0) onlineSessionId else (engineTrack?.audioSessionId ?: getMediaPlayer()?.audioSessionId ?: 0)
             applyAudioFxToSession(sid)
             applyRateToActiveTarget()
+            livePlan = computeReverbPlan()
             val curPath = getCurrentFilePath()
             val playing = getMediaPlayer()?.isPlaying == true || isEngineMode
-            syncBackgroundAmbient(playing)
-            if (!isSettingsMode && onlineSessionId == 0 && playing && curPath != null) {
+            if (!updateLiveOnly) {
+                syncBackgroundAmbient(playing)
+            }
+            if (onlineSessionId == 0 && playing && curPath != null) {
                 val pos = if (isEngineMode) enginePosMs else (getMediaPlayer()?.currentPosition?.toLong() ?: 0L)
-                syncEngineState(curPath, pos, true)
+                val needEngine = livePlan != null
+                if (needEngine != isEngineMode) {
+                    syncEngineState(curPath, pos, true)
+                }
             }
         }
 
@@ -1251,13 +1276,18 @@ class EqualizerDspEngine(
             contentBox.removeAllViews()
             when (tabIdx) {
                 0 -> {
+                    val btns = mutableListOf<Button>()
+                    fun refreshEqBtns() {
+                        eqPresets.forEachIndexed { i, p ->
+                            val sel = state.eqPreset == p.name
+                            btns[i].text = if (sel) "✓ ${p.name} Selected" else p.name
+                            btns[i].setBackgroundColor(if (sel) cOn else cBtn)
+                        }
+                    }
                     for (preset in eqPresets) {
-                        val sel = state.eqPreset == preset.name
-                        contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${preset.name} Selected" else preset.name
+                        val b = Button(context).apply {
                             isAllCaps = false
                             setTextColor(Color.WHITE)
-                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 if (state.eqPreset == preset.name && preset.name != "Normal") {
                                     state.eqPreset = "Normal"
@@ -1267,60 +1297,87 @@ class EqualizerDspEngine(
                                     state.bands = preset.bands.copyOf()
                                 }
                                 persistNow()
-                                renderTab(0)
+                                refreshEqBtns()
                             }
-                        })
+                        }
+                        btns.add(b)
+                        contentBox.addView(b)
                     }
+                    refreshEqBtns()
                 }
                 1 -> {
+                    val btns = mutableListOf<Button>()
+                    fun refreshVoiceBtns() {
+                        voicePresets.forEachIndexed { i, vp ->
+                            val sel = state.voiceId == vp.id
+                            btns[i].text = if (sel) "✓ ${vp.label} Selected" else vp.label
+                            btns[i].setBackgroundColor(if (sel) cOn else cBtn)
+                        }
+                    }
                     for (vp in voicePresets) {
-                        val sel = state.voiceId == vp.id
-                        contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${vp.label} Selected" else vp.label
+                        val b = Button(context).apply {
                             isAllCaps = false
                             setTextColor(Color.WHITE)
-                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 state.voiceId = if (state.voiceId == vp.id && vp.id != "normal") "normal" else vp.id
                                 persistNow()
-                                renderTab(1)
+                                refreshVoiceBtns()
                             }
-                        })
+                        }
+                        btns.add(b)
+                        contentBox.addView(b)
                     }
+                    refreshVoiceBtns()
                 }
                 2 -> {
+                    val btns = mutableListOf<Button>()
+                    fun refreshFxBtns() {
+                        audioEffects.forEachIndexed { i, fx ->
+                            val sel = if (fx.id == "normal") state.effects.isEmpty() else state.effects.contains(fx.id)
+                            btns[i].text = if (sel) "✓ ${fx.label} Selected" else fx.label
+                            btns[i].setBackgroundColor(if (sel) cOn else cBtn)
+                        }
+                    }
                     for (fx in audioEffects) {
-                        val sel = if (fx.id == "normal") state.effects.isEmpty() else state.effects.contains(fx.id)
-                        contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${fx.label} Selected" else fx.label
+                        val b = Button(context).apply {
                             isAllCaps = false
                             setTextColor(Color.WHITE)
-                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 if (fx.id == "normal") state.effects.clear()
                                 else if (state.effects.contains(fx.id)) state.effects.remove(fx.id) else state.effects.add(fx.id)
                                 persistNow()
-                                renderTab(2)
+                                refreshFxBtns()
                             }
-                        })
+                        }
+                        btns.add(b)
+                        contentBox.addView(b)
                     }
+                    refreshFxBtns()
                 }
                 3 -> {
+                    val btns = mutableListOf<Button>()
+                    fun refreshBgBtns() {
+                        bgPresets.forEachIndexed { i, bg ->
+                            val sel = if (bg.id == "normal") state.bgIds.isEmpty() else state.bgIds.contains(bg.id)
+                            btns[i].text = if (sel) "✓ ${bg.label} Selected" else bg.label
+                            btns[i].setBackgroundColor(if (sel) cOn else cBtn)
+                        }
+                    }
                     for (bg in bgPresets) {
-                        val sel = if (bg.id == "normal") state.bgIds.isEmpty() else state.bgIds.contains(bg.id)
-                        contentBox.addView(Button(context).apply {
-                            text = if (sel) "✓ ${bg.label} Selected" else bg.label
+                        val b = Button(context).apply {
                             isAllCaps = false
                             setTextColor(Color.WHITE)
-                            setBackgroundColor(if (sel) cOn else cBtn)
                             setOnClickListener {
                                 if (bg.id == "normal") state.bgIds.clear()
                                 else if (state.bgIds.contains(bg.id)) state.bgIds.remove(bg.id) else state.bgIds.add(bg.id)
                                 persistNow()
-                                renderTab(3)
+                                refreshBgBtns()
                             }
-                        })
+                        }
+                        btns.add(b)
+                        contentBox.addView(b)
                     }
+                    refreshBgBtns()
                 }
                 4 -> {
                     val sliderSpecs = listOf(
@@ -1351,6 +1408,13 @@ class EqualizerDspEngine(
                                     tv.text = "$label: $v"
                                     if (fromUser) {
                                         state.custom[key] = v.toFloat()
+                                        state.enabled = true
+                                        livePlan = computeReverbPlan()
+                                        if (key == "pan") onVolumeUpdateNeeded?.invoke()
+                                        else if (key == "bass" || key == "treble" || key == "width" || key == "vol") {
+                                            val sid = if (onlineSessionId > 0) onlineSessionId else (engineTrack?.audioSessionId ?: getMediaPlayer()?.audioSessionId ?: 0)
+                                            applyAudioFxToSession(sid)
+                                        }
                                     }
                                 }
                                 override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -1377,6 +1441,9 @@ class EqualizerDspEngine(
                                     if (fromUser) {
                                         state.bands[i] = v
                                         state.eqPreset = "Custom"
+                                        state.enabled = true
+                                        val sid = if (onlineSessionId > 0) onlineSessionId else (engineTrack?.audioSessionId ?: getMediaPlayer()?.audioSessionId ?: 0)
+                                        applyAudioFxToSession(sid)
                                     }
                                 }
                                 override fun onStartTrackingTouch(s: SeekBar?) {}

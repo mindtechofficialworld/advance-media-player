@@ -294,7 +294,7 @@ class PlayerController(
     }
 
     private val autoHideRunnable = Runnable {
-        if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+        if (isCurrentTrackVideo && isDedicatedPlayerVisible() && config.getAutoHideControlsSec() != 0) {
             setPlayerControlsHidden(true)
         }
     }
@@ -569,7 +569,9 @@ class PlayerController(
         val next = if (manualVideoOrientation == "landscape") "portrait" else "landscape"
         manualVideoOrientation = next
         setDeviceOrientation(next)
-        setPlayerControlsHidden(true)
+        if (config.getAutoHideControlsSec() != 0) {
+            setPlayerControlsHidden(true)
+        }
         safeSpeak(if (next == "landscape") "Landscape" else "Portrait")
     }
 
@@ -642,6 +644,7 @@ class PlayerController(
     }
 
     private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+    private var audioPlaybackCallbackRegistered = false
 
     fun ensureAudioFocusForPlayback() {
         val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -665,6 +668,42 @@ class PlayerController(
                         }
                     }
                 }
+            }
+        }
+        // Cross-device ducking via AudioPlaybackCallback (works even on Vivo FuntouchOS/OriginOS where TalkBack skips audio focus ducking)
+        if (!audioPlaybackCallbackRegistered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioPlaybackCallbackRegistered = true
+            runCatching {
+                am.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
+                    override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>) {
+                        if (!config.isAudioDuckingEnabled()) {
+                            if (duckingMultiplier < 0.99f) {
+                                handler.post {
+                                    duckingMultiplier = 1.0f
+                                    applyEffectiveMediaVolume()
+                                }
+                            }
+                            return
+                        }
+                        val speechActive = configs.any { cfg ->
+                            val u = cfg.audioAttributes.usage
+                            u == android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY ||
+                                u == android.media.AudioAttributes.USAGE_ASSISTANT ||
+                                u == android.media.AudioAttributes.USAGE_NOTIFICATION
+                        }
+                        handler.post {
+                            if (speechActive) {
+                                handler.removeCallbacks(duckRestoreRunnable)
+                                speechDuckUntilMs = System.currentTimeMillis() + 3000L
+                                duckingMultiplier = 0.25f
+                                applyEffectiveMediaVolume()
+                            } else {
+                                handler.removeCallbacks(duckRestoreRunnable)
+                                handler.postDelayed(duckRestoreRunnable, 350L)
+                            }
+                        }
+                    }
+                }, handler)
             }
         }
         runCatching {
@@ -1923,7 +1962,10 @@ class PlayerController(
             fun applyImmediateRate() {
                 if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     runCatching {
-                        mediaPlayer?.playbackParams = PlaybackParams().setSpeed(playbackSpeed).setPitch(playbackPitch)
+                        mediaPlayer?.playbackParams = PlaybackParams()
+                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                            .setSpeed(playbackSpeed)
+                            .setPitch(playbackPitch)
                     }
                 } else {
                     dsp.applyRateToActiveTarget()
@@ -1942,6 +1984,7 @@ class PlayerController(
                         bMoved = false
                         val hr = Runnable {
                             bHold = true
+                            holdActive = true
                             bBaseSpd = playbackSpeed
                             bBasePtc = playbackPitch
                             bStartSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
@@ -1971,12 +2014,12 @@ class PlayerController(
                             }
                             return ratePresets[(baseIdx + deltaSteps).coerceIn(0, ratePresets.lastIndex)]
                         }
-                        if (!bHold && distDp > 18f) {
+                        if (!bHold && distDp > 26f) {
                             bMoved = true
                             bHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (bHold) {
                             if (abs(dx) >= abs(dy)) {
-                                val steps = ((dx / density) / 28f).toInt()
+                                val steps = ((dx / density) / 26f).toInt()
                                 val targetSpd = pickPreset(bStartSpd, steps)
                                 if (targetSpd != playbackSpeed) {
                                     playbackSpeed = targetSpd
@@ -1985,7 +2028,7 @@ class PlayerController(
                                     safeVibrate(25L)
                                 }
                             } else {
-                                val steps = ((-dy / density) / 28f).toInt()
+                                val steps = ((-dy / density) / 26f).toInt()
                                 val targetPtc = pickPreset(bStartPtc, steps)
                                 if (targetPtc != playbackPitch) {
                                     playbackPitch = targetPtc
@@ -2002,6 +2045,7 @@ class PlayerController(
                         bHoldRun?.let { handler.removeCallbacks(it) }
                         if (bHold) {
                             bHold = false
+                            holdActive = false
                             playbackSpeed = bBaseSpd
                             playbackPitch = bBasePtc
                             applyImmediateRate()
@@ -2016,8 +2060,14 @@ class PlayerController(
         }
     }
 
+    private var traceHadMultiTouch = false
+
     fun detectContinuousCompoundGesture(ev: MotionEvent): Boolean {
         if (!config.isGestureControlsEnabled()) return false
+        if (holdActive) {
+            traceHadMultiTouch = true
+            return false
+        }
         val density = activity.resources.displayMetrics.density
         val minLegPx = 32f * density
         when (ev.actionMasked) {
@@ -2026,15 +2076,27 @@ class PlayerController(
                 traceStartY = ev.rawY
                 traceMaxLeg1X = 0f
                 traceMaxLeg1Y = 0f
+                traceHadMultiTouch = false
                 traceLastTimeMs = System.currentTimeMillis()
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                traceHadMultiTouch = true
+            }
             MotionEvent.ACTION_MOVE -> {
+                if (ev.pointerCount > 1) {
+                    traceHadMultiTouch = true
+                    return false
+                }
                 val dx = ev.rawX - traceStartX
                 val dy = ev.rawY - traceStartY
                 if (abs(dx) > abs(traceMaxLeg1X)) traceMaxLeg1X = dx
                 if (abs(dy) > abs(traceMaxLeg1Y)) traceMaxLeg1Y = dy
             }
             MotionEvent.ACTION_UP -> {
+                if (traceHadMultiTouch) {
+                    traceHadMultiTouch = false
+                    return false
+                }
                 val dt = System.currentTimeMillis() - traceLastTimeMs
                 if (dt > 1200L) return false
                 val endDx = ev.rawX - traceStartX

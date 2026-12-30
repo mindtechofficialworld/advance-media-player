@@ -366,20 +366,30 @@ class OnlineStreamManager(
 
     private fun resolveYouTubeInnertube(ytId: String, info: ResolvedStreamInfo): Boolean {
         val clients = listOf(
-            "ANDROID" to "19.09.37",
-            "IOS" to "19.09.3"
+            "ANDROID_VR" to "1.60.19",
+            "ANDROID" to "20.10.38",
+            "IOS" to "20.10.38",
+            "TVHTML5_SIMPLY_EMBEDDED_PLAYER" to "2.0"
         )
         for ((cName, cVer) in clients) {
+            val clientObj = JSONObject().apply {
+                put("clientName", cName)
+                put("clientVersion", cVer)
+                put("hl", "en")
+                put("gl", "US")
+            }
             val payload = JSONObject().apply {
                 put("videoId", ytId)
-                put("context", JSONObject().put("client", JSONObject().apply {
-                    put("clientName", cName)
-                    put("clientVersion", cVer)
-                    put("hl", "en")
-                    put("gl", "US")
-                }))
+                put("context", JSONObject().apply {
+                    put("client", clientObj)
+                    if (cName == "TVHTML5_SIMPLY_EMBEDDED_PLAYER") {
+                        put("thirdParty", JSONObject().put("embedUrl", "https://www.youtube.com/"))
+                    }
+                })
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
             }.toString()
-            val resp = httpPostJson("https://www.youtube.com/youtubei/v1/player", payload) ?: continue
+            val resp = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload) ?: continue
             val ok = runCatching {
                 val root = JSONObject(resp)
                 root.optJSONObject("videoDetails")?.optString("title")?.takeIf { it.isNotEmpty() }?.let {
@@ -1199,39 +1209,52 @@ class OnlineStreamManager(
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                isFocusable = false
+                isFocusableInTouchMode = false
+                isClickable = false
+                isLongClickable = false
+                setBackgroundColor(Color.BLACK)
+                setOnTouchListener { _, _ -> true }
                 webChromeClient = WebChromeClient()
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val u = request?.url?.toString() ?: return false
-                        if (u.startsWith("http://") || u.startsWith("https://")) return false
-                        if (u.startsWith("intent://")) {
-                            val fb = Regex("S\\.browser_fallback_url=([^;]+)").find(u)?.groupValues?.getOrNull(1)
-                            if (!fb.isNullOrBlank()) {
-                                val decoded = runCatching { java.net.URLDecoder.decode(fb, "UTF-8") }.getOrNull()
-                                if (!decoded.isNullOrBlank() && (decoded.startsWith("http://") || decoded.startsWith("https://"))) {
-                                    view?.loadUrl(decoded)
-                                }
-                            }
+                        // Block navigating out of embed into full YouTube/Instagram/TikTok watch pages
+                        if (u.contains("m.youtube.com/watch") || u.contains("www.youtube.com/watch") || u.startsWith("vnd.youtube:") || u.startsWith("intent://")) {
+                            return true
                         }
+                        if (u.startsWith("http://") || u.startsWith("https://")) return false
                         return true
                     }
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         injectCleanJs(view)
                         handler.postDelayed({ injectCleanJs(view) }, 1000L)
-                        handler.postDelayed({ injectCleanJs(view) }, 4000L)
-                        handler.postDelayed({ injectCleanJs(view) }, 6500L)
+                        handler.postDelayed({ injectCleanJs(view) }, 3000L)
+                        handler.postDelayed({ injectCleanJs(view) }, 5500L)
                     }
                 }
             }
         }
         pWebHost?.removeAllViews()
+        webPlayer?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         pWebHost?.addView(webPlayer)
-        val finalUrl = if (seekStartMs > 0 && embedUrl.contains("youtube.com")) {
-            "$embedUrl&t=${seekStartMs / 1000}s"
-        } else embedUrl
-        val hdrs = if (finalUrl.contains("youtube.com")) mapOf("Referer" to "https://m.youtube.com/") else emptyMap()
-        webPlayer?.loadUrl(finalUrl, hdrs)
+        val ytId = extractYouTubeId(embedUrl) ?: currentResolved?.originalUrl?.let { extractYouTubeId(it) }
+        if (ytId != null) {
+            val startParam = if (seekStartMs > 0) "&start=${seekStartMs / 1000}" else ""
+            val html = """
+                <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+                <style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
+                iframe{position:fixed;inset:0;width:100vw;height:100vh;border:0;pointer-events:none;}</style></head>
+                <body><iframe src="https://www.youtube-nocookie.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0&fs=0&disablekb=1&iv_load_policy=3$startParam"
+                allow="autoplay; encrypted-media" allowfullscreen></iframe></body></html>
+            """.trimIndent()
+            webPlayer?.loadDataWithBaseURL("https://www.youtube-nocookie.com", html, "text/html", "UTF-8", null)
+        } else {
+            val hdrs = if (embedUrl.contains("youtube.com")) mapOf("Referer" to "https://www.youtube-nocookie.com/") else emptyMap()
+            webPlayer?.loadUrl(embedUrl, hdrs)
+        }
         isPlaying = true
         pPlayBtn?.text = "Pause"
         handler.removeCallbacks(progressTicker)
@@ -1241,16 +1264,16 @@ class OnlineStreamManager(
     private fun openPlayerDialog() {
         if (playerDlg?.isShowing == true) return
         val d = activity.resources.displayMetrics.density
-        val padH = (3 * d).toInt()
-        val padV = (5 * d).toInt()
-        fun compactBtn(lbl: String, weighted: Boolean = true, tSize: Float = 10f): Button = Button(activity).apply {
+        val padH = (2 * d).toInt()
+        val padV = (4 * d).toInt()
+        fun compactBtn(lbl: String, weighted: Boolean = true, tSize: Float = 9.5f): Button = Button(activity).apply {
             text = lbl
             isAllCaps = false
             textSize = tSize
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * d).toInt()
-            minimumHeight = (38 * d).toInt()
+            minHeight = (36 * d).toInt()
+            minimumHeight = (36 * d).toInt()
             setPadding(padH, padV, padH, padV)
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1326,12 +1349,12 @@ class OnlineStreamManager(
         timeRow.addView(stTv); timeRow.addView(enTv)
 
         val trRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val bPrev = compactBtn("Previous", weighted = false, tSize = 11f)
-        val bRw = compactBtn("Rewind 10s", weighted = false, tSize = 11f)
-        val bPP = compactBtn("Pause", weighted = false, tSize = 11f)
+        val bPrev = compactBtn("Previous", weighted = false, tSize = 9.5f)
+        val bRw = compactBtn("Rewind 10s", weighted = false, tSize = 9.5f)
+        val bPP = compactBtn("Pause", weighted = false, tSize = 9.5f)
         pPlayBtn = bPP
-        val bFw = compactBtn("Forward 10s", weighted = false, tSize = 11f)
-        val bNext = compactBtn("Next", weighted = false, tSize = 11f)
+        val bFw = compactBtn("Forward 10s", weighted = false, tSize = 9.5f)
+        val bNext = compactBtn("Next", weighted = false, tSize = 9.5f)
         trRow.addView(bPrev); trRow.addView(bRw); trRow.addView(bPP); trRow.addView(bFw); trRow.addView(bNext)
         botGroup.addView(sb); botGroup.addView(timeRow)
         botGroup.addView(android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(trRow) })
@@ -1487,6 +1510,7 @@ class OnlineStreamManager(
             }
         }
         midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg); midBox.addView(touchOverlay)
+        touchOverlay.bringToFront()
 
         root.addView(topGroup); root.addView(botGroup); root.addView(midBox)
 
@@ -1756,7 +1780,12 @@ class OnlineStreamManager(
     private fun applySpeedPitch() {
         pSpeedBtn?.text = if (abs(curSpeed - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", curSpeed)
         if (!useWeb && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            runCatching { mp?.playbackParams = PlaybackParams().setSpeed(curSpeed).setPitch(curPitch) }
+            runCatching {
+                mp?.playbackParams = PlaybackParams()
+                    .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                    .setSpeed(curSpeed)
+                    .setPitch(curPitch)
+            }
         } else if (useWeb) {
             webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v){v.playbackRate=$curSpeed;v.preservesPitch=true;}", null)
         }
