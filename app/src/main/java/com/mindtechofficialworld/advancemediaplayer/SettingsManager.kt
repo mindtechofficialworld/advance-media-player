@@ -1081,7 +1081,7 @@ class SettingsManager(
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
-    private fun showThemeSelectorPage() {
+    fun showThemeSelectorPage() {
         currentSettingsSubPage = "theme"
         onSetBottomBarVisible?.invoke(false)
         onSetSubHeadingVisible?.invoke(false)

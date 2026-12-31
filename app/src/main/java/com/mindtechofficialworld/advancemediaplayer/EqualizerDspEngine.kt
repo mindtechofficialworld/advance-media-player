@@ -15,6 +15,7 @@ import android.media.PlaybackParams
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
+import android.media.audiofx.PresetReverb
 import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.os.Handler
@@ -115,6 +116,7 @@ class EqualizerDspEngine(
     private var fxBb: BassBoost? = null
     private var fxVz: Virtualizer? = null
     private var fxLe: LoudnessEnhancer? = null
+    private var fxRev: PresetReverb? = null
     private var attachedSessionId: Int = 0
 
     // Background Ambient players
@@ -158,6 +160,7 @@ class EqualizerDspEngine(
             panPhase += (2.0 * PI * 0.035) / 6.0
             currentPan = sin(panPhase).toFloat()
             onVolumeUpdateNeeded?.invoke()
+            notifyOnlineVolumeChanged()
             mainHandler.postDelayed(this, 35L)
         }
     }
@@ -174,9 +177,20 @@ class EqualizerDspEngine(
     var onRegisterChildDialog: ((AlertDialog) -> Unit)? = null
 
     // Online Stream callbacks
+    var getOnlineBaseSpeed: () -> Float = { 1.0f }
+    var getOnlineBasePitch: () -> Float = { 1.0f }
     private var onlineSessionId: Int = 0
     private var onlineVolumeCb: ((Float, Float) -> Unit)? = null
     private var onlineRateCb: ((Float, Float) -> Unit)? = null
+    private var onlineAttachAuxCb: ((Int, Float) -> Unit)? = null
+    private var onlineWebEqCb: ((Boolean, IntArray, Float) -> Unit)? = null
+
+    fun notifyOnlineVolumeChanged() {
+        val pan = getEffectivePan()
+        val l = if (pan > 0f) 1f - pan else 1f
+        val r = if (pan < 0f) 1f + pan else 1f
+        onlineVolumeCb?.invoke(l, r)
+    }
 
     // --- 21 EQ Presets ---
     val eqPresets = listOf(
@@ -390,8 +404,9 @@ class EqualizerDspEngine(
     }
 
     fun computeEffectiveRate(): Pair<Float, Float> {
-        var spd = getBaseSpeed()
-        var ptc = getBasePitch()
+        val isOnline = onlineSessionId > 0 || onlineRateCb != null || onlineWebEqCb != null
+        var spd = if (isOnline) getOnlineBaseSpeed() else getBaseSpeed()
+        var ptc = if (isOnline) getOnlineBasePitch() else getBasePitch()
         if (state.enabled) {
             val vp = voicePresets.firstOrNull { it.id == state.voiceId }
             if (vp != null) {
@@ -460,18 +475,34 @@ class EqualizerDspEngine(
     }
 
     fun applyAudioFxToSession(sessionId: Int) {
-        if (sessionId < 0) return
-        if (attachedSessionId != sessionId) {
+        val active = state.enabled
+        val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+        val activeFxList = state.effects.mapNotNull { id -> audioEffects.firstOrNull { it.id == id } }
+        val revPlan = computeReverbPlan()
+
+        val effBands = IntArray(5) { bIdx ->
+            val bassCust = if (bIdx == 0) ((state.custom["bass"] ?: 0f) * 10f).toInt() else 0
+            val trebCust = if (bIdx == 4) ((state.custom["treble"] ?: 0f) * 10f).toInt() else 0
+            var lvl = state.bands.getOrElse(bIdx) { 0 } + bassCust + trebCust
+            if (vp?.eq != null) lvl += vp.eq.getOrElse(bIdx) { 0 }
+            for (fx in activeFxList) {
+                if (fx.eq != null) lvl += fx.eq.getOrElse(bIdx) { 0 }
+            }
+            lvl.coerceIn(-1500, 1500)
+        }
+        val volGain = (((state.custom["vol"] ?: 0f) / 100f) + ((vp?.loud ?: 0) / 1500f)).coerceIn(0f, 1.5f)
+        onlineWebEqCb?.invoke(active, effBands, volGain)
+
+        if (sessionId <= 0) return
+        if (attachedSessionId != sessionId || fxEq == null) {
             freeAudioFxSafe()
             attachedSessionId = sessionId
             runCatching { fxEq = Equalizer(0, sessionId) }
             runCatching { fxBb = BassBoost(0, sessionId) }
             runCatching { fxVz = Virtualizer(0, sessionId) }
             runCatching { fxLe = LoudnessEnhancer(sessionId) }
+            runCatching { fxRev = PresetReverb(0, 0) }
         }
-        val active = state.enabled
-        val vp = voicePresets.firstOrNull { it.id == state.voiceId }
-        val activeFxList = state.effects.mapNotNull { id -> audioEffects.firstOrNull { it.id == id } }
 
         runCatching {
             fxEq?.let { eq ->
@@ -521,6 +552,25 @@ class EqualizerDspEngine(
                 if (active && gain > 0) le.setTargetGain(gain.coerceIn(0, 3000))
             }
         }
+        runCatching {
+            fxRev?.let { rev ->
+                if (active && revPlan != null && revPlan.wet > 0.05f) {
+                    val presetConst = when {
+                        revPlan.room >= 0.90f -> PresetReverb.PRESET_LARGEHALL
+                        revPlan.room >= 0.78f -> PresetReverb.PRESET_MEDIUMHALL
+                        revPlan.room >= 0.60f -> PresetReverb.PRESET_LARGEROOM
+                        revPlan.room >= 0.48f -> PresetReverb.PRESET_MEDIUMROOM
+                        else -> PresetReverb.PRESET_SMALLROOM
+                    }
+                    rev.preset = presetConst
+                    rev.enabled = true
+                    onlineAttachAuxCb?.invoke(rev.id, revPlan.wet.coerceIn(0.15f, 1.0f))
+                } else {
+                    rev.enabled = false
+                    onlineAttachAuxCb?.invoke(rev.id, 0f)
+                }
+            }
+        }
     }
 
     fun freeAudioFxSafe() {
@@ -528,7 +578,8 @@ class EqualizerDspEngine(
         runCatching { fxBb?.release() }
         runCatching { fxVz?.release() }
         runCatching { fxLe?.release() }
-        fxEq = null; fxBb = null; fxVz = null; fxLe = null
+        runCatching { fxRev?.release() }
+        fxEq = null; fxBb = null; fxVz = null; fxLe = null; fxRev = null
         attachedSessionId = 0
     }
 
@@ -1162,11 +1213,15 @@ class EqualizerDspEngine(
     fun attachOnlineStream(
         sessionId: Int,
         volumeCb: ((Float, Float) -> Unit)? = null,
-        rateCb: ((Float, Float) -> Unit)? = null
+        rateCb: ((Float, Float) -> Unit)? = null,
+        auxCb: ((Int, Float) -> Unit)? = null,
+        webEqCb: ((Boolean, IntArray, Float) -> Unit)? = null
     ) {
         onlineSessionId = sessionId
         onlineVolumeCb = volumeCb
         onlineRateCb = rateCb
+        onlineAttachAuxCb = auxCb
+        onlineWebEqCb = webEqCb
         applyAudioFxToSession(sessionId)
         applyRateToActiveTarget()
     }
@@ -1175,6 +1230,10 @@ class EqualizerDspEngine(
         onlineSessionId = 0
         onlineVolumeCb = null
         onlineRateCb = null
+        onlineAttachAuxCb = null
+        onlineWebEqCb = null
+        getOnlineBaseSpeed = { 1.0f }
+        getOnlineBasePitch = { 1.0f }
     }
 
     // --- Equalizer & Effects Dialog (Exact Lua Layout: Back | Equalizer | Reset, Auto Pan + Apply All, 2+2+1 Tabs) ---
@@ -1351,7 +1410,8 @@ class EqualizerDspEngine(
                     )
                 )
             }
-            val sid = if (onlineSessionId > 0) onlineSessionId else (engineTrack?.audioSessionId ?: getMediaPlayer()?.audioSessionId ?: 0)
+            val isOnline = onlineSessionId > 0 || onlineRateCb != null || onlineWebEqCb != null
+            val sid = if (isOnline) onlineSessionId else (engineTrack?.audioSessionId ?: getMediaPlayer()?.audioSessionId ?: 0)
             applyAudioFxToSession(sid)
             applyRateToActiveTarget()
             livePlan = computeReverbPlan()
@@ -1360,7 +1420,7 @@ class EqualizerDspEngine(
             if (!updateLiveOnly) {
                 syncBackgroundAmbient(playing)
             }
-            if (onlineSessionId == 0 && playing && curPath != null) {
+            if (!isOnline && playing && curPath != null) {
                 val pos = if (isEngineMode) enginePosMs else (getMediaPlayer()?.currentPosition?.toLong() ?: 0L)
                 val needEngine = livePlan != null
                 if (needEngine != isEngineMode) {

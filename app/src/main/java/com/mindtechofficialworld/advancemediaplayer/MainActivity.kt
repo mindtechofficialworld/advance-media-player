@@ -22,6 +22,8 @@ import android.view.MotionEvent
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.BaseAdapter
@@ -68,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var toolOpenedAtMs = System.currentTimeMillis()
     private var isToolWindowOpen = true
     private var lastBackPlayerAtMs = 0L
+    private var lastMainGestureAtMs = 0L
 
     // Navigation & List State
     private var currentTab = "home"
@@ -430,19 +433,145 @@ class MainActivity : AppCompatActivity() {
         onlineStream.onTriggerVoiceCmd = { aiAssistant.startOneShotVoiceCommand() }
 
         aiAssistant.onOpenTab = { tab ->
-            when (tab) {
-                "audio" -> loadAudioFolders()
+            when (tab.lowercase()) {
+                "audio", "folders" -> loadAudioFolders()
                 "video" -> loadVideoFolders()
                 "settings" -> settings.loadSettingsScreen()
                 "favorites" -> loadFavoritesScreen()
                 "playlists" -> loadPlaylistsScreen()
-                "online_stream" -> onlineStream.openOnlineStream()
+                "bookmarks" -> loadBookmarksScreen()
+                "recent" -> loadRecentHistoryScreen()
+                "online_stream", "online" -> onlineStream.openOnlineStream()
+                "ai" -> aiAssistant.openHomeAi()
                 else -> loadHomeScreen()
             }
         }
         aiAssistant.onOpenSettingsSection = { sec ->
-            settings.loadSettingsScreen()
-            settings.openSettingsSection(sec)
+            when (sec.lowercase()) {
+                "equalizer" -> {
+                    settings.loadSettingsScreen()
+                    dsp.showEqualizerDialog("settings")
+                }
+                "theme" -> {
+                    settings.loadSettingsScreen()
+                    settings.showThemeSelectorPage()
+                }
+                "ai" -> aiAssistant.openHomeAi()
+                "backup", "updates", "about" -> showTopMoreOptionsDialog()
+                else -> {
+                    settings.loadSettingsScreen()
+                    settings.openSettingsSection(sec.lowercase())
+                }
+            }
+        }
+        aiAssistant.onOpenFolderByName = { q ->
+            val cleanQ = q.trim().lowercase()
+            val targetPath = when {
+                cleanQ == "all audio" || cleanQ == "__all_audio__" -> "__ALL_AUDIO__"
+                cleanQ == "all video" || cleanQ == "__all_video__" -> "__ALL_VIDEO__"
+                else -> {
+                    val flds = config.scanAllDeviceMediaFolders("all", false)
+                    (flds.firstOrNull { it.name.equals(q.trim(), true) }
+                        ?: flds.firstOrNull { it.name.lowercase().contains(cleanQ) })?.path
+                }
+            }
+            if (targetPath != null) {
+                openFolderFiles(targetPath)
+                true
+            } else false
+        }
+        aiAssistant.onOpenBookmarks = { loadBookmarksScreen() }
+        aiAssistant.onOpenFavorites = { loadFavoritesScreen() }
+        aiAssistant.onOpenPlaylists = { loadPlaylistsScreen() }
+        aiAssistant.onClickFocused = {
+            val focused = currentFocus ?: window?.decorView?.findFocus()
+            if (focused != null && focused.isClickable) {
+                focused.performClick()
+                true
+            } else false
+        }
+        aiAssistant.onClickButtonByName = { labelQuery ->
+            val rootView = findViewById<View>(R.id.rootLayout)
+            val v = if (rootView != null) findClickableViewByLabel(rootView, labelQuery) else null
+            if (v != null) {
+                v.performClick()
+                true
+            } else false
+        }
+        aiAssistant.onGetFileInfo = { q ->
+            val cleanQ = q.trim().lowercase()
+            val curPath = player.currentSoundFilePath
+            val targetFile = if (cleanQ.isBlank() || cleanQ == "current" || cleanQ == "this") {
+                curPath?.let { File(it) }?.takeIf { it.exists() }
+            } else {
+                val all = player.scanFolderMedia("__ALL_MEDIA__")
+                (all.firstOrNull { it.displayName.lowercase() == cleanQ }
+                    ?: all.firstOrNull { it.displayName.lowercase().contains(cleanQ) })?.let { File(it.filePath) }
+                    ?: curPath?.let { File(it) }?.takeIf { it.exists() }
+            }
+            if (targetFile != null && targetFile.exists()) {
+                val type = config.getMediaTypeByExt(targetFile.name) ?: "media"
+                val mb = String.format(java.util.Locale.US, "%.2f MB", targetFile.length() / (1024.0 * 1024.0))
+                var durTxt = ""
+                var resTxt = ""
+                runCatching {
+                    val mmr = android.media.MediaMetadataRetriever()
+                    mmr.setDataSource(targetFile.absolutePath)
+                    val dMs = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    if (dMs > 0) durTxt = ", duration: ${player.formatTime(dMs.toInt())}"
+                    if (type == "video") {
+                        val w = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                        val h = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                        if (!w.isNullOrEmpty() && !h.isNullOrEmpty()) resTxt = ", resolution: ${w}x$h"
+                    }
+                    mmr.release()
+                }
+                val isCur = curPath == targetFile.absolutePath
+                val posTxt = if (isCur) ", current position: ${player.formatTime(player.currentPosition)} (${if (player.isPlaying) "Playing" else "Paused"})" else ""
+                "File: ${targetFile.name}\nFolder: ${targetFile.parentFile?.name ?: "Storage"}\nType: $type, Size: $mb$durTxt$resTxt$posTxt"
+            } else {
+                "No matching file found."
+            }
+        }
+        aiAssistant.onListFolderFiles = { folderQ, mType ->
+            val flds = config.scanAllDeviceMediaFolders("all", false)
+            val cleanQ = folderQ.trim().lowercase()
+            val fld = flds.firstOrNull { it.name.equals(folderQ.trim(), true) }
+                ?: flds.firstOrNull { it.name.lowercase().contains(cleanQ) }
+            if (fld != null) {
+                val files = File(fld.path).listFiles()?.filter { f ->
+                    val ext = config.getMediaTypeByExt(f.name)
+                    f.isFile && ext != null && (mType == "all" || ext == mType)
+                }?.sortedBy { it.name.lowercase() } ?: emptyList()
+                val totalMb = String.format(java.util.Locale.US, "%.1f MB", files.sumOf { it.length() } / (1024.0 * 1024.0))
+                val names = files.take(15).mapIndexed { i, f -> "${i + 1}. ${f.name}" }.joinToString("\n")
+                val more = if (files.size > 15) "\n...and ${files.size - 15} more." else ""
+                "Folder '${fld.name}' has ${files.size} file(s) ($totalMb):\n$names$more"
+            } else {
+                "Folder '$folderQ' not found. Available folders: ${flds.take(12).joinToString(", ") { it.name }}"
+            }
+        }
+        aiAssistant.onCreatePlaylistByName = { name ->
+            val clean = name.trim()
+            val pls = config.loadAllPlaylists()
+            if (pls.any { it.name.equals(clean, true) }) {
+                "Playlist '$clean' already exists."
+            } else {
+                pls.add(0, PlaylistData(clean, mutableListOf()))
+                config.saveAllPlaylists(pls)
+                if (currentTab == "playlists") loadPlaylistsScreen()
+                "Created playlist '$clean'."
+            }
+        }
+        aiAssistant.onSetSeekInterval = { kind, value, unit ->
+            val u = if (unit.lowercase().startsWith("m")) "minutes" else "seconds"
+            if (kind.lowercase().startsWith("r")) {
+                config.saveRewindConfig(value.coerceAtLeast(1), u)
+            } else {
+                config.saveForwardConfig(value.coerceAtLeast(1), u)
+            }
+            player.updateSeekButtonsLabels()
+            "Updated $kind interval to $value $u."
         }
         aiAssistant.onClosePlayer = {
             if (player.isDedicatedPlayerVisible()) closeDedicatedPlayerScreen(false)
@@ -1731,9 +1860,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun findClickableViewByLabel(root: View, query: String): View? {
+        val q = query.trim().lowercase()
+        if (q.isEmpty() || root.visibility != View.VISIBLE) return null
+        if (root.isClickable) {
+            val txt = (root as? TextView)?.text?.toString()?.lowercase() ?: ""
+            val desc = root.contentDescription?.toString()?.lowercase() ?: ""
+            if ((txt.isNotEmpty() && (txt == q || txt.contains(q) || q.contains(txt))) ||
+                (desc.isNotEmpty() && (desc == q || desc.contains(q) || q.contains(desc)))) {
+                return root
+            }
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findClickableViewByLabel(root.getChildAt(i), query)?.let { return it }
+            }
+        }
+        return null
+    }
+
     private fun executeConfiguredGestureAction(gestureKey: String) {
         if (!config.isGestureControlsEnabled()) return
-        when (config.getGestureAction(gestureKey)) {
+        val action = config.getGestureAction(gestureKey)
+        if (action == "none") return
+        val now = System.currentTimeMillis()
+        if (now - lastMainGestureAtMs < 220L) return
+        lastMainGestureAtMs = now
+        when (action) {
             "play_pause" -> player.stopPauseButtonClicked()
             "next" -> player.playNextTrack()
             "previous" -> player.playPreviousTrack()
@@ -1860,13 +2013,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (player.detectContinuousCompoundGesture(ev)) {
+        if (player.handlePlayerDispatchTouch(ev)) {
             val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
             super.dispatchTouchEvent(cancel)
             cancel.recycle()
             return true
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchPopulateAccessibilityEvent(event: AccessibilityEvent): Boolean {
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED &&
+            config.isAudioDuckingEnabled() &&
+            player.isPlaying) {
+            val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            if (am?.isTouchExplorationEnabled == true) {
+                player.notifySpeechDucking(1400L)
+            }
+        }
+        return super.dispatchPopulateAccessibilityEvent(event)
     }
 
     override fun onPause() {

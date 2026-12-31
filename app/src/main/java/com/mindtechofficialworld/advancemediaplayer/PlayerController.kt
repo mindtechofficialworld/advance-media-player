@@ -618,6 +618,11 @@ class PlayerController(
     private var fadeAnimator: android.animation.ValueAnimator? = null
 
     fun applyEffectiveMediaVolume() {
+        val nowMs = System.currentTimeMillis()
+        if (duckingMultiplier < 0.99f && (!config.isAudioDuckingEnabled() || (speechDuckUntilMs > 0L && nowMs >= speechDuckUntilMs))) {
+            duckingMultiplier = 1.0f
+            speechDuckUntilMs = 0L
+        }
         val muteVideo = isCurrentTrackVideo && config.isVideoMuteOnStartEnabled() && !videoUnmutedManually
         if (muteVideo) {
             runCatching { mediaPlayer?.setVolume(0f, 0f) }
@@ -636,13 +641,16 @@ class PlayerController(
         }
     }
 
+    fun getEffectiveDuckingMultiplier(): Float = if (config.isAudioDuckingEnabled()) duckingMultiplier else 1.0f
+
     private val duckRestoreRunnable = Runnable {
         duckingMultiplier = 1.0f
+        speechDuckUntilMs = 0L
         applyEffectiveMediaVolume()
+        dsp.notifyOnlineVolumeChanged()
     }
 
     private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
-    private var audioPlaybackCallbackRegistered = false
 
     fun ensureAudioFocusForPlayback() {
         val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -651,57 +659,32 @@ class PlayerController(
                 when (focusChange) {
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                         if (config.isAudioDuckingEnabled()) {
-                            duckingMultiplier = 0.25f
+                            handler.removeCallbacks(duckRestoreRunnable)
+                            duckingMultiplier = 0.28f
+                            speechDuckUntilMs = System.currentTimeMillis() + 5000L
                             applyEffectiveMediaVolume()
+                            dsp.notifyOnlineVolumeChanged()
+                            handler.postDelayed(duckRestoreRunnable, 5000L)
                         }
                     }
                     AudioManager.AUDIOFOCUS_GAIN -> {
+                        handler.removeCallbacks(duckRestoreRunnable)
                         duckingMultiplier = 1.0f
+                        speechDuckUntilMs = 0L
                         applyEffectiveMediaVolume()
+                        dsp.notifyOnlineVolumeChanged()
                     }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                         if (config.isAudioDuckingEnabled()) {
-                            duckingMultiplier = 0.15f
+                            handler.removeCallbacks(duckRestoreRunnable)
+                            duckingMultiplier = 0.22f
+                            speechDuckUntilMs = System.currentTimeMillis() + 5000L
                             applyEffectiveMediaVolume()
+                            dsp.notifyOnlineVolumeChanged()
+                            handler.postDelayed(duckRestoreRunnable, 5000L)
                         }
                     }
                 }
-            }
-        }
-        // Cross-device ducking via AudioPlaybackCallback (works even on Vivo FuntouchOS/OriginOS where TalkBack skips audio focus ducking)
-        if (!audioPlaybackCallbackRegistered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioPlaybackCallbackRegistered = true
-            runCatching {
-                am.registerAudioPlaybackCallback(object : AudioManager.AudioPlaybackCallback() {
-                    override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>) {
-                        if (!config.isAudioDuckingEnabled()) {
-                            if (duckingMultiplier < 0.99f) {
-                                handler.post {
-                                    duckingMultiplier = 1.0f
-                                    applyEffectiveMediaVolume()
-                                }
-                            }
-                            return
-                        }
-                        val speechActive = configs.any { cfg ->
-                            val u = cfg.audioAttributes.usage
-                            u == android.media.AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY ||
-                                u == android.media.AudioAttributes.USAGE_ASSISTANT ||
-                                u == android.media.AudioAttributes.USAGE_NOTIFICATION
-                        }
-                        handler.post {
-                            if (speechActive) {
-                                handler.removeCallbacks(duckRestoreRunnable)
-                                speechDuckUntilMs = System.currentTimeMillis() + 3000L
-                                duckingMultiplier = 0.25f
-                                applyEffectiveMediaVolume()
-                            } else {
-                                handler.removeCallbacks(duckRestoreRunnable)
-                                handler.postDelayed(duckRestoreRunnable, 350L)
-                            }
-                        }
-                    }
-                }, handler)
             }
         }
         runCatching {
@@ -724,32 +707,45 @@ class PlayerController(
         }
     }
 
-    fun notifySpeechDucking(durationMs: Long = 1600L) {
+    fun notifySpeechDucking(durationMs: Long = 1400L) {
         if (!config.isAudioDuckingEnabled()) return
-        speechDuckUntilMs = max(speechDuckUntilMs, System.currentTimeMillis() + durationMs)
+        val dur = durationMs.coerceIn(250L, 6000L)
+        speechDuckUntilMs = max(speechDuckUntilMs, System.currentTimeMillis() + dur)
         updateDuckingState()
+    }
+
+    fun clearSpeechDucking() {
+        speechDuckUntilMs = 0L
+        handler.removeCallbacks(duckRestoreRunnable)
+        duckingMultiplier = 1.0f
+        applyEffectiveMediaVolume()
+        dsp.notifyOnlineVolumeChanged()
     }
 
     fun updateDuckingState() {
         handler.removeCallbacks(duckRestoreRunnable)
         if (!config.isAudioDuckingEnabled()) {
             duckingMultiplier = 1.0f
+            speechDuckUntilMs = 0L
             applyEffectiveMediaVolume()
+            dsp.notifyOnlineVolumeChanged()
             return
         }
         val now = System.currentTimeMillis()
         if (now < speechDuckUntilMs) {
-            duckingMultiplier = 0.25f
+            duckingMultiplier = 0.28f
             applyEffectiveMediaVolume()
-            handler.postDelayed(duckRestoreRunnable, (speechDuckUntilMs - now).coerceAtLeast(100L))
+            dsp.notifyOnlineVolumeChanged()
+            handler.postDelayed(duckRestoreRunnable, (speechDuckUntilMs - now).coerceAtLeast(120L))
         } else {
             duckingMultiplier = 1.0f
+            speechDuckUntilMs = 0L
             applyEffectiveMediaVolume()
+            dsp.notifyOnlineVolumeChanged()
         }
     }
 
     fun attachTouchDuckingDetector(rootView: View?) {
-        // Handled globally via MainActivity.dispatchTouchEvent + ensureAudioFocusForPlayback
         ensureAudioFocusForPlayback()
     }
 
@@ -1658,6 +1654,139 @@ class PlayerController(
         shakeListener = null
     }
 
+    private var g2Active = false
+    private var g2StartX = 0f
+    private var g2StartY = 0f
+    private var g2LastX = 0f
+    private var g2LastY = 0f
+    private var g2Done = false
+    private var cDownX = 0f
+    private var cDownY = 0f
+    private var cDownAt = 0L
+    private var cIgnoreSwipe = false
+    private var lastPlayerGestureAtMs = 0L
+
+    private fun fireGestureOnce(key: String): Boolean {
+        if (!config.isGestureControlsEnabled()) return false
+        if (config.getGestureAction(key) == "none") return false
+        val now = System.currentTimeMillis()
+        if (now - lastPlayerGestureAtMs < 220L) return true
+        lastPlayerGestureAtMs = now
+        onExecuteGestureAction?.invoke(key)
+        return true
+    }
+
+    fun handlePlayerDispatchTouch(ev: MotionEvent): Boolean {
+        if (detectContinuousCompoundGesture(ev)) return true
+        if (!isDedicatedPlayerVisible() || isAnyChildDialogShowing() || !config.isGestureControlsEnabled()) {
+            g2Active = false
+            g2Done = false
+            return false
+        }
+        val density = activity.resources.displayMetrics.density
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                g2Active = false
+                g2Done = false
+                cDownX = ev.rawX
+                cDownY = ev.rawY
+                cDownAt = System.currentTimeMillis()
+                cIgnoreSwipe = false
+                idProgress?.let { sb ->
+                    val loc = IntArray(2)
+                    sb.getLocationOnScreen(loc)
+                    if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + sb.width &&
+                        ev.rawY >= loc[1] && ev.rawY <= loc[1] + sb.height
+                    ) {
+                        cIgnoreSwipe = true
+                    }
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (ev.pointerCount >= 2) {
+                    g2Active = true
+                    g2Done = false
+                    cIgnoreSwipe = true
+                    holdActive = false
+                    g2StartX = (ev.getX(0) + ev.getX(1)) / 2f
+                    g2StartY = (ev.getY(0) + ev.getY(1)) / 2f
+                    g2LastX = g2StartX
+                    g2LastY = g2StartY
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (g2Active && ev.pointerCount >= 2) {
+                    g2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                    g2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (g2Active) {
+                    if (ev.pointerCount >= 2) {
+                        g2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                        g2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                    }
+                    if (!g2Done) {
+                        val dx2 = g2LastX - g2StartX
+                        val dy2 = g2LastY - g2StartY
+                        val thr = 22f * density
+                        if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
+                            val key = if (dy2 < 0) "swipe_up" else "swipe_down"
+                            if (fireGestureOnce(key)) {
+                                g2Done = true
+                                return true
+                            }
+                        } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
+                            val key = if (dx2 > 0) "swipe_right" else "swipe_left"
+                            if (fireGestureOnce(key)) {
+                                g2Done = true
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (g2Active) {
+                    val handled = if (!g2Done) {
+                        val dx2 = g2LastX - g2StartX
+                        val dy2 = g2LastY - g2StartY
+                        val thr = 22f * density
+                        when {
+                            abs(dy2) >= thr && abs(dy2) >= abs(dx2) -> fireGestureOnce(if (dy2 < 0) "swipe_up" else "swipe_down")
+                            abs(dx2) >= thr && abs(dx2) > abs(dy2) -> fireGestureOnce(if (dx2 > 0) "swipe_right" else "swipe_left")
+                            else -> false
+                        }
+                    } else true
+                    g2Active = false
+                    g2Done = false
+                    if (handled) return true
+                }
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                val srOn = am?.isTouchExplorationEnabled == true
+                if (!srOn && !holdActive && !cIgnoreSwipe) {
+                    val dx = ev.rawX - cDownX
+                    val dy = ev.rawY - cDownY
+                    val absDx = abs(dx)
+                    val absDy = abs(dy)
+                    val dt = System.currentTimeMillis() - cDownAt
+                    val velX = (absDx / max(1L, dt).toFloat()) * 1000f
+                    val thr = 24f * density
+                    if (absDy >= thr && absDy > absDx * 1.1f && dt <= 550L) {
+                        if (fireGestureOnce(if (dy < 0) "swipe_up" else "swipe_down")) return true
+                    } else if (absDx >= thr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 480L || velX >= 200f * density)) {
+                        if (fireGestureOnce(if (dx > 0) "swipe_right" else "swipe_left")) return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                g2Active = false
+                g2Done = false
+            }
+        }
+        return false
+    }
+
     // --- Playing Area & Speed Button Gestures ---
     fun bindPlayerGestures() {
         val density = activity.resources.displayMetrics.density
@@ -1722,6 +1851,11 @@ class PlayerController(
             var twoFingerHandled = false
             var playingLastUpMs = 0L
 
+            playingArea.setOnClickListener {
+                if (System.currentTimeMillis() - playingLastUpMs > 250L) {
+                    setPlayerControlsHidden(!controlsHidden)
+                }
+            }
             playingArea.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
@@ -1752,7 +1886,7 @@ class PlayerController(
                             safeVibrate(25L)
                         }
                         holdRunnable = hr
-                        handler.postDelayed(hr, 320L)
+                        handler.postDelayed(hr, 280L)
                         true
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1770,15 +1904,19 @@ class PlayerController(
                     }
                     MotionEvent.ACTION_POINTER_UP -> {
                         if (twoFingerActive && !twoFingerHandled) {
+                            if (ev.pointerCount >= 2) {
+                                twoFingerLastX = (ev.getX(0) + ev.getX(1)) / 2f
+                                twoFingerLastY = (ev.getY(0) + ev.getY(1)) / 2f
+                            }
                             val dx2 = twoFingerLastX - twoFingerStartX
                             val dy2 = twoFingerLastY - twoFingerStartY
-                            val thr = 35f * density
-                            if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                            val thr = 22f * density
+                            if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
                                 twoFingerHandled = true
-                                onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down")
+                                fireGestureOnce(if (dy2 < 0) "swipe_up" else "swipe_down")
                             } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
                                 twoFingerHandled = true
-                                onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right")
+                                fireGestureOnce(if (dx2 > 0) "swipe_right" else "swipe_left")
                             }
                         }
                         true
@@ -1796,7 +1934,7 @@ class PlayerController(
                         val totalDx = cx - downX
                         val totalDy = cy - downY
                         val distDp = sqrt(totalDx * totalDx + totalDy * totalDy) / density
-                        if (!holdActive && distDp > 14f) {
+                        if (!holdActive && distDp > 18f) {
                             moved = true
                             holdRunnable?.let { handler.removeCallbacks(it) }
                             val slideMode = config.getSlideSeekMode()
@@ -1852,11 +1990,11 @@ class PlayerController(
                             if (!twoFingerHandled) {
                                 val dx2 = twoFingerLastX - twoFingerStartX
                                 val dy2 = twoFingerLastY - twoFingerStartY
-                                val thr = 35f * density
-                                if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
-                                    onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down")
+                                val thr = 22f * density
+                                if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
+                                    fireGestureOnce(if (dy2 < 0) "swipe_up" else "swipe_down")
                                 } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
-                                    onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right")
+                                    fireGestureOnce(if (dx2 > 0) "swipe_right" else "swipe_left")
                                 }
                             }
                             twoFingerActive = false
@@ -1868,6 +2006,33 @@ class PlayerController(
                             playingArea.contentDescription = "Playing"
                             safeVibrate(25L)
                             return@setOnTouchListener true
+                        }
+                        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                        val isTouchExplore = am?.isTouchExplorationEnabled == true
+                        if (!isTouchExplore && ev.actionMasked == MotionEvent.ACTION_UP && config.isGestureControlsEnabled()) {
+                            val dxF = ev.rawX - downX
+                            val dyF = ev.rawY - downY
+                            val absDx = abs(dxF); val absDy = abs(dyF)
+                            val dt = playingLastUpMs - downAt
+                            val velX = (absDx / max(1L, dt).toFloat()) * 1000f
+                            val swipeThr = 24f * density
+                            if (absDy >= swipeThr && absDy > absDx * 1.1f) {
+                                val gKey = if (dyF < 0) "swipe_up" else "swipe_down"
+                                if (fireGestureOnce(gKey)) {
+                                    scrubActive = false
+                                    idProgress?.progress = currentPosition
+                                    idStartTime?.text = formatTime(currentPosition)
+                                    return@setOnTouchListener true
+                                }
+                            } else if (absDx >= swipeThr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 520L || velX >= 180f * density)) {
+                                val gKey = if (dxF > 0) "swipe_right" else "swipe_left"
+                                if (fireGestureOnce(gKey)) {
+                                    scrubActive = false
+                                    idProgress?.progress = currentPosition
+                                    idStartTime?.text = formatTime(currentPosition)
+                                    return@setOnTouchListener true
+                                }
+                            }
                         }
                         if (scrubActive && ev.actionMasked == MotionEvent.ACTION_UP) {
                             val slideMode = config.getSlideSeekMode()
@@ -1881,26 +2046,6 @@ class PlayerController(
                             return@setOnTouchListener true
                         }
                         scrubActive = false
-                        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-                        val isTouchExplore = am?.isTouchExplorationEnabled == true
-                        if (!isTouchExplore && ev.actionMasked == MotionEvent.ACTION_UP) {
-                            val dxF = ev.rawX - downX
-                            val dyF = ev.rawY - downY
-                            val absDx = abs(dxF); val absDy = abs(dyF)
-                            if (absDy > absDx * 1.25f && absDy > 36f * density) {
-                                val gKey = if (dyF < 0) "swipe_up" else "swipe_down"
-                                if (config.isGestureControlsEnabled() && config.getGestureAction(gKey) != "none") {
-                                    onExecuteGestureAction?.invoke(gKey)
-                                    return@setOnTouchListener true
-                                }
-                            } else if (absDx > absDy * 1.25f && absDx > 36f * density) {
-                                val gKey = if (dxF > 0) "swipe_right" else "swipe_left"
-                                if (config.isGestureControlsEnabled() && config.getGestureAction(gKey) != "none") {
-                                    onExecuteGestureAction?.invoke(gKey)
-                                    return@setOnTouchListener true
-                                }
-                            }
-                        }
                         val now = System.currentTimeMillis()
                         if (!isTouchExplore && !moved && now - lastTapAt < 320L && abs(ev.rawX - lastTapX) < 60f * density) {
                             lastTapAt = 0L
@@ -1924,108 +2069,44 @@ class PlayerController(
             }
 
             playingArea.isFocusable = true
-            playingArea.setOnClickListener {
-                if (System.currentTimeMillis() - playingLastUpMs > 250L) {
-                    setPlayerControlsHidden(!controlsHidden)
-                }
-            }
-            playingArea.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            val scrollDelegate = object : View.AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.isScrollable = true
                     info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
                     info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
+                    }
                 }
                 override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
                     when (action) {
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
-                            onExecuteGestureAction?.invoke("swipe_up"); return true
+                            return fireGestureOnce("swipe_up")
                         }
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
-                            onExecuteGestureAction?.invoke("swipe_down"); return true
+                            return fireGestureOnce("swipe_down")
+                        }
+                        else -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                when (action) {
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> return fireGestureOnce("swipe_up")
+                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_down")
+                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_LEFT.id -> return fireGestureOnce("swipe_left")
+                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> return fireGestureOnce("swipe_right")
+                                }
+                            }
                         }
                     }
                     return super.performAccessibilityAction(host, action, args)
                 }
             }
+            playingArea.accessibilityDelegate = scrollDelegate
+            layoutPlayerView?.accessibilityDelegate = scrollDelegate
         }
-
-        // Bind directional + 2-finger swipes on player container & bottom bar so swipes anywhere in player work seamlessly
-        fun bindContainerSwipe(targetView: View?, consumeDown: Boolean) {
-            targetView ?: return
-            var gDownX = 0f; var gDownY = 0f; var gTwoF = false
-            var g2StartX = 0f; var g2StartY = 0f; var g2LastX = 0f; var g2LastY = 0f; var g2Done = false
-            targetView.setOnTouchListener { _, ev ->
-                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-                val srOn = am?.isTouchExplorationEnabled == true
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        gDownX = ev.rawX; gDownY = ev.rawY; gTwoF = false; g2Done = false
-                        consumeDown
-                    }
-                    MotionEvent.ACTION_POINTER_DOWN -> {
-                        if (ev.pointerCount >= 2) {
-                            gTwoF = true; g2Done = false
-                            g2StartX = (ev.getX(0) + ev.getX(1)) / 2f
-                            g2StartY = (ev.getY(0) + ev.getY(1)) / 2f
-                            g2LastX = g2StartX; g2LastY = g2StartY
-                        }
-                        false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (gTwoF && ev.pointerCount >= 2) {
-                            g2LastX = (ev.getX(0) + ev.getX(1)) / 2f
-                            g2LastY = (ev.getY(0) + ev.getY(1)) / 2f
-                        }
-                        false
-                    }
-                    MotionEvent.ACTION_POINTER_UP -> {
-                        if (gTwoF && !g2Done) {
-                            val dx2 = g2LastX - g2StartX; val dy2 = g2LastY - g2StartY
-                            val thr = 35f * density
-                            if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
-                                g2Done = true; onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down"); return@setOnTouchListener true
-                            } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
-                                g2Done = true; onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right"); return@setOnTouchListener true
-                            }
-                        }
-                        false
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        if (gTwoF) {
-                            if (!g2Done) {
-                                val dx2 = g2LastX - g2StartX; val dy2 = g2LastY - g2StartY
-                                val thr = 35f * density
-                                if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
-                                    onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down"); gTwoF = false; return@setOnTouchListener true
-                                } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
-                                    onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right"); gTwoF = false; return@setOnTouchListener true
-                                }
-                            }
-                            gTwoF = false; return@setOnTouchListener consumeDown
-                        }
-                        if (!srOn && config.isGestureControlsEnabled()) {
-                            val dx = ev.rawX - gDownX; val dy = ev.rawY - gDownY
-                            val thr = 36f * density
-                            if (abs(dy) > abs(dx) * 1.25f && abs(dy) > thr) {
-                                val k = if (dy < 0) "swipe_up" else "swipe_down"
-                                if (config.getGestureAction(k) != "none") { onExecuteGestureAction?.invoke(k); return@setOnTouchListener true }
-                            } else if (abs(dx) > abs(dy) * 1.25f && abs(dx) > thr) {
-                                val k = if (dx > 0) "swipe_right" else "swipe_left"
-                                if (config.getGestureAction(k) != "none") { onExecuteGestureAction?.invoke(k); return@setOnTouchListener true }
-                            }
-                        }
-                        consumeDown
-                    }
-                    else -> consumeDown
-                }
-            }
-        }
-        bindContainerSwipe(layoutPlayerView, true)
-        bindContainerSwipe(playerBottomControlsGroup, false)
-        bindContainerSwipe(idSongName, false)
-        bindContainerSwipe(idStartTime, false)
-        bindContainerSwipe(idEndTime, false)
 
         // Accessibility (TalkBack / Jieshuo) SeekBar swipe up/down & volume scrubbing
         idProgress?.accessibilityDelegate = object : View.AccessibilityDelegate() {

@@ -115,6 +115,10 @@ class AiAssistantManager(
     var onOpenPlaylists: (() -> Unit)? = null
     var onOpenFavorites: (() -> Unit)? = null
     var onUpdateBgLivePref: ((Boolean) -> Unit)? = null
+    var onGetFileInfo: ((String) -> String)? = null
+    var onListFolderFiles: ((String, String) -> String)? = null
+    var onCreatePlaylistByName: ((String) -> String)? = null
+    var onSetSeekInterval: ((String, Int, String) -> String)? = null
 
     val pendingMediaChoices = mutableListOf<PendingMediaChoice>()
 
@@ -275,6 +279,10 @@ class AiAssistantManager(
             runCatching { ttsObj?.language = Locale.forLanguageTag(langCode) }
         }
 
+        if (config.isAudioDuckingEnabled()) {
+            player.notifySpeechDucking(4500L)
+        }
+
         val chunks = splitSpeechChunks(clean, 600)
         val params = Bundle().apply {
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, streamType)
@@ -284,23 +292,24 @@ class AiAssistantManager(
             ttsObj?.speak(chunk, mode, params, "amp_tts_$idx")
         }
 
-        if (onDone != null) {
-            val poll = object : Runnable {
-                override fun run() {
-                    if (ttsObj?.isSpeaking == true) {
-                        handler.postDelayed(this, if (profile == "live") 130L else 300L)
-                    } else {
-                        onDone()
-                    }
+        val poll = object : Runnable {
+            override fun run() {
+                if (ttsObj?.isSpeaking == true) {
+                    if (config.isAudioDuckingEnabled()) player.notifySpeechDucking(2500L)
+                    handler.postDelayed(this, if (profile == "live") 130L else 260L)
+                } else {
+                    player.clearSpeechDucking()
+                    onDone?.invoke()
                 }
             }
-            handler.postDelayed(poll, 250L)
         }
+        handler.postDelayed(poll, 240L)
     }
 
     fun stopSpeaking() {
         runCatching { ttsObj?.stop() }
         liveIsSpeaking = false
+        player.clearSpeechDucking()
     }
 
     private fun cleanForSpeech(raw: String, readEmoji: Boolean): String {
@@ -420,13 +429,54 @@ class AiAssistantManager(
         return if (anyKey) sb.toString().trim() else "No API keys configured."
     }
 
+    private fun applyDspChangeFromAi() {
+        dsp.state.enabled = true
+        dsp.saveDspState()
+        val sid = if (onlineStream.isOnlineStreamActive) 0 else (player.mediaPlayer?.audioSessionId ?: 0)
+        dsp.applyAudioFxToSession(sid)
+        dsp.applyRateToActiveTarget()
+        if (!onlineStream.isOnlineStreamActive && player.isPlaying && player.currentSoundFilePath != null) {
+            val needEngine = dsp.computeReverbPlan() != null
+            if (needEngine != dsp.isEngineMode) {
+                dsp.syncEngineState(player.currentSoundFilePath, player.currentPosition.toLong(), true)
+            }
+        }
+    }
+
     fun tryExecuteLocalPersonalCommand(rawInput: String, allowButtonMatch: Boolean = true): String? {
         val cmdMap = getCommandsMap()
         val low = normalizeHindiDigits(rawInput.lowercase().trim())
         if (low.isEmpty()) return null
 
-        // Capability guard
-        if (low.contains("सकते हो") || low.contains("can you ") || low.contains("kya tum ")) return null
+        fun matches(key: String): Boolean {
+            val phrases = cmdMap[key] ?: return false
+            return phrases.any { low.contains(it) }
+        }
+
+        // Strict delete refusal (always enforced regardless of mode)
+        val wantsDeleteVerb = matches("delete_refuse") ||
+            Regex("\\b(delete|erase|unlink|wipe|destroy|remove)\\b|डिलीट|मिटा|हटा दो|खत्म कर").containsMatchIn(low)
+        val isBenignNonFileDelete = low.contains("bookmark") || low.contains("effect") ||
+            low.contains("preset") || low.contains("favorite") || low.contains("favourite") ||
+            low.contains("history") || low.contains("sleep timer") || low.contains("इफेक्ट") || low.contains("बुकमार्क")
+        if (wantsDeleteVerb && !isBenignNonFileDelete) {
+            return "I cannot delete any file or folder."
+        }
+
+        // Respect Personal Assistant toggle for non-safety actions
+        if (!sp.getBoolean("personal_assistant", true)) return null
+
+        // Capability guard or open-ended explanatory questions -> let cloud AI answer naturally
+        if (low.contains("सकते हो") || low.contains("can you ") || low.contains("kya tum ") ||
+            low.contains("explain") || low.contains("summarize") || low.contains("transcribe") ||
+            low.contains("samjhao") || low.contains("describe")) {
+            return null
+        }
+
+        // Multi-clause chained instructions -> route to LLM multi-command planner unless simple
+        val isMultiClause = low.contains(" and ") || low.contains(" then ") || low.contains(" aur ") ||
+            low.contains(" और ") || low.contains(" फिर ") || low.contains(" भी ")
+        if (isMultiClause) return null
 
         // Pending media choice disambiguation
         if (pendingMediaChoices.isNotEmpty()) {
@@ -447,14 +497,6 @@ class AiAssistantManager(
             }
         }
 
-        fun matches(key: String): Boolean {
-            val phrases = cmdMap[key] ?: return false
-            return phrases.any { low.contains(it) }
-        }
-
-        // Delete refuse
-        if (matches("delete_refuse")) return "I cannot delete any file or folder."
-
         // End live mode
         if (matches("end_live")) {
             stopLiveMode(false)
@@ -466,7 +508,7 @@ class AiAssistantManager(
 
         // Sleep timer
         if (matches("sleep_timer")) {
-            val isOff = low.contains("off") || low.contains("बंद") || low.contains("cancel")
+            val isOff = low.contains("off") || low.contains("बंद") || low.contains("cancel") || low.contains("band")
             if (isOff) {
                 if (isSettingsTarget) player.setGlobalSleepTimer(0) else player.cancelCurrentTrackSleepTimer()
                 return "Sleep timer turned off."
@@ -486,10 +528,10 @@ class AiAssistantManager(
                 return "Settings rewind interval updated."
             }
             if (sec > 0) {
-                player.seekToPosition(player.currentPosition - sec * 1000)
+                if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(-sec * 1000) else player.seekToPosition(player.currentPosition - sec * 1000)
                 return "Rewound $sec seconds."
             }
-            player.rewind10Seconds()
+            if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(-config.getRewindIntervalMs().toInt()) else player.rewind10Seconds()
             return "Rewound."
         }
         if (matches("forward")) {
@@ -500,51 +542,124 @@ class AiAssistantManager(
                 return "Settings forward interval updated."
             }
             if (sec > 0) {
-                player.seekToPosition(player.currentPosition + sec * 1000)
+                if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(sec * 1000) else player.seekToPosition(player.currentPosition + sec * 1000)
                 return "Forwarded $sec seconds."
             }
-            player.fastForward10Seconds()
+            if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(config.getForwardIntervalMs().toInt()) else player.fastForward10Seconds()
             return "Forwarded."
         }
 
-        // Quick UI nav
+        // Close player
         if (matches("close_player")) {
-            onClosePlayer?.invoke()
+            if (onlineStream.isOnlineStreamActive) onlineStream.closeOnlinePlayer() else onClosePlayer?.invoke()
             return "Player closed."
         }
+
+        // Bookmarks / Favorites / Playlists shortcuts
+        val wantsOpen = low.contains("open") || low.contains("khol") || low.contains("खोल") || low.contains("dikha") || low.contains("दिखा") || low.contains("show") || low.contains("जाओ")
+        if (wantsOpen && (low.contains("bookmark") || low.contains("बुकमार्क"))) {
+            aiDlg?.dismiss()
+            onOpenBookmarks?.invoke()
+            return "Opened Bookmarks."
+        }
+        if (wantsOpen && (low.contains("favorite") || low.contains("favourite") || low.contains("फेवरेट"))) {
+            aiDlg?.dismiss()
+            onOpenFavorites?.invoke()
+            return "Opened Favorites."
+        }
+        if (wantsOpen && (low.contains("playlist") || low.contains("प्लेलिस्ट"))) {
+            aiDlg?.dismiss()
+            onOpenPlaylists?.invoke()
+            return "Opened Playlists."
+        }
+
+        // Create playlist
+        if ((low.contains("create") || low.contains("make") || low.contains("new") || low.contains("बना") || low.contains("bana")) &&
+            (low.contains("playlist") || low.contains("प्लेलिस्ट"))) {
+            val plName = rawInput.replace(Regex("(?i)(create|make|new|a|playlist|name|called|named|नई|प्लेलिस्ट|बनाओ|बना दो|का|नाम)"), " ")
+                .replace(Regex("\\s+"), " ").trim()
+            if (plName.isNotEmpty()) {
+                return onCreatePlaylistByName?.invoke(plName) ?: "Created playlist $plName."
+            }
+        }
+
+        // Open Settings screen or specific section
+        if (matches("open_settings") || (wantsOpen && isSettingsTarget)) {
+            val section = when {
+                low.contains("equalizer") || low.contains("इक्वलाइ") -> "equalizer"
+                low.contains("gesture") || low.contains("जेस्चर") -> "gestures"
+                low.contains("library") || low.contains("लाइब्रेरी") -> "library"
+                low.contains("navigation") || low.contains("नेविगेशन") -> "navigation"
+                low.contains("update") || low.contains("अपडेट") -> "updates"
+                low.contains("backup") || low.contains("restore") || low.contains("बैकअप") -> "backup"
+                low.contains("permission") || low.contains("परमिशन") -> "permissions"
+                low.contains("about") -> "about"
+                low.contains("ai") || low.contains("एआई") -> "ai"
+                else -> "playback"
+            }
+            aiDlg?.dismiss()
+            onOpenSettingsSection?.invoke(section)
+            return "Opened $section settings."
+        }
+
+        // Open Folder by name
+        if (wantsOpen && (low.contains("folder") || low.contains("फोल्डर"))) {
+            val allFolders = config.scanAllDeviceMediaFolders("all", false)
+            val matchedFolder = allFolders.firstOrNull { low.contains(it.name.lowercase(Locale.US)) }
+            if (matchedFolder != null && onOpenFolderByName?.invoke(matchedFolder.name) == true) {
+                aiDlg?.dismiss()
+                return "Opened folder ${matchedFolder.name}."
+            }
+        }
+
+        // Open Tab
         if (matches("open_tab")) {
             val tab = when {
                 low.contains("audio") || low.contains("ऑडियो") -> "audio"
                 low.contains("video") || low.contains("वीडियो") -> "video"
                 low.contains("setting") || low.contains("सेटिंग") -> "settings"
-                low.contains("favorite") || low.contains("फेवरेट") -> "favorites"
+                low.contains("favorite") || low.contains("favourite") || low.contains("फेवरेट") -> "favorites"
+                low.contains("bookmark") || low.contains("बुकमार्क") -> "bookmarks"
                 low.contains("playlist") || low.contains("प्लेलिस्ट") -> "playlists"
                 low.contains("online") || low.contains("ऑनलाइन") -> "online_stream"
                 else -> "home"
             }
+            aiDlg?.dismiss()
             onOpenTab?.invoke(tab)
             return "Opened $tab."
         }
-        if (matches("open_settings")) {
-            val section = when {
-                low.contains("equalizer") || low.contains("इक्वलाइ") -> "equalizer"
-                low.contains("gesture") || low.contains("जेस्चर") -> "gestures"
-                low.contains("library") -> "library"
-                low.contains("navigation") -> "navigation"
-                else -> "playback"
-            }
-            onOpenSettingsSection?.invoke(section)
-            return "Opened settings."
+
+        // Check file info / details / current track
+        val wantsFileCheck = low.contains("file info") || low.contains("file details") ||
+            low.contains("check file") || low.contains("check video") || low.contains("check audio") ||
+            low.contains("video details") || low.contains("audio details") || low.contains("file size") ||
+            low.contains("फाइल का नाम") || low.contains("वीडियो का नाम") || low.contains("फाइल डिटेल") ||
+            low.contains("kitne mb") || low.contains("कितने एमबी") ||
+            ((low.contains("check") || low.contains("batao") || low.contains("बताओ")) &&
+                (low.contains("name") || low.contains("naam") || low.contains("नाम") || low.contains("size") || low.contains("साइज")))
+        if (wantsFileCheck) {
+            val queryClean = rawInput.replace(Regex("(?i)(check|file|video|audio|info|details|name|size|of|the|this|my|ka|ki|ke|batao|karo|फाइल|वीडियो|ऑडियो|का|की|के|नाम|साइज|चेक|बताओ|करो|डिटेल)"), " ")
+                .replace(Regex("\\s+"), " ").trim()
+            val info = onGetFileInfo?.invoke(queryClean)
+            if (!info.isNullOrBlank()) return info
         }
 
         if (matches("play_last_track")) return onPlayLastTrack?.invoke() ?: "Playing last track."
         if (matches("current_file")) {
             val p = player.currentSoundFilePath
-            return if (p != null) "Currently ${if (player.isPlaying) "playing" else "paused"}: ${File(p).name}" else "No track is active."
+            return if (p != null) {
+                val f = File(p)
+                val mb = String.format(Locale.US, "%.2f MB", f.length() / (1024.0 * 1024.0))
+                "Currently ${if (player.isPlaying) "playing" else "paused"}: ${f.name} ($mb, ${player.formatTime(player.currentPosition)} / ${player.formatTime(player.totalDuration)})"
+            } else "No track is active."
         }
-        if (matches("next")) { player.playNextTrack(); return "Next track." }
-        if (matches("previous")) { player.playPreviousTrack(); return "Previous track." }
-        if (matches("pause")) { if (player.isPlaying) player.stopPauseButtonClicked(true); return "Paused." }
+        if (matches("next")) { if (onlineStream.isOnlineStreamActive) onlineStream.playNext() else player.playNextTrack(); return "Next track." }
+        if (matches("previous")) { if (onlineStream.isOnlineStreamActive) onlineStream.playPrev() else player.playPreviousTrack(); return "Previous track." }
+        if (matches("pause")) {
+            if (onlineStream.isOnlineStreamActive) onlineStream.togglePlayPause()
+            else if (player.isPlaying) player.stopPauseButtonClicked(true)
+            return "Paused."
+        }
         if (matches("bg_play")) {
             val on = player.togglePlayerBackgroundPlay()
             return "Background Play ${if (on) "ON" else "OFF"}"
@@ -563,15 +678,96 @@ class AiAssistantManager(
         }
         if (matches("favorite")) return onToggleFavorite?.invoke() ?: "Favorite toggled."
         if (matches("orientation")) { player.toggleVideoOrientation(); return "Orientation changed." }
-        if (matches("equalizer")) { dsp.showEqualizerDialog("player"); return "Opened Equalizer." }
+        if (matches("equalizer") && wantsOpen) { dsp.showEqualizerDialog(if (onlineStream.isOnlineStreamActive) "online" else "player"); return "Opened Equalizer." }
         if (matches("reset_equalizer")) { dsp.resetAll(); return "Equalizer reset." }
         if (matches("ab_loop")) { player.toggleLoopMode(); return "Loop toggled." }
         if (matches("click_focused")) {
             if (onClickFocused?.invoke() == true) return "Clicked focused item."
         }
 
+        // Quick Setting toggles (Ducking, Background Play, Fade, Keep Screen On, Mute Video, Gestures, Mini Player)
+        val hasToggleVerb = low.contains(" on") || low.contains(" off") || low.contains("enable") || low.contains("disable") ||
+            low.contains("turn on") || low.contains("turn off") || low.contains("band") || low.contains("chalu") ||
+            low.contains("बंद") || low.contains("चालू") || low.contains("ऑन") || low.contains("ऑफ")
+        if (hasToggleVerb) {
+            val turnOn = !(low.contains("off") || low.contains("disable") || low.contains("band") || low.contains("बंद") || low.contains("ऑफ"))
+            when {
+                low.contains("ducking") || low.contains("डकिंग") -> {
+                    config.setAudioDuckingEnabled(turnOn)
+                    player.updateDuckingState()
+                    return "Audio Ducking ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("background") || low.contains("bg play") || low.contains("बैकग्राउंड") -> {
+                    config.sp.edit().putBoolean("bg_play_enabled", turnOn).apply()
+                    return "Background Play ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("fade") || low.contains("फेड") -> {
+                    config.setFadeInOutEnabled(turnOn)
+                    return "Fade In/Out ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("keep screen") || low.contains("स्क्रीन ऑन") -> {
+                    config.setVideoKeepScreenOnEnabled(turnOn)
+                    return "Keep Screen On ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("mute") || low.contains("म्यूट") -> {
+                    config.setVideoMuteOnStartEnabled(turnOn)
+                    return "Mute Video on Start ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("gesture") || low.contains("जेस्चर") -> {
+                    config.sp.edit().putBoolean("gesture_controls_enabled", turnOn).apply()
+                    return "Gesture Controls ${if (turnOn) "ON" else "OFF"}."
+                }
+                low.contains("mini player") || low.contains("मिनी प्लेयर") -> {
+                    config.sp.edit().putBoolean("mini_player_enabled", turnOn).apply()
+                    return "Mini Player ${if (turnOn) "ON" else "OFF"}."
+                }
+            }
+        }
+
+        // Quick Speed / Pitch command
+        if ((low.contains("speed") || low.contains("स्पीड")) && (low.contains("normal") || low.contains("नॉर्मल") || low.contains("reset") || Regex("\\d+(\\.\\d+)?").containsMatchIn(low))) {
+            val spd = if (low.contains("normal") || low.contains("नॉर्मल") || low.contains("reset")) 1.0f
+            else Regex("(\\d+(?:\\.\\d+)?)").find(low)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.25f, 3.0f) ?: 1.0f
+            player.applyPlaybackSpeed(spd)
+            return "Playback speed set to ${String.format(Locale.US, "%.2fx", spd)}."
+        }
+        if ((low.contains("pitch") || low.contains("पिच")) && (low.contains("normal") || low.contains("नॉर्मल") || low.contains("reset") || Regex("\\d+(\\.\\d+)?").containsMatchIn(low))) {
+            val ptc = if (low.contains("normal") || low.contains("नॉर्मल") || low.contains("reset")) 1.0f
+            else Regex("(\\d+(?:\\.\\d+)?)").find(low)?.groupValues?.getOrNull(1)?.toFloatOrNull()?.coerceIn(0.25f, 3.0f) ?: 1.0f
+            player.playbackPitch = ptc
+            dsp.applyRateToActiveTarget()
+            player.updateSpeedAndPitchButtonText()
+            return "Pitch set to ${String.format(Locale.US, "%.2fx", ptc)}."
+        }
+
+        // Quick EQ preset / Audio Effect / Voice preset application
+        val wantsFxCmd = low.contains("effect") || low.contains("equalizer") || low.contains("eq") ||
+            low.contains("voice") || low.contains("लगाओ") || low.contains("लगा दो") || low.contains("lagao") ||
+            low.contains("apply") || low.contains("इफेक्ट") || low.contains("आवाज")
+        if (wantsFxCmd) {
+            val matchedFx = dsp.audioEffects.firstOrNull { low.contains(it.label.lowercase(Locale.US)) || low.contains(it.id.lowercase(Locale.US).replace("_", " ")) }
+            if (matchedFx != null) {
+                if (!dsp.state.effects.contains(matchedFx.id)) dsp.state.effects.add(matchedFx.id)
+                applyDspChangeFromAi()
+                return "Applied ${matchedFx.label} effect."
+            }
+            val matchedEq = dsp.eqPresets.firstOrNull { it.name.lowercase(Locale.US) != "normal" && low.contains(it.name.lowercase(Locale.US)) }
+            if (matchedEq != null) {
+                dsp.state.eqPreset = matchedEq.name
+                dsp.state.bands = matchedEq.bands.copyOf()
+                applyDspChangeFromAi()
+                return "Equalizer preset set to ${matchedEq.name}."
+            }
+            val matchedVc = dsp.voicePresets.firstOrNull { it.id != "normal" && low.contains(it.label.lowercase(Locale.US)) }
+            if (matchedVc != null) {
+                dsp.state.voiceId = matchedVc.id
+                applyDspChangeFromAi()
+                return "Voice preset set to ${matchedVc.label}."
+            }
+        }
+
         // Smart folder count, list, ordinal track query & playback (English + Hindi/Hinglish)
-        if (low.contains("most played") || low.contains("favorite song") || low.contains("favourite song") || low.contains("sabse jyada") || low.contains("सबसे ज्यादा") || low.contains("फेवरेट")) {
+        if (low.contains("most played") || low.contains("favorite song") || low.contains("favourite song") || low.contains("sabse jyada") || low.contains("सबसे ज्यादा") || (low.contains("फेवरेट") && !wantsOpen)) {
             val favs = config.loadFavoritesList().filter { File(it).exists() }
             val recent = config.loadRecentList().filter { File(it).exists() }
             val target = favs.firstOrNull() ?: recent.firstOrNull()
@@ -581,11 +777,11 @@ class AiAssistantManager(
             }
             return "No favorite or recently played track found."
         }
-        if (low.contains("list my folders") || low.contains("how many songs") || low.contains("how many videos") || low.contains("kitni video") || low.contains("kitne gane") || low.contains("कितनी वीडियो") || low.contains("कितने गाने") || low.contains("folder")) {
+        if (low.contains("list my folders") || low.contains("how many songs") || low.contains("how many videos") || low.contains("kitni video") || low.contains("kitne gane") || low.contains("कितनी वीडियो") || low.contains("कितने गाने") || low.contains("folder") || low.contains("फोल्डर")) {
             val allFolders = config.scanAllDeviceMediaFolders("all", false)
             if (low.contains("list my folders") || (low.contains("how many songs") && !low.contains("folder"))) {
                 val total = allFolders.sumOf { it.count }
-                val summary = allFolders.take(10).joinToString(", ") { "${it.name} (${it.count})" }
+                val summary = allFolders.take(12).joinToString(", ") { "${it.name} (${it.count})" }
                 return "Total $total media files across ${allFolders.size} folders: $summary"
             }
             val matchedFolder = allFolders.firstOrNull { low.contains(it.name.lowercase(Locale.US)) }
@@ -615,11 +811,17 @@ class AiAssistantManager(
                     }
                     return "Track #${ordinalIdx + 1} in ${matchedFolder.name} is ${f.name}."
                 }
+                val listRes = onListFolderFiles?.invoke(matchedFolder.name, "all")
+                if (!listRes.isNullOrBlank()) return listRes
             }
         }
 
-        // Play media by name
-        if (matches("play")) {
+        // Play media by name (guarded against questions/settings/rename/move)
+        val isNonPlayIntent = low.contains("?") || low.contains("rename") || low.contains("move") ||
+            low.contains("setting") || low.contains("equalizer") || low.contains("ducking") ||
+            low.contains("folder") || low.contains("check") || low.contains("name") ||
+            low.contains("size") || low.contains("kitn") || low.contains("kya") || low.contains("kaun")
+        if (!isNonPlayIntent && matches("play")) {
             val cleaned = low
                 .replace(Regex("(play|चलाओ|चला दो|बजाओ|सुनाओ|प्ले करो|प्ले|song|गाना|वीडियो|video|audio|ऑडियो|please|भाई)"), " ")
                 .replace(Regex("\\s+"), " ")
@@ -759,42 +961,59 @@ class AiAssistantManager(
             return Triple(false, "No API key configured. Open Settings -> API Keys to add a free Gemini or Groq key.", "")
         }
 
+        val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
+        val eligibleProviders = if (hasMedia) enabled.filter { it.kind == "gemini" } else enabled
+        if (hasMedia && eligibleProviders.isEmpty()) {
+            return Triple(false, "Audio/video analysis requires a Google Gemini API key. Open AI Settings -> API Settings to add one.", "")
+        }
+
         val lastSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
         val attempts = mutableListOf<Pair<AiProviderDef, String>>()
+        val nowMs = System.currentTimeMillis()
         if (lastSel != "AUTO" && lastSel.contains("|")) {
             val pid = lastSel.substringBefore("|")
             val mod = lastSel.substringAfter("|")
-            val p = enabled.firstOrNull { it.id == pid }
-            if (p != null) {
+            val p = eligibleProviders.firstOrNull { it.id == pid }
+            val cooled = (providerCooldownUntil[pid] ?: 0L) > nowMs
+            if (p != null && !cooled) {
                 if (!isNonChatModel(mod)) attempts.add(p to mod)
-                for (m in p.defaultModels) {
-                    if (m != mod && !isNonChatModel(m)) attempts.add(p to m)
+                if (!hasMedia) {
+                    for (m in p.defaultModels) {
+                        if (m != mod && !isNonChatModel(m)) attempts.add(p to m)
+                    }
                 }
             }
         }
-        val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
-        val sorted = if (hasMedia) {
-            enabled.sortedByDescending { if (it.id == "gemini") 100 else 0 }
-        } else {
-            enabled.sortedByDescending { p ->
-                val cd = providerCooldownUntil[p.id] ?: 0L
-                if (System.currentTimeMillis() < cd) -100 else if (p.id == "gemini") 10 else 5
+        val sorted = eligibleProviders.sortedByDescending { p ->
+            val cd = providerCooldownUntil[p.id] ?: 0L
+            when {
+                nowMs < cd -> -100
+                p.id == "gemini" -> 20
+                p.id == "groq" -> 12
+                else -> 5
             }
         }
         for (p in sorted) {
             val pref = sp.getString("pref_${p.id}", null)?.takeIf { !isNonChatModel(it) }
-            val candModels = (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(3)).distinct()
-            for (m in candModels) {
+            val baseCands = if (hasMedia) {
+                (listOfNotNull(pref) + p.defaultModels.filter { !it.contains("pro", true) } + p.defaultModels).distinct()
+            } else {
+                (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(2)).distinct()
+            }
+            for (m in baseCands) {
                 if (!isNonChatModel(m) && attempts.none { it.first.id == p.id && it.second == m }) {
                     attempts.add(p to m)
                 }
             }
         }
 
+        val cappedAttempts = attempts.take(if (hasMedia) 2 else 4)
         val errors = mutableListOf<String>()
-        for ((prov, model) in attempts) {
+        val failedUploadKeys = mutableSetOf<String>()
+        for ((prov, model) in cappedAttempts) {
             if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             val key = getActiveApiKey(prov.id)
+            if (hasMedia && failedUploadKeys.contains(key)) continue
             val res = if (prov.kind == "gemini") {
                 callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap, reqToken, onUploadComplete)
             } else {
@@ -802,7 +1021,12 @@ class AiAssistantManager(
             }
             if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             if (res.first) return Triple(true, res.second, "${prov.name} ($model)")
-            errors.add("${prov.name} ($model): ${res.second}")
+            if (res.second.startsWith("UPLOAD_FAIL:")) {
+                failedUploadKeys.add(key)
+                errors.add(res.second.removePrefix("UPLOAD_FAIL:").trim())
+            } else {
+                errors.add("${prov.name} ($model): ${res.second}")
+            }
         }
         return Triple(false, "All configured AI providers failed:\n${errors.take(3).joinToString("\n")}", "")
     }
@@ -833,8 +1057,8 @@ class AiAssistantManager(
             val initUrl = URL("https://generativelanguage.googleapis.com/upload/v1beta/files?key=$apiKey")
             val initConn = (initUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 30_000
+                connectTimeout = 15_000
+                readTimeout = 20_000
                 doOutput = true
                 setRequestProperty("X-Goog-Upload-Protocol", "resumable")
                 setRequestProperty("X-Goog-Upload-Command", "start")
@@ -850,7 +1074,7 @@ class AiAssistantManager(
 
             val upConn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 25_000
+                connectTimeout = 15_000
                 readTimeout = 180_000
                 doOutput = true
                 setFixedLengthStreamingMode(totalBytes)
@@ -859,12 +1083,12 @@ class AiAssistantManager(
                 setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
             }
             activeConn = upConn
-            val buf = ByteArray(524_288) // 512 KB buffer for fastest streaming upload
+            val buf = ByteArray(1_048_576) // 1 MB buffer for fastest streaming upload
             var sent = 0L
             var lastPct = -1
             var lastPostAt = 0L
-            java.io.BufferedInputStream(file.inputStream(), 524_288).use { ins ->
-                java.io.BufferedOutputStream(upConn.outputStream, 524_288).use { outs ->
+            java.io.BufferedInputStream(file.inputStream(), 1_048_576).use { ins ->
+                java.io.BufferedOutputStream(upConn.outputStream, 1_048_576).use { outs ->
                     while (true) {
                         if (reqToken != activeGenToken) return null
                         val n = ins.read(buf)
@@ -902,8 +1126,8 @@ class AiAssistantManager(
             val fileName = fileObj.optString("name")
             var state = fileObj.optString("state", "ACTIVE")
             var tries = 0
-            while (state == "PROCESSING" && tries < 100 && reqToken == activeGenToken) {
-                Thread.sleep(300L)
+            while (state == "PROCESSING" && tries < 150 && reqToken == activeGenToken) {
+                Thread.sleep(200L)
                 tries++
                 val chk = URL("https://generativelanguage.googleapis.com/v1beta/$fileName?key=$apiKey").openConnection() as HttpURLConnection
                 activeConn = chk
@@ -911,8 +1135,9 @@ class AiAssistantManager(
                 chk.readTimeout = 10_000
                 val chkText = chk.inputStream.bufferedReader().use { it.readText() }
                 state = JSONObject(chkText).optString("state", "ACTIVE")
+                if (state == "FAILED") return null
             }
-            if (reqToken != activeGenToken) return null
+            if (reqToken != activeGenToken || state == "FAILED") return null
             if (fileUri.isNotEmpty()) {
                 uploadedFileCache[file.absolutePath] = fileUri to System.currentTimeMillis()
                 fileUri
@@ -950,15 +1175,16 @@ class AiAssistantManager(
                 userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b64)))
             }
             var uploadSignalSent = false
+            val inlineLimit = 4_500_000L
             for ((idx, f) in attachFiles.withIndex()) {
                 if (reqToken != activeGenToken) return false to "Stopped"
-                if (!f.exists()) continue
+                if (!f.exists()) return false to "UPLOAD_FAIL: File missing (${f.name})"
                 val mime = guessMime(f.name)
-                if (f.length() <= 1_500_000L) {
+                if (f.length() <= inlineLimit) {
                     val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
                     userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", mime).put("data", b64)))
                 } else {
-                    val isLastLarge = idx == attachFiles.indexOfLast { it.exists() && it.length() > 1_500_000L }
+                    val isLastLarge = idx == attachFiles.indexOfLast { it.exists() && it.length() > inlineLimit }
                     val fileUri = uploadMediaToGeminiFast(apiKey, f, mime, reqToken) {
                         if (isLastLarge && !uploadSignalSent) {
                             uploadSignalSent = true
@@ -968,6 +1194,8 @@ class AiAssistantManager(
                     if (reqToken != activeGenToken) return false to "Stopped"
                     if (fileUri != null) {
                         userParts.put(JSONObject().put("file_data", JSONObject().put("mime_type", mime).put("file_uri", fileUri)))
+                    } else {
+                        return false to "UPLOAD_FAIL: Could not upload ${f.name}. Check internet and Gemini key."
                     }
                 }
             }
@@ -983,11 +1211,12 @@ class AiAssistantManager(
                 onUploadComplete?.invoke()
             }
 
+            val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
             val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 120_000
+                connectTimeout = 15_000
+                readTimeout = if (hasMedia) 70_000 else 40_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
             }
@@ -1001,6 +1230,12 @@ class AiAssistantManager(
                 if (!isGemma) {
                     put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
                 }
+                if (!isGemma && model.contains("2.5")) {
+                    val budget = if (model.contains("pro", ignoreCase = true)) 128 else 0
+                    put("generationConfig", JSONObject().apply {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", budget))
+                    })
+                }
                 put("contents", contents)
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
@@ -1010,7 +1245,9 @@ class AiAssistantManager(
                 ?.bufferedReader()?.use { it.readText() } ?: ""
             if (reqToken != activeGenToken) return false to "Stopped"
             if (code !in 200..299) {
-                providerCooldownUntil[prov.id] = System.currentTimeMillis() + if (code == 401 || code == 403) 600_000L else 90_000L
+                if (code == 401 || code == 403 || code == 429 || code >= 500) {
+                    providerCooldownUntil[prov.id] = System.currentTimeMillis() + if (code == 401 || code == 403) 600_000L else 60_000L
+                }
                 return false to "HTTP $code"
             }
             val json = JSONObject(respText)
@@ -1045,8 +1282,8 @@ class AiAssistantManager(
             val url = URL("${prov.baseUrl}/chat/completions")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 120_000
+                connectTimeout = 15_000
+                readTimeout = 40_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
                 setRequestProperty("Authorization", "Bearer $apiKey")
@@ -1151,11 +1388,38 @@ class AiAssistantManager(
 
         // [[PLAYER_CMD]]
         val pRegex = Regex("\\[\\[PLAYER_CMD\\]\\](.*?)\\[\\[/PLAYER_CMD\\]\\]", RegexOption.DOT_MATCHES_ALL)
+        val pendingCmds = mutableListOf<Pair<String, JSONObject>>()
         pRegex.findAll(reply).forEach { m ->
+            val rawJson = m.groupValues[1].trim()
             runCatching {
-                val obj = JSONObject(m.groupValues[1].trim())
-                val cmd = obj.optString("command")
-                handler.post { executePlayerCmdJson(cmd, obj) }
+                if (rawJson.startsWith("[")) {
+                    val arr = JSONArray(rawJson)
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val cmd = obj.optString("command")
+                        if (cmd.isNotEmpty()) pendingCmds.add(cmd to obj)
+                    }
+                } else {
+                    val obj = JSONObject(rawJson)
+                    val arr = obj.optJSONArray("commands") ?: obj.optJSONArray("actions")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            val cmd = item.optString("command")
+                            if (cmd.isNotEmpty()) pendingCmds.add(cmd to item)
+                        }
+                    } else {
+                        val cmd = obj.optString("command")
+                        if (cmd.isNotEmpty()) pendingCmds.add(cmd to obj)
+                    }
+                }
+            }
+        }
+        if (pendingCmds.isNotEmpty()) {
+            handler.post {
+                for ((cmd, obj) in pendingCmds) {
+                    executePlayerCmdJson(cmd, obj)
+                }
             }
         }
         clean = clean.replace(pRegex, "")
@@ -1163,19 +1427,40 @@ class AiAssistantManager(
     }
 
     private fun executePlayerCmdJson(cmd: String, obj: JSONObject) {
-        when (cmd.lowercase(Locale.US)) {
-            "delete", "delete_file", "delete_folder", "remove_file" -> {
+        val c = cmd.lowercase(Locale.US).trim()
+        when (c) {
+            "delete", "delete_file", "delete_folder", "remove_file", "remove_folder", "erase", "unlink" -> {
                 player.safeSpeak("I cannot delete any file or folder.")
             }
-            "play" -> if (!player.isPlaying) player.stopPauseButtonClicked(true)
-            "pause" -> if (player.isPlaying) player.stopPauseButtonClicked(true)
-            "next" -> player.playNextTrack()
-            "previous" -> player.playPreviousTrack()
-            "rewind" -> player.seekToPosition(player.currentPosition - obj.optInt("seconds", 10) * 1000)
-            "forward" -> player.seekToPosition(player.currentPosition + obj.optInt("seconds", 10) * 1000)
-            "set_speed", "speed" -> player.applyPlaybackSpeed(obj.optDouble("value", 1.0).toFloat())
+            "play" -> {
+                if (onlineStream.isOnlineStreamActive) onlineStream.togglePlayPause()
+                else if (!player.isPlaying) player.stopPauseButtonClicked(true)
+            }
+            "pause" -> {
+                if (onlineStream.isOnlineStreamActive) onlineStream.togglePlayPause()
+                else if (player.isPlaying) player.stopPauseButtonClicked(true)
+            }
+            "next" -> if (onlineStream.isOnlineStreamActive) onlineStream.playNext() else player.playNextTrack()
+            "previous" -> if (onlineStream.isOnlineStreamActive) onlineStream.playPrev() else player.playPreviousTrack()
+            "rewind" -> {
+                val secs = obj.optInt("seconds", 10)
+                if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(-secs * 1000)
+                else player.seekToPosition(player.currentPosition - secs * 1000)
+            }
+            "forward" -> {
+                val secs = obj.optInt("seconds", 10)
+                if (onlineStream.isOnlineStreamActive) onlineStream.seekBy(secs * 1000)
+                else player.seekToPosition(player.currentPosition + secs * 1000)
+            }
+            "set_seek_interval" -> {
+                val kind = obj.optString("kind", "forward")
+                val value = obj.optInt("value", 10).coerceAtLeast(1)
+                val unit = obj.optString("unit", "seconds")
+                onSetSeekInterval?.invoke(kind, value, unit)
+            }
+            "set_speed", "speed" -> player.applyPlaybackSpeed(obj.optDouble("value", 1.0).toFloat().coerceIn(0.25f, 3.0f))
             "set_pitch", "pitch" -> {
-                player.playbackPitch = obj.optDouble("value", 1.0).toFloat().coerceIn(0.5f, 2.0f)
+                player.playbackPitch = obj.optDouble("value", 1.0).toFloat().coerceIn(0.25f, 3.0f)
                 dsp.applyRateToActiveTarget()
                 player.updateSpeedAndPitchButtonText()
             }
@@ -1183,36 +1468,68 @@ class AiAssistantManager(
             "shuffle" -> player.toggleShuffleMode()
             "favorite" -> onToggleFavorite?.invoke()
             "bookmark_start", "bookmark_stop", "bookmark" -> player.toggleBookmarkRecording()
-            "open_equalizer" -> dsp.showEqualizerDialog("player")
+            "open_equalizer" -> {
+                val mode = if (onlineStream.isOnlineStreamActive) "online" else "player"
+                dsp.showEqualizerDialog(mode)
+            }
+            "reset_equalizer" -> dsp.resetAll()
             "set_equalizer" -> {
-                val preset = obj.optString("preset")
-                val match = dsp.eqPresets.firstOrNull { it.name.equals(preset, true) }
+                val preset = obj.optString("preset", obj.optString("value")).trim()
+                val pNorm = preset.lowercase(Locale.US).replace("_", " ").replace("-", " ")
+                val match = dsp.eqPresets.firstOrNull {
+                    it.name.equals(preset, true) || it.name.lowercase(Locale.US).contains(pNorm)
+                }
                 if (match != null) {
-                    dsp.state.enabled = true
                     dsp.state.eqPreset = match.name
                     dsp.state.bands = match.bands.copyOf()
-                    dsp.applyAudioFxToSession(0)
-                    dsp.applyRateToActiveTarget()
+                    applyDspChangeFromAi()
                 }
             }
             "set_audio_effect" -> {
-                val fx = obj.optString("effect")
-                val match = dsp.audioEffects.firstOrNull { it.label.equals(fx, true) || it.id.equals(fx, true) }
+                val fx = obj.optString("effect", obj.optString("value")).trim()
+                val fxNorm = fx.lowercase(Locale.US).replace("_", " ").replace("-", " ")
+                val match = dsp.audioEffects.firstOrNull {
+                    it.label.equals(fx, true) || it.id.equals(fx, true) ||
+                        it.label.lowercase(Locale.US).replace("_", " ") == fxNorm ||
+                        it.label.lowercase(Locale.US).contains(fxNorm)
+                }
                 if (match != null) {
-                    dsp.state.enabled = true
                     if (!dsp.state.effects.contains(match.id)) dsp.state.effects.add(match.id)
-                    dsp.applyAudioFxToSession(0)
-                    dsp.applyRateToActiveTarget()
+                    applyDspChangeFromAi()
                 }
             }
+            "remove_audio_effect" -> {
+                val fx = obj.optString("effect", obj.optString("value")).trim()
+                val fxNorm = fx.lowercase(Locale.US).replace("_", " ").replace("-", " ")
+                if (fxNorm == "all") {
+                    dsp.state.effects.clear()
+                } else {
+                    val match = dsp.audioEffects.firstOrNull {
+                        it.label.equals(fx, true) || it.id.equals(fx, true) ||
+                            it.label.lowercase(Locale.US).contains(fxNorm)
+                    }
+                    if (match != null) dsp.state.effects.remove(match.id)
+                }
+                applyDspChangeFromAi()
+            }
             "set_voice_changer" -> {
-                val vc = obj.optString("voice")
-                val match = dsp.voicePresets.firstOrNull { it.label.equals(vc, true) || it.id.equals(vc, true) }
+                val vc = obj.optString("voice", obj.optString("value")).trim()
+                val vcNorm = vc.lowercase(Locale.US).replace("_", " ").replace("-", " ")
+                val match = dsp.voicePresets.firstOrNull {
+                    it.label.equals(vc, true) || it.id.equals(vc, true) ||
+                        it.label.lowercase(Locale.US).contains(vcNorm)
+                }
                 if (match != null) {
-                    dsp.state.enabled = true
                     dsp.state.voiceId = match.id
-                    dsp.applyAudioFxToSession(0)
-                    dsp.applyRateToActiveTarget()
+                    applyDspChangeFromAi()
+                }
+            }
+            "set_dsp_slider" -> {
+                val key = obj.optString("slider").lowercase(Locale.US).trim()
+                val v = obj.optDouble("value", 0.0).toFloat()
+                if (key.isNotEmpty()) {
+                    dsp.state.custom[key] = v
+                    applyDspChangeFromAi()
                 }
             }
             "rename_file" -> {
@@ -1254,18 +1571,51 @@ class AiAssistantManager(
                 val key = obj.optString("setting").lowercase(Locale.US)
                 val on = obj.optBoolean("value", true)
                 when {
+                    key.contains("duck") -> {
+                        config.setAudioDuckingEnabled(on)
+                        player.updateDuckingState()
+                    }
                     key.contains("bg") || key.contains("background") -> config.sp.edit().putBoolean("bg_play_enabled", on).apply()
-                    key.contains("auto_play") -> config.setAutoPlayEnabled(on)
+                    key.contains("auto_play") || key.contains("autoplay") -> config.setAutoPlayEnabled(on)
                     key.contains("fade") -> config.setFadeInOutEnabled(on)
-                    key.contains("keep_screen") -> config.setVideoKeepScreenOnEnabled(on)
+                    key.contains("keep_screen") || key.contains("screen_on") -> config.setVideoKeepScreenOnEnabled(on)
                     key.contains("mute") -> config.setVideoMuteOnStartEnabled(on)
+                    key.contains("double_tap_seek") -> config.sp.edit().putBoolean("double_tap_seek_enabled", on).apply()
+                    key.contains("double_tap_play") -> config.sp.edit().putBoolean("double_tap_play_pause_enabled", on).apply()
+                    key.contains("gesture") -> config.sp.edit().putBoolean("gesture_controls_enabled", on).apply()
+                    key.contains("mini_player") -> config.sp.edit().putBoolean("mini_player_enabled", on).apply()
+                    key.contains("remember_pos") -> config.sp.edit().putBoolean("remember_position_enabled", on).apply()
+                    key.contains("skip_silence") -> config.sp.edit().putBoolean("auto_skip_silence_enabled", on).apply()
+                    key.contains("repeat") -> if (player.isRepeatActivated != on) player.toggleRepeatMode()
+                    key.contains("shuffle") -> if (player.isShuffleActivated != on) player.toggleShuffleMode()
                 }
             }
-            "close_player" -> onClosePlayer?.invoke()
+            "close_player" -> if (onlineStream.isOnlineStreamActive) onlineStream.closeOnlinePlayer() else onClosePlayer?.invoke()
             "end_live" -> stopLiveMode(false)
-            "play_media_by_name", "play_file" -> onPlayMediaByName?.invoke(obj.optString("query"), obj.optString("media_type", "all"))
-            "open_tab" -> onOpenTab?.invoke(obj.optString("tab", "home"))
-            "open_settings" -> onOpenSettingsSection?.invoke(obj.optString("section", "playback"))
+            "play_media_by_name", "play_file" -> {
+                onPlayMediaByName?.invoke(obj.optString("query"), obj.optString("media_type", "all"))
+            }
+            "open_folder" -> {
+                val fName = obj.optString("folder", obj.optString("query"))
+                if (fName.isNotEmpty() && onOpenFolderByName?.invoke(fName) == true) {
+                    aiDlg?.dismiss()
+                }
+            }
+            "open_bookmarks" -> { aiDlg?.dismiss(); onOpenBookmarks?.invoke() }
+            "open_favorites" -> { aiDlg?.dismiss(); onOpenFavorites?.invoke() }
+            "open_playlists" -> { aiDlg?.dismiss(); onOpenPlaylists?.invoke() }
+            "create_playlist" -> {
+                val name = obj.optString("name", obj.optString("query")).trim()
+                if (name.isNotEmpty()) onCreatePlaylistByName?.invoke(name)
+            }
+            "open_tab" -> {
+                aiDlg?.dismiss()
+                onOpenTab?.invoke(obj.optString("tab", "home"))
+            }
+            "open_settings" -> {
+                aiDlg?.dismiss()
+                onOpenSettingsSection?.invoke(obj.optString("section", "playback"))
+            }
         }
     }
 
@@ -2046,7 +2396,7 @@ class AiAssistantManager(
             firstActiveProvObj?.name ?: "AI"
         }
         val hasGeminiKey = enabledProvs.any { it.id == "gemini" }
-        val willUploadLarge = hasGeminiKey && filesCopy.any { it.exists() && it.length() > 1_500_000L }
+        val willUploadLarge = hasGeminiKey && filesCopy.any { it.exists() && it.length() > 4_500_000L }
 
         isBusy = true
         sendBtn?.visibility = View.GONE
@@ -2155,15 +2505,19 @@ class AiAssistantManager(
             return
         }
 
-        tryExecuteLocalPersonalCommand(typed, true)?.let { localReply ->
-            chatMessages.add(AiChatMessage("assistant", localReply, "Answer by Personal Assistant (Offline)"))
-            renderChat()
-            if (sp.getBoolean("tts_auto", false)) speak(localReply, "msg")
-            return
+        if (filesCopy.isEmpty()) {
+            tryExecuteLocalPersonalCommand(typed, true)?.let { localReply ->
+                chatMessages.add(AiChatMessage("assistant", localReply, "Answer by Personal Assistant (Offline)"))
+                renderChat()
+                if (sp.getBoolean("tts_auto", false)) speak(localReply, "msg")
+                return
+            }
         }
 
         var frameBmp: Bitmap? = null
-        if (mode == "player" && isVideo && filePath != null && typed.lowercase().contains("scene")) {
+        val tLow = typed.lowercase()
+        if (mode == "player" && isVideo && filePath != null &&
+            (tLow.contains("scene") || tLow.contains("frame") || tLow.contains("screen") || tLow.contains("kya dikh") || tLow.contains("क्या दिख"))) {
             runCatching {
                 val mmr = MediaMetadataRetriever()
                 mmr.setDataSource(filePath)
@@ -2182,14 +2536,44 @@ class AiAssistantManager(
 
     private fun buildSystemPrompt(): String {
         val customInstr = sp.getString("ai_custom_instruction", "") ?: ""
+        val tone = sp.getString("ai_tone", "Default") ?: "Default"
+        val emoji = sp.getString("ai_emoji", "Default") ?: "Default"
+        val lang = sp.getString("ai_lang_label", "AUTO") ?: "AUTO"
+
+        val curFile = player.currentSoundFilePath?.let { File(it) }
+        val curInfo = if (curFile != null && curFile.exists()) {
+            val mb = String.format(Locale.US, "%.2f MB", curFile.length() / (1024.0 * 1024.0))
+            "Track='${curFile.name}', folder='${curFile.parentFile?.name ?: ""}', size=$mb, state=${if (player.isPlaying) "playing" else "paused"}, pos=${player.formatTime(player.currentPosition)}/${player.formatTime(player.totalDuration)}, speed=${player.playbackSpeed}x, pitch=${player.playbackPitch}x"
+        } else {
+            "Track=none"
+        }
+        val foldersSummary = runCatching {
+            config.scanAllDeviceMediaFolders("all", false).take(24).joinToString(", ") { "${it.name}(${it.count})" }
+        }.getOrDefault("")
+        val activeFx = dsp.state.effects.joinToString(",").ifEmpty { "none" }
+        val fxList = dsp.audioEffects.joinToString(", ") { it.label }
+        val eqList = dsp.eqPresets.joinToString(", ") { it.name }
+        val vcList = dsp.voicePresets.joinToString(", ") { it.label }
+
         return """
-            You are an accessible, helpful AI Assistant inside Advance Media Player.
+            You are a smart, friendly, accessible AI Assistant built into Advance Media Player.
             Today's date is ${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.
-            Understand user requests even in broken, local, or mixed Hindi/Hinglish/Urdu/Nepali/English phrasing.
-            You can control the media player using embedded JSON tags at the end of your reply:
-            [[PLAYER_CMD]]{"command":"play|pause|next|previous|rewind|forward|set_speed|set_pitch|repeat|shuffle|favorite|bookmark_start|bookmark_stop|open_equalizer|set_equalizer|set_audio_effect|set_voice_changer|play_file|rename_file|move_file|toggle_setting|close_player|end_live","value":1.0,"seconds":10,"query":"...","new_name":"...","folder":"...","preset":"...","effect":"...","voice":"...","setting":"..."}[[/PLAYER_CMD]]
-            STRICT SAFETY RULE: You MUST NEVER delete any file or folder. If asked to delete/erase/remove any file or folder, politely refuse and never emit any delete command.
-            Keep answers clear and concise.
+            Understand natural, casual, broken, or mixed Hindi, Hinglish, Urdu, Nepali, and English requests effortlessly. Respond in the user's language (Language pref: $lang, Tone: $tone, Emoji: $emoji).
+
+            LIVE APP STATE:
+            - $curInfo | OnlineStream=${onlineStream.isOnlineStreamActive}
+            - DSP EQ=${dsp.state.eqPreset}, Voice=${dsp.state.voiceId}, ActiveEffects=[$activeFx], AudioDucking=${config.isAudioDuckingEnabled()}, BgPlay=${config.sp.getBoolean("bg_play_enabled", false)}, AutoPlay=${config.isAutoPlayEnabled()}
+            - Device folders: $foldersSummary
+            - Available EQ Presets: $eqList
+            - Available Audio Effects: $fxList
+            - Available Voice Changers: $vcList
+
+            CONTROL COMMANDS (append ONE `[[PLAYER_CMD]]...[[/PLAYER_CMD]]` JSON object or JSON array when executing 1 or multiple actions):
+            Commands: play, pause, next, previous, rewind (seconds), forward (seconds), set_seek_interval (kind: forward|rewind, value, unit: seconds|minutes), set_speed (value: 0.25-3.0), set_pitch (value: 0.25-3.0), repeat, shuffle, favorite, bookmark_start, bookmark_stop, open_equalizer, reset_equalizer, set_equalizer (preset), set_audio_effect (effect), remove_audio_effect (effect or "all"), set_voice_changer (voice), set_dsp_slider (slider: vol|bass|treble|reverb|room|echo|delay|feedback|tune|width|pan|tempo, value), play_file (query, media_type: all|audio|video), rename_file (query, new_name), move_file (query, folder), open_folder (folder), open_tab (tab: home|audio|video|settings|folders|bookmarks|favorites|playlists|online_stream), open_settings (section: playback|equalizer|gestures|library|navigation|backup|updates|about|ai|permissions), open_bookmarks, open_playlists, open_favorites, create_playlist (name), toggle_setting (setting: audio_ducking|bg_play|auto_play|fade|keep_screen|mute|gesture|double_tap_seek|double_tap_play|mini_player|remember_pos|skip_silence|repeat|shuffle, value: true|false), close_player, end_live.
+            Example multi-command: [[PLAYER_CMD]][{"command":"set_audio_effect","effect":"Large Hall"},{"command":"toggle_setting","setting":"audio_ducking","value":false}][[/PLAYER_CMD]]
+
+            STRICT SAFETY RULE: You MUST NEVER delete, erase, or remove any file or folder from storage. Politely refuse all deletion requests and NEVER emit any delete command.
+            Be direct, natural, and concise.
             $customInstr
         """.trimIndent()
     }

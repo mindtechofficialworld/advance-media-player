@@ -121,6 +121,7 @@ class OnlineStreamManager(
     private var queueIdx = 0
     private var currentResolved: ResolvedStreamInfo? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastOnlineGestureAtMs = 0L
 
     // Bookmark recording in online stream
     private var bmRecording = false
@@ -365,14 +366,44 @@ class OnlineStreamManager(
 
     private var currentDirectStreamUrl: String? = null
 
+    private fun followDirectMediaRedirect(urlStr: String, headers: Map<String, String>): String? {
+        return runCatching {
+            var cur = urlStr
+            for (hop in 0 until 6) {
+                val conn = (URL(cur).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 8000
+                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                val c = conn.responseCode
+                if (c in 300..399) {
+                    val loc = conn.getHeaderField("Location")
+                    conn.disconnect()
+                    if (loc.isNullOrBlank()) break
+                    cur = URL(URL(cur), loc).toString()
+                } else if (c in 200..299) {
+                    val ctype = (conn.contentType ?: "").lowercase()
+                    conn.disconnect()
+                    return if (!ctype.contains("text/html") && !ctype.contains("application/json")) cur else null
+                } else {
+                    conn.disconnect()
+                    break
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
     private fun resolveYouTubeInnertube(ytId: String, info: ResolvedStreamInfo): Boolean {
         val clients = listOf(
-            "ANDROID_VR" to "1.60.19",
-            "ANDROID" to "20.10.38",
-            "IOS" to "20.10.38",
-            "TVHTML5_SIMPLY_EMBEDDED_PLAYER" to "2.0"
+            Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+            Triple("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"),
+            Triple("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
+            Triple("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
         )
-        for ((cName, cVer) in clients) {
+        for ((cName, cVer, uaStr) in clients) {
             val clientObj = JSONObject().apply {
                 put("clientName", cName)
                 put("clientVersion", cVer)
@@ -391,7 +422,7 @@ class OnlineStreamManager(
                 put("racyCheckOk", true)
             }.toString()
             val hdrs = mapOf(
-                "User-Agent" to "com.google.android.youtube/${cVer} (Linux; U; Android 14) gzip",
+                "User-Agent" to uaStr,
                 "Origin" to "https://www.youtube.com",
                 "X-YouTube-Client-Name" to when (cName) {
                     "ANDROID_VR" -> "28"
@@ -430,6 +461,54 @@ class OnlineStreamManager(
                         val mime = f.optString("mimeType")
                         if (u.startsWith("http") && mime.startsWith("audio/") && (info.audioUrl == null || mime.contains("mp4a"))) {
                             info.audioUrl = u
+                        }
+                    }
+                }
+                info.videoStreams.isNotEmpty() || info.audioUrl != null
+            }.getOrDefault(false)
+            if (ok) {
+                info.headers = mapOf("User-Agent" to uaStr)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun resolveYouTubePiped(ytId: String, info: ResolvedStreamInfo): Boolean {
+        val hosts = listOf(
+            "https://pipedapi.kavin.rocks/streams/$ytId",
+            "https://pipedapi.adminforge.de/streams/$ytId",
+            "https://pipedapi.tokhmi.xyz/streams/$ytId"
+        )
+        for (h in hosts) {
+            val resp = httpGet(h) ?: continue
+            val ok = runCatching {
+                val root = JSONObject(resp)
+                root.optString("title").takeIf { it.isNotEmpty() }?.let {
+                    if (info.title == "YouTube" || info.title.isBlank()) info.title = it
+                }
+                val auds = root.optJSONArray("audioStreams")
+                if (auds != null) {
+                    for (i in 0 until auds.length()) {
+                        val a = auds.getJSONObject(i)
+                        val u = a.optString("url")
+                        val mime = a.optString("mimeType")
+                        if (u.startsWith("http") && (info.audioUrl == null || mime.contains("mp4"))) {
+                            info.audioUrl = u
+                        }
+                    }
+                }
+                val vids = root.optJSONArray("videoStreams")
+                if (vids != null) {
+                    for (i in 0 until vids.length()) {
+                        val v = vids.getJSONObject(i)
+                        val u = v.optString("url")
+                        val q = v.optString("quality")
+                        val vOnly = v.optBoolean("videoOnly", true)
+                        if (u.startsWith("http") && !vOnly) {
+                            if (q.contains("720")) info.videoStreams["720p"] = u
+                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
+                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
                         }
                     }
                 }
@@ -496,6 +575,7 @@ class OnlineStreamManager(
                     var gotDirect = false
                     if (ytId != null) {
                         gotDirect = resolveYouTubeInnertube(ytId, info)
+                        if (!gotDirect) gotDirect = resolveYouTubePiped(ytId, info)
                     }
                     if (!gotDirect) {
                         val (cob, cobAud) = resolveViaCobalt(url)
@@ -531,6 +611,7 @@ class OnlineStreamManager(
                                     info.videoStreams["144p"] = sd
                                 }
                                 if (mus.startsWith("http")) info.audioUrl = mus else if (sd.startsWith("http")) info.audioUrl = sd
+                                info.headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                                 resolved = info.videoStreams.isNotEmpty() || info.audioUrl != null
                             }
                         }
@@ -540,6 +621,7 @@ class OnlineStreamManager(
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
                             info.audioUrl = cob
+                            info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
                             info.webEmbedUrl = url
@@ -548,6 +630,8 @@ class OnlineStreamManager(
                 }
                 "Instagram" -> {
                     var targetUrl = url
+                    val deskUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    val botUA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
                     if (targetUrl.contains("/share/")) {
                         val shareHtml = httpGet(targetUrl)
                         val canon = shareHtml?.let {
@@ -561,7 +645,7 @@ class OnlineStreamManager(
                     info.title = "Instagram Reel/Video"
 
                     var directMp4: String? = null
-                    // 1) Try embed/captioned HTML scrape
+                    var chosenUA = deskUA
                     if (shortcode != null) {
                         val embHtml = httpGet("https://www.instagram.com/p/$shortcode/embed/captioned/")
                         if (embHtml != null) {
@@ -572,23 +656,24 @@ class OnlineStreamManager(
                             }
                         }
                     }
-                    // 2) Try Discordbot embed mirrors
                     if (directMp4 == null && shortcode != null) {
                         val mirrors = listOf("kkinstagram.com", "vxinstagram.com", "ddinstagram.com", "eeinstagram.com")
                         for (m in mirrors) {
                             val mHtml = httpGet(
                                 "https://www.$m/p/$shortcode/",
-                                mapOf("User-Agent" to "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)")
+                                mapOf("User-Agent" to botUA)
                             ) ?: continue
                             val ogVid = Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
                                 ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
                             if (!ogVid.isNullOrEmpty() && ogVid.startsWith("http")) {
-                                directMp4 = ogVid.replace("&amp;", "&")
+                                val cand = ogVid.replace("&amp;", "&")
+                                val redir = followDirectMediaRedirect(cand, mapOf("User-Agent" to botUA))
+                                directMp4 = redir ?: cand
+                                chosenUA = if (redir != null) deskUA else botUA
                                 break
                             }
                         }
                     }
-                    // 3) Try Cobalt
                     if (directMp4 == null) {
                         val (cob, _) = resolveViaCobalt(targetUrl)
                         if (cob != null) directMp4 = cob
@@ -598,6 +683,7 @@ class OnlineStreamManager(
                         info.videoStreams["360p"] = directMp4
                         info.videoStreams["720p"] = directMp4
                         info.audioUrl = directMp4
+                        info.headers = mapOf("User-Agent" to chosenUA)
                         info.useWebEngine = false
                     } else {
                         info.useWebEngine = true
@@ -618,10 +704,13 @@ class OnlineStreamManager(
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
                             info.audioUrl = cob
+                            info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
                             info.webEmbedUrl = "https://www.facebook.com/plugins/video.php?href=${URLEncoder.encode(url, "UTF-8")}"
                         }
+                    } else {
+                        info.useWebEngine = false
                     }
                 }
                 else -> {
@@ -638,6 +727,7 @@ class OnlineStreamManager(
                     if (cob != null) {
                         info.videoStreams["360p"] = cob
                         info.audioUrl = cob
+                        info.useWebEngine = false
                     } else {
                         info.useWebEngine = true
                         info.webEmbedUrl = url
@@ -1117,21 +1207,65 @@ class OnlineStreamManager(
 
         runCatching { mp?.release() }
         mp = MediaPlayer().apply {
+            setAudioAttributes(
+                android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
             setOnPreparedListener {
                 pDebugTv?.visibility = View.GONE
                 totalDurMs = duration
                 if (seekStartMs > 0) seekTo(seekStartMs)
-                dsp.applyAudioFxToSession(audioSessionId)
-                dsp.attachOnlineStream(audioSessionId, null) { spd, ptc ->
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        runCatching {
-                            playbackParams = PlaybackParams().setSpeed(spd).setPitch(ptc)
+                dsp.getOnlineBaseSpeed = { curSpeed }
+                dsp.getOnlineBasePitch = { curPitch }
+                dsp.attachOnlineStream(
+                    sessionId = audioSessionId,
+                    volumeCb = { l, r ->
+                        val m = player.getEffectiveDuckingMultiplier()
+                        runCatching { setVolume((l * m).coerceIn(0f, 1f), (r * m).coerceIn(0f, 1f)) }
+                    },
+                    rateCb = { spd, ptc ->
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            val wasPlaying = runCatching { isPlaying }.getOrDefault(this@OnlineStreamManager.isPlaying)
+                            val ok = runCatching {
+                                playbackParams = PlaybackParams()
+                                    .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                                    .setSpeed(spd.coerceIn(0.25f, 3.0f))
+                                    .setPitch(ptc.coerceIn(0.25f, 3.0f))
+                            }.isSuccess
+                            if (!ok) {
+                                runCatching {
+                                    playbackParams = PlaybackParams()
+                                        .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                                        .setSpeed(spd.coerceIn(0.5f, 2.0f))
+                                        .setPitch(ptc.coerceIn(0.5f, 2.0f))
+                                }
+                            }
+                            if (!wasPlaying && runCatching { isPlaying }.getOrDefault(false)) {
+                                runCatching { pause() }
+                            }
                         }
-                    }
-                }
+                    },
+                    auxCb = { effId, level ->
+                        runCatching {
+                            attachAuxEffect(effId)
+                            setAuxEffectSendLevel(level)
+                        }
+                    },
+                    webEqCb = null
+                )
                 start()
                 this@OnlineStreamManager.isPlaying = true
                 pPlayBtn?.text = "Pause"
+                dsp.applyAudioFxToSession(audioSessionId)
+                applySpeedPitch()
+                dsp.notifyOnlineVolumeChanged()
+                handler.postDelayed({
+                    if (!useWeb && mp === this && this@OnlineStreamManager.isPlaying) {
+                        runCatching { dsp.applyAudioFxToSession(audioSessionId) }
+                    }
+                }, 250L)
                 handler.removeCallbacks(progressTicker)
                 handler.post(progressTicker)
             }
@@ -1157,10 +1291,83 @@ class OnlineStreamManager(
         }
     }
 
+    private fun applyWebEqJs(enabled: Boolean, bands: IntArray, volGain: Float) {
+        if (!useWeb || webPlayer == null) return
+        val bandsStr = bands.joinToString(",")
+        val (effSpd, effPtc) = dsp.computeEffectiveRate()
+        val keepPitch = abs(effPtc - 1.0f) < 0.02f
+        val effRate = if (keepPitch) effSpd.coerceIn(0.25f, 3.0f) else (effSpd * effPtc).coerceIn(0.25f, 3.0f)
+        val js = """
+            (function(){
+              try {
+                var list = document.querySelectorAll('video,audio');
+                for (var idx=0;idx<list.length;idx++) {
+                  var v = list[idx];
+                  v.playbackRate = $effRate;
+                  v.preservesPitch = $keepPitch;
+                  if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = $keepPitch;
+                  if ('mozPreservesPitch' in v) v.mozPreservesPitch = $keepPitch;
+                  if (idx > 0) continue;
+                  var uSrc = '';
+                  try { uSrc = v.currentSrc || v.src || ''; } catch(eS){}
+                  var canWebAudio = (location.hostname.indexOf('youtube') !== -1) ||
+                    (uSrc.indexOf(location.origin) === 0) ||
+                    (uSrc.indexOf('blob:') === 0) ||
+                    (v.crossOrigin === 'anonymous');
+                  if (canWebAudio && !window._ampEqInit && (window.AudioContext || window.webkitAudioContext)) {
+                    try {
+                      var AC = window.AudioContext || window.webkitAudioContext;
+                      var ctx = new AC();
+                      var src = ctx.createMediaElementSource(v);
+                      var freqs = [60, 230, 910, 3600, 14000];
+                      var filters = freqs.map(function(f){
+                        var b = ctx.createBiquadFilter();
+                        b.type = 'peaking'; b.frequency.value = f; b.Q.value = 1.0; b.gain.value = 0;
+                        return b;
+                      });
+                      var gNode = ctx.createGain();
+                      gNode.gain.value = 1.0;
+                      src.connect(filters[0]);
+                      for (var i=0;i<filters.length-1;i++) filters[i].connect(filters[i+1]);
+                      filters[filters.length-1].connect(gNode);
+                      gNode.connect(ctx.destination);
+                      window._ampEqCtx = ctx;
+                      window._ampEqFilters = filters;
+                      window._ampEqGain = gNode;
+                      window._ampEqInit = true;
+                    } catch(eCtx){}
+                  }
+                  if (window._ampEqInit && window._ampEqFilters) {
+                    if (window._ampEqCtx && window._ampEqCtx.state === 'suspended') {
+                      window._ampEqCtx.resume().catch(function(){});
+                    }
+                    var bArr = [$bandsStr];
+                    for (var j=0;j<window._ampEqFilters.length;j++) {
+                      var db = $enabled ? ((bArr[j] || 0) / 100.0) : 0;
+                      window._ampEqFilters[j].gain.value = db;
+                    }
+                    if (window._ampEqGain) window._ampEqGain.gain.value = $enabled ? Math.min(2.2, 1.0 + $volGain * 0.5) : 1.0;
+                  }
+                }
+              } catch(e){}
+            })();
+        """.trimIndent()
+        handler.post { webPlayer?.evaluateJavascript(js, null) }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun startWebFallbackPlayer(embedUrl: String, seekStartMs: Int) {
         useWeb = true
         runCatching { mp?.release() }; mp = null
+        dsp.getOnlineBaseSpeed = { curSpeed }
+        dsp.getOnlineBasePitch = { curPitch }
+        dsp.attachOnlineStream(
+            sessionId = 0,
+            volumeCb = { _, _ -> },
+            rateCb = { _, _ -> applySpeedPitch() },
+            auxCb = null,
+            webEqCb = { enabled, bands, gain -> applyWebEqJs(enabled, bands, gain) }
+        )
         pSurfaceView?.visibility = View.GONE
         pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         pWebHost?.visibility = View.VISIBLE
@@ -1173,6 +1380,8 @@ class OnlineStreamManager(
 
         fun injectCleanJs(wv: WebView?) {
             val seekSec = seekStartMs / 1000
+            val effRate = if (abs(curPitch - 1.0f) < 0.02f) curSpeed.coerceIn(0.25f, 3.0f) else (curSpeed * curPitch).coerceIn(0.25f, 3.0f)
+            val keepPitch = abs(curPitch - 1.0f) < 0.02f
             val js = """
                 (function(){
                   try {
@@ -1194,7 +1403,7 @@ class OnlineStreamManager(
                       st.innerHTML = 'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;} '
                         + 'ytm-mobile-topbar-renderer,header,.mobile-topbar-header,ytm-slim-video-metadata-section-renderer,'
                         + 'ytm-item-section-renderer,ytm-comment-section-renderer,ytm-single-column-watch-next-results-renderer > :not(.player-container),'
-                        + '.watch-below-the-player,#below,ytm-pivot-bar-renderer,.ytp-chrome-top,.ytp-chrome-bottom,.player-controls-content{display:none!important;visibility:hidden!important;} '
+                        + '.watch-below-the-player,#below,ytm-pivot-bar-renderer,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-pause-overlay,.player-controls-content{display:none!important;visibility:hidden!important;} '
                         + '#player-container-id,.player-container,.html5-video-player{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;background:#000!important;z-index:99999!important;} '
                         + 'video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:999999!important;}';
                       (document.head || document.documentElement).appendChild(st);
@@ -1205,7 +1414,9 @@ class OnlineStreamManager(
                       v.setAttribute('playsinline', '');
                       v.muted = false;
                       v.volume = 1.0;
-                      v.playbackRate = $curSpeed;
+                      v.playbackRate = $effRate;
+                      v.preservesPitch = $keepPitch;
+                      if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = $keepPitch;
                       if ($seekSec > 0 && v.currentTime < 2) { try { v.currentTime = $seekSec; } catch(e0){} }
                       if (v.paused && window._lpWantPlay) { v.play().catch(function(){}); }
                     }
@@ -1213,6 +1424,7 @@ class OnlineStreamManager(
                 })();
             """.trimIndent()
             wv?.evaluateJavascript(js, null)
+            dsp.applyAudioFxToSession(0)
         }
 
         if (webPlayer == null) {
@@ -1235,7 +1447,6 @@ class OnlineStreamManager(
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val u = request?.url?.toString() ?: return false
-                        // Block navigating out of embed into full YouTube/Instagram/TikTok watch pages
                         if (u.contains("m.youtube.com/watch") || u.contains("www.youtube.com/watch") || u.startsWith("vnd.youtube:") || u.startsWith("intent://")) {
                             return true
                         }
@@ -1245,9 +1456,9 @@ class OnlineStreamManager(
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         injectCleanJs(view)
-                        handler.postDelayed({ injectCleanJs(view) }, 1000L)
-                        handler.postDelayed({ injectCleanJs(view) }, 3000L)
-                        handler.postDelayed({ injectCleanJs(view) }, 5500L)
+                        handler.postDelayed({ injectCleanJs(view) }, 900L)
+                        handler.postDelayed({ injectCleanJs(view) }, 2500L)
+                        handler.postDelayed({ injectCleanJs(view) }, 5000L)
                     }
                 }
             }
@@ -1258,16 +1469,10 @@ class OnlineStreamManager(
         val ytId = extractYouTubeId(embedUrl) ?: currentResolved?.originalUrl?.let { extractYouTubeId(it) }
         if (ytId != null) {
             val startParam = if (seekStartMs > 0) "&start=${seekStartMs / 1000}" else ""
-            val html = """
-                <!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-                <style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;}
-                iframe{position:fixed;inset:0;width:100vw;height:100vh;border:0;pointer-events:none;}</style></head>
-                <body><iframe src="https://www.youtube-nocookie.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0&fs=0&disablekb=1&iv_load_policy=3$startParam"
-                allow="autoplay; encrypted-media" allowfullscreen></iframe></body></html>
-            """.trimIndent()
-            webPlayer?.loadDataWithBaseURL("https://www.youtube-nocookie.com", html, "text/html", "UTF-8", null)
+            val directEmbed = "https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0&fs=0&disablekb=1&iv_load_policy=3$startParam"
+            webPlayer?.loadUrl(directEmbed, mapOf("Referer" to "https://www.youtube.com/"))
         } else {
-            val hdrs = if (embedUrl.contains("youtube.com")) mapOf("Referer" to "https://www.youtube-nocookie.com/") else emptyMap()
+            val hdrs = if (embedUrl.contains("youtube.com")) mapOf("Referer" to "https://www.youtube.com/") else emptyMap()
             webPlayer?.loadUrl(embedUrl, hdrs)
         }
         isPlaying = true
@@ -1299,7 +1504,71 @@ class OnlineStreamManager(
             }
         }
 
-        val root = RelativeLayout(activity).apply {
+        var onlineGestureExec: ((String) -> Boolean)? = null
+        val root = object : RelativeLayout(activity) {
+            private var r2Active = false
+            private var r2Handled = false
+            private var r2StartX = 0f
+            private var r2StartY = 0f
+            private var r2LastX = 0f
+            private var r2LastY = 0f
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        r2Active = false
+                        r2Handled = false
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (ev.pointerCount >= 2) {
+                            r2Active = true
+                            r2Handled = false
+                            r2StartX = (ev.getX(0) + ev.getX(1)) / 2f
+                            r2StartY = (ev.getY(0) + ev.getY(1)) / 2f
+                            r2LastX = r2StartX
+                            r2LastY = r2StartY
+                        }
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (r2Active && ev.pointerCount >= 2) {
+                            r2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                            r2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                        }
+                    }
+                    MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (r2Active && !r2Handled) {
+                            if (ev.pointerCount >= 2) {
+                                r2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                                r2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                            }
+                            val dx2 = r2LastX - r2StartX
+                            val dy2 = r2LastY - r2StartY
+                            val thr = 32f * d
+                            val gKey = when {
+                                abs(dy2) >= thr && abs(dy2) >= abs(dx2) -> if (dy2 < 0) "swipe_up" else "swipe_down"
+                                abs(dx2) >= thr && abs(dx2) > abs(dy2) -> if (dx2 < 0) "swipe_left" else "swipe_right"
+                                else -> null
+                            }
+                            if (gKey != null && config.isGestureControlsEnabled() && config.getGestureAction(gKey) != "none") {
+                                r2Handled = true
+                                onlineGestureExec?.invoke(gKey)
+                                if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                                    r2Active = false
+                                }
+                                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                                super.dispatchTouchEvent(cancel)
+                                cancel.recycle()
+                                return true
+                            }
+                        }
+                        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                            r2Active = false
+                        }
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             setBackgroundColor(Color.BLACK)
             setPadding((6 * d).toInt(), (6 * d).toInt(), (6 * d).toInt(), (6 * d).toInt())
         }
@@ -1426,7 +1695,11 @@ class OnlineStreamManager(
         }
         fun executeOnlineGesture(gestureKey: String): Boolean {
             if (!config.isGestureControlsEnabled()) return false
-            return when (config.getGestureAction(gestureKey)) {
+            val action = config.getGestureAction(gestureKey)
+            if (action == "none") return false
+            val now = System.currentTimeMillis()
+            if (now - lastOnlineGestureAtMs < 220L) return true
+            val handled = when (action) {
                 "play_pause" -> { togglePlayPause(); true }
                 "next" -> { playNext(); true }
                 "previous" -> { playPrev(); true }
@@ -1442,7 +1715,10 @@ class OnlineStreamManager(
                 "orientation" -> { btnRot.performClick(); true }
                 else -> false
             }
+            if (handled) lastOnlineGestureAtMs = now
+            return handled
         }
+        onlineGestureExec = ::executeOnlineGesture
         run {
             val ratePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
             fun pickClosestIdx(value: Float): Int {
@@ -1548,7 +1824,7 @@ class OnlineStreamManager(
                             player.safeVibrate(25L)
                         }
                         mHoldRun = hr
-                        handler.postDelayed(hr, 300L)
+                        handler.postDelayed(hr, 260L)
                         true
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
@@ -1575,7 +1851,7 @@ class OnlineStreamManager(
                             if (abs(cx - lx) + abs(cy - ly) >= 3f) mPts.add(cx to cy)
                         }
                         val totalDx = cx - mDownX; val totalDy = cy - mDownY
-                        if (!mHold && (abs(totalDx) > 14f * d || abs(totalDy) > 14f * d)) {
+                        if (!mHold && sqrt(totalDx * totalDx + totalDy * totalDy) > 20f * d) {
                             mMoved = true
                             mHoldRun?.let { handler.removeCallbacks(it) }
                             val slideMode = config.getSlideSeekMode()
@@ -1592,31 +1868,37 @@ class OnlineStreamManager(
                         } else if (mHold) {
                             val dx = cx - mAnchorX; val dy = cy - mAnchorY
                             val moveStep = 24f * d
-                            if (abs(dx) >= moveStep && abs(dx) > abs(dy) * 1.35f) {
-                                mAnchorX = cx; mAnchorY = cy
-                                val curIdx = pickClosestIdx(mHoldSpd)
-                                val nextIdx = if (dx > 0) min(ratePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
-                                val nextSpd = ratePresets[nextIdx]
-                                if (nextSpd != mHoldSpd) {
-                                    mHoldSpd = nextSpd
-                                    curSpeed = mHoldSpd; curPitch = mHoldPtc
-                                    config.sp.edit().putFloat("playing_hold_speed", mHoldSpd).apply()
-                                    applySpeedPitch()
-                                    touchOverlay.contentDescription = String.format(Locale.US, "Speed %.2gx Pitch %.2gx", mHoldSpd, mHoldPtc)
-                                    player.safeVibrate(25L)
+                            if (abs(dx) >= moveStep && abs(dx) >= abs(dy)) {
+                                val steps = (dx / moveStep).toInt().coerceIn(-4, 4)
+                                if (steps != 0) {
+                                    mAnchorX += steps * moveStep; mAnchorY = cy
+                                    val curIdx = pickClosestIdx(mHoldSpd)
+                                    val nextIdx = (curIdx + steps).coerceIn(0, ratePresets.lastIndex)
+                                    val nextSpd = ratePresets[nextIdx]
+                                    if (nextSpd != mHoldSpd) {
+                                        mHoldSpd = nextSpd
+                                        curSpeed = mHoldSpd; curPitch = mHoldPtc
+                                        config.sp.edit().putFloat("playing_hold_speed", mHoldSpd).apply()
+                                        applySpeedPitch()
+                                        touchOverlay.contentDescription = String.format(Locale.US, "Speed %.2gx Pitch %.2gx", mHoldSpd, mHoldPtc)
+                                        player.safeVibrate(25L)
+                                    }
                                 }
-                            } else if (abs(dy) >= moveStep && abs(dy) > abs(dx) * 1.35f) {
-                                mAnchorX = cx; mAnchorY = cy
-                                val curIdx = pickClosestIdx(mHoldPtc)
-                                val nextIdx = if (dy < 0) min(ratePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
-                                val nextPtc = ratePresets[nextIdx]
-                                if (nextPtc != mHoldPtc) {
-                                    mHoldPtc = nextPtc
-                                    curSpeed = mHoldSpd; curPitch = mHoldPtc
-                                    config.sp.edit().putFloat("playing_hold_pitch", mHoldPtc).apply()
-                                    applySpeedPitch()
-                                    touchOverlay.contentDescription = String.format(Locale.US, "Speed %.2gx Pitch %.2gx", mHoldSpd, mHoldPtc)
-                                    player.safeVibrate(25L)
+                            } else if (abs(dy) >= moveStep && abs(dy) > abs(dx)) {
+                                val steps = (-dy / moveStep).toInt().coerceIn(-4, 4)
+                                if (steps != 0) {
+                                    mAnchorY -= steps * moveStep; mAnchorX = cx
+                                    val curIdx = pickClosestIdx(mHoldPtc)
+                                    val nextIdx = (curIdx + steps).coerceIn(0, ratePresets.lastIndex)
+                                    val nextPtc = ratePresets[nextIdx]
+                                    if (nextPtc != mHoldPtc) {
+                                        mHoldPtc = nextPtc
+                                        curSpeed = mHoldSpd; curPitch = mHoldPtc
+                                        config.sp.edit().putFloat("playing_hold_pitch", mHoldPtc).apply()
+                                        applySpeedPitch()
+                                        touchOverlay.contentDescription = String.format(Locale.US, "Speed %.2gx Pitch %.2gx", mHoldSpd, mHoldPtc)
+                                        player.safeVibrate(25L)
+                                    }
                                 }
                             }
                         }
@@ -1624,10 +1906,14 @@ class OnlineStreamManager(
                     }
                     MotionEvent.ACTION_POINTER_UP -> {
                         if (mTwoFinger && !m2Handled) {
+                            if (ev.pointerCount >= 2) {
+                                m2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                                m2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                            }
                             val dx2 = m2LastX - m2StartX
                             val dy2 = m2LastY - m2StartY
-                            val thr = 35f * d
-                            if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                            val thr = 32f * d
+                            if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
                                 m2Handled = true
                                 executeOnlineGesture(if (dy2 < 0) "swipe_up" else "swipe_down")
                             } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
@@ -1643,8 +1929,8 @@ class OnlineStreamManager(
                             if (!m2Handled) {
                                 val dx2 = m2LastX - m2StartX
                                 val dy2 = m2LastY - m2StartY
-                                val thr = 35f * d
-                                if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                                val thr = 32f * d
+                                if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
                                     executeOnlineGesture(if (dy2 < 0) "swipe_up" else "swipe_down")
                                 } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
                                     executeOnlineGesture(if (dx2 < 0) "swipe_left" else "swipe_right")
@@ -1661,30 +1947,37 @@ class OnlineStreamManager(
                             player.safeVibrate(25L)
                             return@setOnTouchListener true
                         }
-                        if (mScrub && ev.actionMasked == MotionEvent.ACTION_UP) {
-                            val slideMode = config.getSlideSeekMode()
-                            if (slideMode == "rewind_forward") {
-                                if (ev.rawX - mDownX > 0) seekBy(config.getForwardIntervalMs().toInt())
-                                else seekBy(-config.getRewindIntervalMs().toInt())
-                            } else if (slideMode == "unlimited") {
-                                if (!useWeb) runCatching { mp?.seekTo(currentPosMs) }
-                                else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${currentPosMs / 1000.0};", null)
-                            }
-                            mScrub = false
-                            return@setOnTouchListener true
-                        }
-                        mScrub = false
                         if (ev.actionMasked == MotionEvent.ACTION_UP) {
                             mPts.add(ev.rawX to ev.rawY)
                             val cmp = detectOnlineCompound()
                             if (cmp != null && executeOnlineGesture(cmp)) {
+                                mScrub = false
                                 return@setOnTouchListener true
                             }
                             val dx = ev.rawX - mDownX; val dy = ev.rawY - mDownY
-                            if (!srOn && abs(dy) > abs(dx) * 1.25f && abs(dy) > 36f * d) {
+                            if (!srOn && abs(dy) > abs(dx) * 1.15f && abs(dy) > 32f * d) {
                                 if (executeOnlineGesture(if (dy < 0) "swipe_up" else "swipe_down")) {
+                                    mScrub = false
                                     return@setOnTouchListener true
                                 }
+                            }
+                            if (!srOn && abs(dx) > abs(dy) * 1.15f && abs(dx) > 32f * d) {
+                                if (executeOnlineGesture(if (dx < 0) "swipe_left" else "swipe_right")) {
+                                    mScrub = false
+                                    return@setOnTouchListener true
+                                }
+                            }
+                            if (mScrub) {
+                                val slideMode = config.getSlideSeekMode()
+                                if (slideMode == "rewind_forward") {
+                                    if (dx > 0) seekBy(config.getForwardIntervalMs().toInt())
+                                    else seekBy(-config.getRewindIntervalMs().toInt())
+                                } else if (slideMode == "unlimited") {
+                                    if (!useWeb) runCatching { mp?.seekTo(currentPosMs) }
+                                    else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${currentPosMs / 1000.0};", null)
+                                }
+                                mScrub = false
+                                return@setOnTouchListener true
                             }
                             if (!srOn && !mMoved && config.isGestureControlsEnabled()) {
                                 val now = System.currentTimeMillis()
@@ -1701,17 +1994,24 @@ class OnlineStreamManager(
                             }
                             if (!mMoved) toggleControlsVis()
                         }
+                        mScrub = false
                         true
                     }
                     else -> false
                 }
             }
-            touchOverlay.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            val scrollDelegate = object : View.AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.isScrollable = true
                     info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
                     info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
+                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
+                    }
                 }
                 override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
                     when (action) {
@@ -1721,10 +2021,24 @@ class OnlineStreamManager(
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
                             return executeOnlineGesture("swipe_down") || run { playPrev(); true }
                         }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> {
+                            return executeOnlineGesture("swipe_up") || run { playNext(); true }
+                        }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> {
+                            return executeOnlineGesture("swipe_down") || run { playPrev(); true }
+                        }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> {
+                            return executeOnlineGesture("swipe_left") || run { seekBy(-config.getRewindIntervalMs().toInt()); true }
+                        }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> {
+                            return executeOnlineGesture("swipe_right") || run { seekBy(config.getForwardIntervalMs().toInt()); true }
+                        }
                     }
                     return super.performAccessibilityAction(host, action, args)
                 }
             }
+            touchOverlay.accessibilityDelegate = scrollDelegate
+            root.accessibilityDelegate = scrollDelegate
         }
         midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg); midBox.addView(touchOverlay)
         touchOverlay.bringToFront()
@@ -1847,12 +2161,15 @@ class OnlineStreamManager(
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
+                        (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
                         oDownX = ev.rawX; oDownY = ev.rawY
                         lastMoveX = ev.rawX; lastMoveY = ev.rawY
                         lastAnchorX = ev.rawX; lastAnchorY = ev.rawY
                         oHold = false; oMoved = false
                         val hr = Runnable {
                             oHold = true
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
                             oBaseSpd = curSpeed; oBasePtc = curPitch
                             oStartSpd = nearestPreset(config.sp.getFloat("playing_hold_speed", 2.0f))
                             oStartPtc = nearestPreset(config.sp.getFloat("playing_hold_pitch", 1.0f))
@@ -1868,15 +2185,17 @@ class OnlineStreamManager(
                     MotionEvent.ACTION_MOVE -> {
                         lastMoveX = ev.rawX; lastMoveY = ev.rawY
                         val dx = ev.rawX - oDownX; val dy = ev.rawY - oDownY
-                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 18f) {
+                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 20f) {
                             oMoved = true
                             oHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (oHold) {
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
+                            (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
                             val adx = ev.rawX - lastAnchorX
                             val ady = ev.rawY - lastAnchorY
                             val stepPx = 24f * density
                             if (abs(adx) >= abs(ady) && abs(adx) >= stepPx) {
-                                val steps = (adx / stepPx).toInt()
+                                val steps = (adx / stepPx).toInt().coerceIn(-4, 4)
                                 val targetSpd = stepPreset(curSpeed, steps)
                                 lastAnchorX += steps * stepPx
                                 lastAnchorY = ev.rawY
@@ -1887,7 +2206,7 @@ class OnlineStreamManager(
                                     player.safeVibrate(25L)
                                 }
                             } else if (abs(ady) > abs(adx) && abs(ady) >= stepPx) {
-                                val steps = (-ady / stepPx).toInt()
+                                val steps = (-ady / stepPx).toInt().coerceIn(-4, 4)
                                 val targetPtc = stepPreset(curPitch, steps)
                                 lastAnchorY -= steps * stepPx
                                 lastAnchorX = ev.rawX
@@ -2042,10 +2361,12 @@ class OnlineStreamManager(
     }
 
     private fun applySpeedPitch() {
-        val safeSpd = curSpeed.coerceIn(0.25f, 3.0f)
-        val safePtc = curPitch.coerceIn(0.25f, 3.0f)
-        pSpeedBtn?.text = if (abs(safeSpd - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", safeSpd)
+        val (effSpd, effPtc) = dsp.computeEffectiveRate()
+        val safeSpd = effSpd.coerceIn(0.25f, 3.0f)
+        val safePtc = effPtc.coerceIn(0.25f, 3.0f)
+        pSpeedBtn?.text = if (abs(curSpeed - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", curSpeed)
         if (!useWeb && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val wasPlaying = runCatching { mp?.isPlaying }.getOrDefault(isPlaying)
             val applied = runCatching {
                 mp?.playbackParams = PlaybackParams()
                     .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
@@ -2060,8 +2381,27 @@ class OnlineStreamManager(
                         .setPitch(safePtc.coerceIn(0.5f, 2.0f))
                 }
             }
+            if (!wasPlaying && runCatching { mp?.isPlaying }.getOrDefault(false)) {
+                runCatching { mp?.pause() }
+            }
         } else if (useWeb) {
-            webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v){v.playbackRate=$safeSpd;v.preservesPitch=true;}", null)
+            val keepPitch = abs(safePtc - 1.0f) < 0.02f
+            val webRate = if (keepPitch) safeSpd else (safeSpd * safePtc).coerceIn(0.25f, 3.0f)
+            val js = """
+                (function(){
+                  try {
+                    var list = document.querySelectorAll('video,audio');
+                    for (var i=0;i<list.length;i++) {
+                      var v = list[i];
+                      v.playbackRate = $webRate;
+                      v.preservesPitch = $keepPitch;
+                      if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = $keepPitch;
+                      if ('mozPreservesPitch' in v) v.mozPreservesPitch = $keepPitch;
+                    }
+                  } catch(e){}
+                })();
+            """.trimIndent()
+            webPlayer?.evaluateJavascript(js, null)
         }
     }
 
@@ -2152,11 +2492,19 @@ class OnlineStreamManager(
             } else {
                 webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.play();", null)
                 isPlaying = true
+                applySpeedPitch()
+                dsp.applyAudioFxToSession(0)
+                handler.postDelayed({ if (useWeb && isPlaying) applySpeedPitch() }, 180L)
             }
         } else {
             mp?.let {
                 if (isPlaying) { it.pause(); isPlaying = false }
-                else { it.start(); isPlaying = true }
+                else {
+                    it.start(); isPlaying = true
+                    applySpeedPitch()
+                    dsp.applyAudioFxToSession(runCatching { it.audioSessionId }.getOrDefault(0))
+                    dsp.notifyOnlineVolumeChanged()
+                }
             }
         }
         pPlayBtn?.text = if (isPlaying) "Pause" else "Play"
@@ -2194,6 +2542,10 @@ class OnlineStreamManager(
     fun closeOnlinePlayer() {
         isOnlineStreamActive = false
         isPlaying = false
+        curSpeed = 1.0f
+        curPitch = 1.0f
+        lastOnlineGestureAtMs = 0L
+        pSpeedBtn?.text = "normal speed"
         handler.removeCallbacks(progressTicker)
         runCatching { mp?.stop(); mp?.release() }; mp = null
         runCatching { webPlayer?.destroy() }; webPlayer = null
