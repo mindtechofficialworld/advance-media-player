@@ -1663,15 +1663,6 @@ class PlayerController(
         val density = activity.resources.displayMetrics.density
         val playingArea = idPlayerEmptyPlayingArea
         if (playingArea != null) {
-            var downX = 0f
-            var downY = 0f
-            var downAt = 0L
-            var lastTapAt = 0L
-            var lastTapX = 0f
-            var scrubActive = false
-            var scrubStartPos = 0
-            var holdRunnable: Runnable? = null
-            var baseSpeedBeforeHold = 1.0f
             fun pickClosestPresetIdx(v: Float): Int {
                 var idx = 3
                 var best = Float.MAX_VALUE

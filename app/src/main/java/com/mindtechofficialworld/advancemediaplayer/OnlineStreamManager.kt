@@ -1432,8 +1432,8 @@ class OnlineStreamManager(
                 "previous" -> { playPrev(); true }
                 "forward" -> { seekBy(config.getForwardIntervalMs().toInt()); true }
                 "rewind" -> { seekBy(-config.getRewindIntervalMs().toInt()); true }
-                "vol_up" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager).adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI); true }
-                "vol_down" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager).adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI); true }
+                "vol_up" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_RAISE, android.media.AudioManager.FLAG_SHOW_UI); true }
+                "vol_down" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_LOWER, android.media.AudioManager.FLAG_SHOW_UI); true }
                 "bg_play" -> { btnBg.performClick(); true }
                 "auto_play" -> { autoPlay = !autoPlay; true }
                 "repeat" -> { repeatOn = !repeatOn; true }

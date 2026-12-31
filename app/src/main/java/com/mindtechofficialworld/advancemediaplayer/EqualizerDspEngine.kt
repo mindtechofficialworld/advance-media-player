@@ -989,12 +989,12 @@ class EqualizerDspEngine(
                             val combLenR = IntArray(4) { ((baseCombR[it] * srRatio * sz).toInt()).coerceIn(64, combMaxCap) }
                             var gSum = 0f
                             val combGainL = FloatArray(4) { k ->
-                                val g = pow(10.0, (-3.0 * (combLenL[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
+                                val g = 10.0.pow((-3.0 * (combLenL[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
                                 gSum += g
                                 g
                             }
                             val combGainR = FloatArray(4) { k ->
-                                val g = pow(10.0, (-3.0 * (combLenR[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
+                                val g = 10.0.pow((-3.0 * (combLenR[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
                                 gSum += g
                                 g
                             }
