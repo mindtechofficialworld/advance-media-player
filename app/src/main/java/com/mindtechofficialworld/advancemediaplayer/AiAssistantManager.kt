@@ -128,13 +128,13 @@ class AiAssistantManager(
             "gemini", "Google Gemini", "gemini",
             "https://generativelanguage.googleapis.com/v1beta",
             "Free key: aistudio.google.com/apikey",
-            listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite")
+            listOf("gemini-3.5-flash-lite", "gemini-helium", "gemini-4-hydrogen", "gemini-4-neon", "gemini-3.1-flash-lite", "gemini-4-carbon")
         ),
         AiProviderDef(
             "groq", "Groq", "openai",
             "https://api.groq.com/openai/v1",
             "Free key: console.groq.com/keys",
-            listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it")
+            listOf("llama-3.1-8b-instant", "llama-3.3-70b-versatile", "meta-llama/llama-4-scout-17b-16e-instruct", "qwen/qwen3-32b", "gemma2-9b-it")
         ),
         AiProviderDef(
             "openrouter", "OpenRouter", "openai",
@@ -183,6 +183,7 @@ class AiAssistantManager(
     private val pendingAttachments = mutableListOf<File>()
     private val uploadedFileCache = mutableMapOf<String, Pair<String, Long>>() // path -> (uri, ts)
     private val providerCooldownUntil = mutableMapOf<String, Long>()
+    private val deadModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     // UI Refs
     private var aiDlg: android.app.Dialog? = null
@@ -676,7 +677,34 @@ class AiAssistantManager(
             val on = player.toggleShuffleMode()
             return "Shuffle ${if (on) "ON" else "OFF"}"
         }
-        if (matches("favorite")) return onToggleFavorite?.invoke() ?: "Favorite toggled."
+        val wantsPlayKeyword = low.contains("play") || low.contains("chala") || low.contains("baja") ||
+            low.contains("suna") || low.contains("चला") || low.contains("बजा") || low.contains("सुना")
+        val hasFavOrMostKeyword = low.contains("most played") || low.contains("favorite song") ||
+            low.contains("favourite song") || low.contains("favorite track") || low.contains("favourite track") ||
+            low.contains("favorite audio") || low.contains("favourite audio") || low.contains("favorite video") ||
+            low.contains("favourite video") || low.contains("favorite music") || low.contains("sabse jyada") ||
+            low.contains("सबसे ज्यादा") || low.contains("सब से ज्यादा") ||
+            ((low.contains("फेवरेट") || low.contains("favorite") || low.contains("favourite")) &&
+                (wantsPlayKeyword || low.contains("song") || low.contains("track") || low.contains("music") ||
+                    low.contains("audio") || low.contains("video") || low.contains("गाना") || low.contains("ऑडियो") || low.contains("वीडियो")))
+
+        if (hasFavOrMostKeyword && !wantsOpen) {
+            val mType = when {
+                (low.contains("video") || low.contains("वीडियो")) && !low.contains("audio") && !low.contains("song") && !low.contains("गाना") -> "video"
+                (low.contains("audio") || low.contains("ऑडियो")) && !low.contains("video") && !low.contains("वीडियो") -> "audio"
+                else -> "all"
+            }
+            val ranked = config.getRankedMostPlayedTracks(mType)
+            val target = ranked.firstOrNull()
+            if (target != null) {
+                player.playbackQueueItems.clear()
+                ranked.forEach { p -> player.playbackQueueItems.add(TrackQueueItem(File(p).name, p, "most_played")) }
+                player.playSound(target, 0)
+                return "Playing most played: ${File(target).name}."
+            }
+            return "No audio or video file found to play."
+        }
+        if (matches("favorite") && !hasFavOrMostKeyword) return onToggleFavorite?.invoke() ?: "Favorite toggled."
         if (matches("orientation")) { player.toggleVideoOrientation(); return "Orientation changed." }
         if (matches("equalizer") && wantsOpen) { dsp.showEqualizerDialog(if (onlineStream.isOnlineStreamActive) "online" else "player"); return "Opened Equalizer." }
         if (matches("reset_equalizer")) { dsp.resetAll(); return "Equalizer reset." }
@@ -767,16 +795,6 @@ class AiAssistantManager(
         }
 
         // Smart folder count, list, ordinal track query & playback (English + Hindi/Hinglish)
-        if (low.contains("most played") || low.contains("favorite song") || low.contains("favourite song") || low.contains("sabse jyada") || low.contains("सबसे ज्यादा") || (low.contains("फेवरेट") && !wantsOpen)) {
-            val favs = config.loadFavoritesList().filter { File(it).exists() }
-            val recent = config.loadRecentList().filter { File(it).exists() }
-            val target = favs.firstOrNull() ?: recent.firstOrNull()
-            if (target != null) {
-                player.playSound(target, 0)
-                return "Playing ${File(target).name}."
-            }
-            return "No favorite or recently played track found."
-        }
         if (low.contains("list my folders") || low.contains("how many songs") || low.contains("how many videos") || low.contains("kitni video") || low.contains("kitne gane") || low.contains("कितनी वीडियो") || low.contains("कितने गाने") || low.contains("folder") || low.contains("फोल्डर")) {
             val allFolders = config.scanAllDeviceMediaFolders("all", false)
             if (low.contains("list my folders") || (low.contains("how many songs") && !low.contains("folder"))) {
@@ -854,7 +872,8 @@ class AiAssistantManager(
             "voice", "tts", "orpheus", "whisper", "transcribe", "speech", "realtime",
             "nano", "banana", "omni", "embedding", "embed", "rerank", "moderation",
             "guard", "safeguard", "prompt-guard", "playai", "dall-e", "sora", "aqa",
-            "robotics", "computer-use", "compound", "1.0", "1.5"
+            "robotics", "computer-use", "compound", "1.0", "1.5",
+            "gemini-2.5", "gemini-2.0", "gemini-1.", "gemini-4-argon"
         )
         return blocked.any { low.contains(it) }
     }
@@ -901,14 +920,15 @@ class AiAssistantManager(
                 list.sortByDescending {
                     val l = it.lowercase(Locale.US)
                     when {
-                        l.contains("hydrogen") || l.contains("helium") || l.contains("neon") || l.contains("carbon") -> 130
-                        l.contains("gemini-3") -> 125
-                        l == "gemini-2.5-flash" -> 120
-                        l == "gemini-2.5-flash-lite" -> 115
-                        l == "gemini-2.0-flash" -> 110
-                        l.contains("2.5-flash") && !l.contains("preview") -> 105
-                        l.contains("2.5-pro") -> 95
-                        l.contains("2.0-flash") -> 85
+                        l == "gemini-3.5-flash-lite" -> 145
+                        l == "gemini-helium" -> 140
+                        l == "gemini-4-hydrogen" -> 135
+                        l.contains("helium") -> 132
+                        l.contains("hydrogen") -> 130
+                        l.contains("3.5-flash-lite") || l.contains("3.1-flash-lite") -> 128
+                        l.contains("neon") -> 125
+                        l.contains("gemini-3") -> 120
+                        l.contains("carbon") -> 110
                         l.contains("gemma") -> 40
                         else -> 50
                     }
@@ -930,8 +950,8 @@ class AiAssistantManager(
                 list.sortByDescending {
                     val l = it.lowercase(Locale.US)
                     when {
+                        l.contains("llama-3.1-8b") -> 115
                         l.contains("llama-3.3-70b") -> 110
-                        l.contains("llama-3.1-8b") -> 105
                         l.contains("llama-4") -> 100
                         l.contains("qwen") -> 90
                         l.contains("deepseek") -> 85
@@ -976,10 +996,10 @@ class AiAssistantManager(
             val p = eligibleProviders.firstOrNull { it.id == pid }
             val cooled = (providerCooldownUntil[pid] ?: 0L) > nowMs
             if (p != null && !cooled) {
-                if (!isNonChatModel(mod)) attempts.add(p to mod)
+                if (!isNonChatModel(mod) && !deadModels.contains("${p.id}|$mod")) attempts.add(p to mod)
                 if (!hasMedia) {
-                    for (m in p.defaultModels) {
-                        if (m != mod && !isNonChatModel(m)) attempts.add(p to m)
+                    for (m in getAvailableModelsForProvider(p)) {
+                        if (m != mod && !isNonChatModel(m) && !deadModels.contains("${p.id}|$m")) attempts.add(p to m)
                     }
                 }
             }
@@ -994,20 +1014,22 @@ class AiAssistantManager(
             }
         }
         for (p in sorted) {
-            val pref = sp.getString("pref_${p.id}", null)?.takeIf { !isNonChatModel(it) }
+            val pref = sp.getString("pref_${p.id}", null)
+                ?.takeIf { !isNonChatModel(it) && !deadModels.contains("${p.id}|$it") }
+            val avail = getAvailableModelsForProvider(p).filter { !deadModels.contains("${p.id}|$it") }
             val baseCands = if (hasMedia) {
-                (listOfNotNull(pref) + p.defaultModels.filter { !it.contains("pro", true) } + p.defaultModels).distinct()
+                (listOfNotNull(pref) + avail.filter { !it.contains("carbon", true) && !it.contains("pro", true) } + avail).distinct()
             } else {
-                (listOfNotNull(pref) + getAvailableModelsForProvider(p).take(2)).distinct()
+                (listOfNotNull(pref) + avail.take(3)).distinct()
             }
             for (m in baseCands) {
-                if (!isNonChatModel(m) && attempts.none { it.first.id == p.id && it.second == m }) {
+                if (!isNonChatModel(m) && !deadModels.contains("${p.id}|$m") && attempts.none { it.first.id == p.id && it.second == m }) {
                     attempts.add(p to m)
                 }
             }
         }
 
-        val cappedAttempts = attempts.take(if (hasMedia) 2 else 4)
+        val cappedAttempts = attempts.take(4)
         val errors = mutableListOf<String>()
         val failedUploadKeys = mutableSetOf<String>()
         for ((prov, model) in cappedAttempts) {
@@ -1020,7 +1042,18 @@ class AiAssistantManager(
                 callOpenAiCompat(prov, model, key, prompt, systemPrompt, history, reqToken)
             }
             if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
-            if (res.first) return Triple(true, res.second, "${prov.name} ($model)")
+            if (res.first) {
+                if (lastSel == "AUTO") {
+                    val curPref = sp.getString("pref_${prov.id}", null)
+                    if (curPref == null || isNonChatModel(curPref) || deadModels.contains("${prov.id}|$curPref")) {
+                        sp.edit().putString("pref_${prov.id}", model).apply()
+                    }
+                }
+                return Triple(true, res.second, "${prov.name} ($model)")
+            }
+            if (res.second == "HTTP 404") {
+                deadModels.add("${prov.id}|$model")
+            }
             if (res.second.startsWith("UPLOAD_FAIL:")) {
                 failedUploadKeys.add(key)
                 errors.add(res.second.removePrefix("UPLOAD_FAIL:").trim())
@@ -1212,38 +1245,65 @@ class AiAssistantManager(
             }
 
             val hasMedia = attachFiles.isNotEmpty() || extraBitmap != null
-            val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = if (hasMedia) 70_000 else 40_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-            activeConn = conn
-
             val isGemma = model.contains("gemma", ignoreCase = true)
-            userParts.put(JSONObject().put("text", if (isGemma) "$systemPrompt\n\n$prompt" else prompt))
+            val effectivePrompt = if (prompt.isBlank() && hasMedia) "Analyze and describe this attached media clearly." else prompt
+            userParts.put(JSONObject().put("text", if (isGemma) "$systemPrompt\n\n$effectivePrompt" else effectivePrompt))
             contents.put(JSONObject().put("role", "user").put("parts", userParts))
 
-            val body = JSONObject().apply {
-                if (!isGemma) {
-                    put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+            fun sendGenerateReq(includeThinking: Boolean): Pair<Int, String> {
+                val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 15_000
+                    readTimeout = if (hasMedia) 70_000 else 35_000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
                 }
-                if (!isGemma && model.contains("2.5")) {
-                    val budget = if (model.contains("pro", ignoreCase = true)) 128 else 0
-                    put("generationConfig", JSONObject().apply {
-                        put("thinkingConfig", JSONObject().put("thinkingBudget", budget))
-                    })
+                activeConn = conn
+
+                val body = JSONObject().apply {
+                    if (!isGemma) {
+                        put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                    }
+                    if (includeThinking && !isGemma) {
+                        when {
+                            model.contains("gemini-4", true) || model.contains("helium", true) || model.contains("gemini-3", true) -> {
+                                val lvl = if (!hasMedia && (model.contains("3.5-flash-lite", true) || model.contains("3.1-flash-lite", true) || model.contains("3.6-flash", true) || model.contains("3-flash", true))) {
+                                    "MINIMAL"
+                                } else {
+                                    "LOW"
+                                }
+                                put("generationConfig", JSONObject().apply {
+                                    put("thinkingConfig", JSONObject().put("thinkingLevel", lvl))
+                                })
+                            }
+                            model.contains("2.5") -> {
+                                val budget = if (model.contains("pro", ignoreCase = true)) 128 else 0
+                                put("generationConfig", JSONObject().apply {
+                                    put("thinkingConfig", JSONObject().put("thinkingBudget", budget))
+                                })
+                            }
+                        }
+                    }
+                    put("contents", contents)
                 }
-                put("contents", contents)
+                conn.outputStream.use { it.write(body.toString().toByteArray()) }
+                if (reqToken != activeGenToken) return -1 to "Stopped"
+                val code = conn.responseCode
+                val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() } ?: ""
+                return code to respText
             }
-            conn.outputStream.use { it.write(body.toString().toByteArray()) }
-            if (reqToken != activeGenToken) return false to "Stopped"
-            val code = conn.responseCode
-            val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
-                ?.bufferedReader()?.use { it.readText() } ?: ""
-            if (reqToken != activeGenToken) return false to "Stopped"
+
+            val wantsThinkingCfg = !isGemma && (model.contains("gemini-4", true) || model.contains("helium", true) || model.contains("gemini-3", true) || model.contains("2.5"))
+            var (code, respText) = sendGenerateReq(wantsThinkingCfg)
+            if (reqToken != activeGenToken || code == -1) return false to "Stopped"
+            if (code == 400 && wantsThinkingCfg) {
+                val retryRes = sendGenerateReq(false)
+                code = retryRes.first
+                respText = retryRes.second
+                if (reqToken != activeGenToken || code == -1) return false to "Stopped"
+            }
             if (code !in 200..299) {
                 if (code == 401 || code == 403 || code == 429 || code >= 500) {
                     providerCooldownUntil[prov.id] = System.currentTimeMillis() + if (code == 401 || code == 403) 600_000L else 60_000L
@@ -1592,6 +1652,16 @@ class AiAssistantManager(
             }
             "close_player" -> if (onlineStream.isOnlineStreamActive) onlineStream.closeOnlinePlayer() else onClosePlayer?.invoke()
             "end_live" -> stopLiveMode(false)
+            "play_most_played", "play_favorite_song" -> {
+                val mType = obj.optString("media_type", "all").ifEmpty { "all" }
+                val ranked = config.getRankedMostPlayedTracks(mType)
+                val target = ranked.firstOrNull()
+                if (target != null) {
+                    player.playbackQueueItems.clear()
+                    ranked.forEach { p -> player.playbackQueueItems.add(TrackQueueItem(File(p).name, p, "most_played")) }
+                    player.playSound(target, 0)
+                }
+            }
             "play_media_by_name", "play_file" -> {
                 onPlayMediaByName?.invoke(obj.optString("query"), obj.optString("media_type", "all"))
             }
@@ -2423,12 +2493,12 @@ class AiAssistantManager(
         }
         renderChat()
 
-        val sysPrompt = buildSystemPrompt()
         val historySnapshot = chatMessages.dropLast(2).filter { !it.isPlaceholder && it.text.isNotBlank() }
         val startedAtMs = System.currentTimeMillis()
         var uploadNotified = false
 
         executor.execute {
+            val sysPrompt = buildSystemPrompt()
             val (ok, rawReply, provInfo) = callLlmSync(fullPrompt, sysPrompt, historySnapshot, filesCopy, frameBmp, reqToken) {
                 handler.post {
                     if (reqToken != activeGenToken || uploadNotified) return@post
@@ -2548,7 +2618,7 @@ class AiAssistantManager(
             "Track=none"
         }
         val foldersSummary = runCatching {
-            config.scanAllDeviceMediaFolders("all", false).take(24).joinToString(", ") { "${it.name}(${it.count})" }
+            config.scanAllDeviceMediaFolders("all", false).take(15).joinToString(", ") { "${it.name}(${it.count})" }
         }.getOrDefault("")
         val activeFx = dsp.state.effects.joinToString(",").ifEmpty { "none" }
         val fxList = dsp.audioEffects.joinToString(", ") { it.label }
@@ -2569,7 +2639,8 @@ class AiAssistantManager(
             - Available Voice Changers: $vcList
 
             CONTROL COMMANDS (append ONE `[[PLAYER_CMD]]...[[/PLAYER_CMD]]` JSON object or JSON array when executing 1 or multiple actions):
-            Commands: play, pause, next, previous, rewind (seconds), forward (seconds), set_seek_interval (kind: forward|rewind, value, unit: seconds|minutes), set_speed (value: 0.25-3.0), set_pitch (value: 0.25-3.0), repeat, shuffle, favorite, bookmark_start, bookmark_stop, open_equalizer, reset_equalizer, set_equalizer (preset), set_audio_effect (effect), remove_audio_effect (effect or "all"), set_voice_changer (voice), set_dsp_slider (slider: vol|bass|treble|reverb|room|echo|delay|feedback|tune|width|pan|tempo, value), play_file (query, media_type: all|audio|video), rename_file (query, new_name), move_file (query, folder), open_folder (folder), open_tab (tab: home|audio|video|settings|folders|bookmarks|favorites|playlists|online_stream), open_settings (section: playback|equalizer|gestures|library|navigation|backup|updates|about|ai|permissions), open_bookmarks, open_playlists, open_favorites, create_playlist (name), toggle_setting (setting: audio_ducking|bg_play|auto_play|fade|keep_screen|mute|gesture|double_tap_seek|double_tap_play|mini_player|remember_pos|skip_silence|repeat|shuffle, value: true|false), close_player, end_live.
+            Commands: play, pause, next, previous, rewind (seconds), forward (seconds), set_seek_interval (kind: forward|rewind, value, unit: seconds|minutes), set_speed (value: 0.25-3.0), set_pitch (value: 0.25-3.0), repeat, shuffle, favorite, play_most_played (media_type: all|audio|video), bookmark_start, bookmark_stop, open_equalizer, reset_equalizer, set_equalizer (preset), set_audio_effect (effect), remove_audio_effect (effect or "all"), set_voice_changer (voice), set_dsp_slider (slider: vol|bass|treble|reverb|room|echo|delay|feedback|tune|width|pan|tempo, value), play_file (query, media_type: all|audio|video), rename_file (query, new_name), move_file (query, folder), open_folder (folder), open_tab (tab: home|audio|video|settings|folders|bookmarks|favorites|playlists|online_stream), open_settings (section: playback|equalizer|gestures|library|navigation|backup|updates|about|ai|permissions), open_bookmarks, open_playlists, open_favorites, create_playlist (name), toggle_setting (setting: audio_ducking|bg_play|auto_play|fade|keep_screen|mute|gesture|double_tap_seek|double_tap_play|mini_player|remember_pos|skip_silence|repeat|shuffle, value: true|false), close_player, end_live.
+            NOTE: When user asks to play their favorite song/songs or most played audio/video, ALWAYS use `play_most_played` (NOT `favorite` toggle).
             Example multi-command: [[PLAYER_CMD]][{"command":"set_audio_effect","effect":"Large Hall"},{"command":"toggle_setting","setting":"audio_ducking","value":false}][[/PLAYER_CMD]]
 
             STRICT SAFETY RULE: You MUST NEVER delete, erase, or remove any file or folder from storage. Politely refuse all deletion requests and NEVER emit any delete command.

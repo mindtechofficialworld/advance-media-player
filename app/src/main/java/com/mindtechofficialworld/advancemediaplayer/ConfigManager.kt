@@ -961,6 +961,81 @@ class ConfigManager(private val context: Context) {
         sp.edit().putString("recent_list", recs.joinToString("|")).apply()
     }
 
+    @Volatile
+    private var lastCountedTrackPath: String? = null
+    @Volatile
+    private var lastCountedTrackAtMs = 0L
+
+    fun incrementPlayCount(filePath: String?) {
+        if (filePath.isNullOrEmpty() || filePath.startsWith("http")) return
+        val now = System.currentTimeMillis()
+        if (filePath == lastCountedTrackPath && now - lastCountedTrackAtMs < 3000L) return
+        lastCountedTrackPath = filePath
+        lastCountedTrackAtMs = now
+        runCatching {
+            val raw = sp.getString("play_counts_json", "{}") ?: "{}"
+            val obj = org.json.JSONObject(raw)
+            obj.put(filePath, obj.optInt(filePath, 0) + 1)
+            sp.edit().putString("play_counts_json", obj.toString()).apply()
+        }
+    }
+
+    fun getPlayCount(filePath: String?): Int {
+        if (filePath.isNullOrEmpty()) return 0
+        return runCatching {
+            val raw = sp.getString("play_counts_json", "{}") ?: "{}"
+            org.json.JSONObject(raw).optInt(filePath, 0)
+        }.getOrDefault(0)
+    }
+
+    fun getRankedMostPlayedTracks(mediaType: String = "all"): List<String> {
+        val ranked = mutableListOf<Pair<String, Int>>()
+        runCatching {
+            val raw = sp.getString("play_counts_json", "{}") ?: "{}"
+            val obj = org.json.JSONObject(raw)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val p = keys.next()
+                val cnt = obj.optInt(p, 0)
+                if (cnt <= 0 || isPathPendingDelete(p)) continue
+                val f = File(p)
+                if (!f.exists() || !f.isFile) continue
+                val extType = getMediaTypeByExt(f.name) ?: continue
+                if (mediaType != "all" && extType != mediaType) continue
+                ranked.add(p to cnt)
+            }
+        }
+        val out = ranked.sortedByDescending { it.second }.map { it.first }.toMutableList()
+        for (p in loadFavoritesList()) {
+            if (p in out || isPathPendingDelete(p)) continue
+            val f = File(p)
+            val extType = if (f.exists() && f.isFile) getMediaTypeByExt(f.name) else null
+            if (extType != null && (mediaType == "all" || extType == mediaType)) out.add(p)
+        }
+        for (p in loadRecentList()) {
+            if (p in out || isPathPendingDelete(p)) continue
+            val f = File(p)
+            val extType = if (f.exists() && f.isFile) getMediaTypeByExt(f.name) else null
+            if (extType != null && (mediaType == "all" || extType == mediaType)) out.add(p)
+        }
+        if (out.isEmpty()) {
+            for (fld in scanAllDeviceMediaFolders(mediaType, false)) {
+                val firstFile = File(fld.path).listFiles()?.firstOrNull { f ->
+                    val ext = getMediaTypeByExt(f.name)
+                    f.isFile && !isPathPendingDelete(f.absolutePath) && ext != null && (mediaType == "all" || ext == mediaType)
+                }
+                if (firstFile != null) {
+                    out.add(firstFile.absolutePath)
+                    break
+                }
+            }
+        }
+        return out
+    }
+
+    fun getMostPlayedTrack(mediaType: String = "all"): String? =
+        getRankedMostPlayedTracks(mediaType).firstOrNull()
+
     fun getLastPlayedTrack(): String? {
         val p = sp.getString("last_played_track", null)
         return if (p.isNullOrEmpty() || isPathPendingDelete(p)) null else p
@@ -968,6 +1043,7 @@ class ConfigManager(private val context: Context) {
 
     fun addRecentTrack(filePath: String?, sourceContext: String? = null, sourceFolder: String? = null) {
         if (filePath.isNullOrEmpty()) return
+        incrementPlayCount(filePath)
         val edit = sp.edit()
         if (isSaveHistoryEnabled()) {
             val recs = loadRecentList()
