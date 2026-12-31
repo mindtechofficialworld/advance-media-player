@@ -776,25 +776,39 @@ class DialogsManager(
         root.addView(sbPtc)
 
         val spdPresets = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+        val spdBtns = mutableListOf<Button>()
+        fun refreshSpdBtns() {
+            spdPresets.forEachIndexed { i, spv ->
+                val base = if (spv == 1.0f) "1.0x (Normal)" else "${spv}x"
+                spdBtns[i].text = if (abs(player.playbackSpeed - spv) < 0.02f) "$base selected" else base
+            }
+        }
         root.addView(TextView(activity).apply { text = "Speed Presets"; setPadding(0, 14, 0, 6) })
         for (spv in spdPresets) {
-            root.addView(Button(activity).apply {
-                val base = if (spv == 1.0f) "1.0x (Normal)" else "${spv}x"
-                text = if (abs(player.playbackSpeed - spv) < 0.02f) "$base selected" else base
+            val b = Button(activity).apply {
                 isAllCaps = false
                 setOnClickListener {
                     player.applyPlaybackSpeed(spv)
                     sbSpd.progress = ((spv - 0.25f) * 100f).toInt().coerceIn(0, 275)
+                    refreshSpdBtns()
                 }
-            })
+            }
+            spdBtns.add(b)
+            root.addView(b)
         }
+        refreshSpdBtns()
 
         val ptcPresets = listOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
+        val ptcBtns = mutableListOf<Button>()
+        fun refreshPtcBtns() {
+            ptcPresets.forEachIndexed { i, pv ->
+                val base = if (pv == 1.0f) "1.0x (Normal Pitch)" else "${pv}x"
+                ptcBtns[i].text = if (abs(player.playbackPitch - pv) < 0.02f) "$base selected" else base
+            }
+        }
         root.addView(TextView(activity).apply { text = "Pitch Presets"; setPadding(0, 14, 0, 6) })
         for (pv in ptcPresets) {
-            root.addView(Button(activity).apply {
-                val base = if (pv == 1.0f) "1.0x (Normal Pitch)" else "${pv}x"
-                text = if (abs(player.playbackPitch - pv) < 0.02f) "$base selected" else base
+            val b = Button(activity).apply {
                 isAllCaps = false
                 setOnClickListener {
                     player.playbackPitch = pv
@@ -802,9 +816,13 @@ class DialogsManager(
                     player.dsp.applyRateToActiveTarget()
                     player.updateSpeedAndPitchButtonText()
                     sbPtc.progress = ((pv - 0.25f) * 100f).toInt().coerceIn(0, 275)
+                    refreshPtcBtns()
                 }
-            })
+            }
+            ptcBtns.add(b)
+            root.addView(b)
         }
+        refreshPtcBtns()
 
         val dlg = AlertDialog.Builder(activity)
             .setTitle("Playback Speed & Pitch")

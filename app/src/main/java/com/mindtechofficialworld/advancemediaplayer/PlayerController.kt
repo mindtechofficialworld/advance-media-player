@@ -247,11 +247,9 @@ class PlayerController(
 
     // Hold temp speed/pitch state
     var holdActive = false
-    private var traceStartX = 0f
-    private var traceStartY = 0f
-    private var traceMaxLeg1X = 0f
-    private var traceMaxLeg1Y = 0f
+    private val tracePoints = mutableListOf<Pair<Float, Float>>()
     private var traceLastTimeMs = 0L
+    private val unifiedRatePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
 
     private val progressRunnable = object : Runnable {
         private var lastSavedAtMs = 0L
@@ -794,6 +792,8 @@ class PlayerController(
         } else 0
 
         dsp.stopEngineInternal()
+        fadeAnimator?.cancel()
+        fadeAnimator = null
         runCatching {
             mediaPlayer?.reset()
             mediaPlayer?.release()
@@ -834,16 +834,21 @@ class PlayerController(
                 updateVideoSurfaceSize()
             }
 
+            val plan = dsp.computeReverbPlan()
             dsp.applyAudioFxToSession(mediaPlayer?.audioSessionId ?: 0)
             dsp.applyRateToActiveTarget()
-            applyEffectiveMediaVolume()
 
-            mediaPlayer?.start()
-            isPlaying = true
-
-            val plan = dsp.computeReverbPlan()
             if (plan != null) {
+                mediaPlayer?.setVolume(0f, 0f)
+                if (isCurrentTrackVideo) {
+                    mediaPlayer?.start()
+                }
+                isPlaying = true
                 dsp.syncEngineState(soundFilePath, seekTarget.toLong(), true)
+            } else {
+                applyEffectiveMediaVolume()
+                mediaPlayer?.start()
+                isPlaying = true
             }
             dsp.syncBackgroundAmbient(true)
 
@@ -1667,78 +1672,150 @@ class PlayerController(
             var scrubStartPos = 0
             var holdRunnable: Runnable? = null
             var baseSpeedBeforeHold = 1.0f
+            fun pickClosestPresetIdx(v: Float): Int {
+                var idx = 3
+                var best = Float.MAX_VALUE
+                for (i in unifiedRatePresets.indices) {
+                    val diff = abs(unifiedRatePresets[i] - v)
+                    if (diff < best) { best = diff; idx = i }
+                }
+                return idx
+            }
+
+            fun applyImmediatePresetRate(spd: Float, ptc: Float, forceApply: Boolean = false) {
+                playbackSpeed = spd
+                playbackPitch = ptc
+                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val ok = runCatching {
+                        mediaPlayer?.playbackParams = PlaybackParams()
+                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                            .setSpeed(playbackSpeed)
+                            .setPitch(playbackPitch)
+                    }.isSuccess
+                    if (!ok) {
+                        runCatching {
+                            mediaPlayer?.playbackParams = PlaybackParams()
+                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
+                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
+                        }
+                    }
+                } else if (forceApply || dsp.isEngineMode) {
+                    dsp.applyRateToActiveTarget()
+                }
+                updateSpeedAndPitchButtonText()
+            }
+
+            var downX = 0f
+            var downY = 0f
+            var anchorX = 0f
+            var anchorY = 0f
+            var lastRawX = 0f
+            var lastRawY = 0f
+            var downAt = 0L
+            var lastTapAt = 0L
+            var lastTapX = 0f
+            var scrubActive = false
+            var moved = false
+            var scrubStartPos = 0
+            var holdRunnable: Runnable? = null
+            var baseSpeedBeforeHold = 1.0f
             var basePitchBeforeHold = 1.0f
             var holdStartSpeed = 2.0f
             var holdStartPitch = 1.0f
-            var lastVibSpeed = 2.0f
-            var lastVibPitch = 1.0f
             var twoFingerActive = false
-            var twoFingerDownY = 0f
+            var twoFingerStartX = 0f
+            var twoFingerStartY = 0f
+            var twoFingerLastX = 0f
+            var twoFingerLastY = 0f
+            var twoFingerHandled = false
+            var playingLastUpMs = 0L
 
             playingArea.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
-                        downX = ev.x
-                        downY = ev.y
+                        downX = ev.rawX
+                        downY = ev.rawY
+                        lastRawX = downX
+                        lastRawY = downY
+                        anchorX = downX
+                        anchorY = downY
                         downAt = System.currentTimeMillis()
                         scrubActive = false
+                        moved = false
                         holdActive = false
                         twoFingerActive = false
+                        twoFingerHandled = false
                         val hr = Runnable {
-                            if (twoFingerActive) return@Runnable
+                            if (twoFingerActive || moved || scrubActive) return@Runnable
                             holdActive = true
+                            anchorX = lastRawX
+                            anchorY = lastRawY
                             baseSpeedBeforeHold = playbackSpeed
                             basePitchBeforeHold = playbackPitch
-                            holdStartSpeed = config.sp.getFloat("playing_hold_speed", 2.0f)
-                            holdStartPitch = config.sp.getFloat("playing_hold_pitch", 1.0f)
-                            lastVibSpeed = holdStartSpeed
-                            lastVibPitch = holdStartPitch
-                            playbackSpeed = holdStartSpeed
-                            playbackPitch = holdStartPitch
-                            dsp.applyRateToActiveTarget()
-                            updateSpeedAndPitchButtonText()
+                            holdStartSpeed = unifiedRatePresets[pickClosestPresetIdx(config.sp.getFloat("playing_hold_speed", 2.0f))]
+                            holdStartPitch = unifiedRatePresets[pickClosestPresetIdx(config.sp.getFloat("playing_hold_pitch", 1.0f))]
+                            applyImmediatePresetRate(holdStartSpeed, holdStartPitch, forceApply = true)
+                            playingArea.contentDescription = String.format(Locale.US, "Speed %.2gx | Pitch %.2gx", holdStartSpeed, holdStartPitch)
                             safeVibrate(25L)
                         }
                         holdRunnable = hr
-                        handler.postDelayed(hr, 220L)
+                        handler.postDelayed(hr, 320L)
                         true
                     }
                     MotionEvent.ACTION_POINTER_DOWN -> {
                         if (ev.pointerCount >= 2) {
                             twoFingerActive = true
+                            twoFingerHandled = false
                             holdRunnable?.let { handler.removeCallbacks(it) }
-                            twoFingerDownY = (ev.getY(0) + ev.getY(1)) / 2f
+                            twoFingerStartX = (ev.getX(0) + ev.getX(1)) / 2f
+                            twoFingerStartY = (ev.getY(0) + ev.getY(1)) / 2f
+                            twoFingerLastX = twoFingerStartX
+                            twoFingerLastY = twoFingerStartY
+                            v.parent?.requestDisallowInterceptTouchEvent(true)
                         }
                         true
                     }
                     MotionEvent.ACTION_POINTER_UP -> {
-                        if (twoFingerActive && ev.pointerCount >= 2) {
-                            val curY = (ev.getY(0) + ev.getY(1)) / 2f
-                            val dy2 = curY - twoFingerDownY
-                            if (abs(dy2) > 45f * density) {
-                                twoFingerActive = false
-                                if (dy2 < 0) playNextTrack() else playPreviousTrack()
-                                return@setOnTouchListener true
+                        if (twoFingerActive && !twoFingerHandled) {
+                            val dx2 = twoFingerLastX - twoFingerStartX
+                            val dy2 = twoFingerLastY - twoFingerStartY
+                            val thr = 35f * density
+                            if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                                twoFingerHandled = true
+                                onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down")
+                            } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
+                                twoFingerHandled = true
+                                onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right")
                             }
                         }
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        if (twoFingerActive) return@setOnTouchListener true
-                        val dx = ev.x - downX
-                        val dy = ev.y - downY
-                        val distDp = sqrt(dx * dx + dy * dy) / density
+                        if (twoFingerActive && ev.pointerCount >= 2) {
+                            twoFingerLastX = (ev.getX(0) + ev.getX(1)) / 2f
+                            twoFingerLastY = (ev.getY(0) + ev.getY(1)) / 2f
+                            return@setOnTouchListener true
+                        }
+                        val cx = ev.rawX
+                        val cy = ev.rawY
+                        lastRawX = cx
+                        lastRawY = cy
+                        val totalDx = cx - downX
+                        val totalDy = cy - downY
+                        val distDp = sqrt(totalDx * totalDx + totalDy * totalDy) / density
                         if (!holdActive && distDp > 14f) {
+                            moved = true
                             holdRunnable?.let { handler.removeCallbacks(it) }
                             val slideMode = config.getSlideSeekMode()
-                            if (slideMode != "off" && abs(dx) > abs(dy) * 1.3f) {
+                            if (slideMode != "off" && abs(totalDx) > abs(totalDy) * 1.35f) {
                                 if (!scrubActive) {
                                     scrubActive = true
                                     scrubStartPos = currentPosition
                                 }
                                 if (slideMode == "unlimited") {
-                                    val deltaMs = ((dx / density) * 140f).toInt()
+                                    val deltaMs = ((totalDx / density) * 140f).toInt()
                                     val previewPos = (scrubStartPos + deltaMs).coerceIn(0, totalDuration.coerceAtLeast(scrubStartPos + deltaMs))
                                     currentPosition = previewPos
                                     idProgress?.progress = previewPos
@@ -1746,24 +1823,31 @@ class PlayerController(
                                 }
                             }
                         } else if (holdActive) {
-                            if (abs(dx) > abs(dy)) {
-                                val deltaSpd = (dx / density) * 0.008f
-                                playbackSpeed = (holdStartSpeed + deltaSpd).coerceIn(0.25f, 3.0f)
-                                config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
-                                dsp.applyRateToActiveTarget()
-                                updateSpeedAndPitchButtonText()
-                                if (abs(playbackSpeed - lastVibSpeed) >= 0.08f) {
-                                    lastVibSpeed = playbackSpeed
+                            val dx = cx - anchorX
+                            val dy = cy - anchorY
+                            val moveStep = 24f * density
+                            if (abs(dx) >= moveStep && abs(dx) > abs(dy) * 1.35f) {
+                                anchorX = cx; anchorY = cy
+                                val curIdx = pickClosestPresetIdx(holdStartSpeed)
+                                val nextIdx = if (dx > 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
+                                val nextSpd = unifiedRatePresets[nextIdx]
+                                if (nextSpd != holdStartSpeed) {
+                                    holdStartSpeed = nextSpd
+                                    config.sp.edit().putFloat("playing_hold_speed", holdStartSpeed).apply()
+                                    applyImmediatePresetRate(holdStartSpeed, holdStartPitch, forceApply = true)
+                                    playingArea.contentDescription = String.format(Locale.US, "Speed %.2gx | Pitch %.2gx", holdStartSpeed, holdStartPitch)
                                     safeVibrate(25L)
                                 }
-                            } else {
-                                val deltaPtc = (-dy / density) * 0.005f
-                                playbackPitch = (holdStartPitch + deltaPtc).coerceIn(0.5f, 2.0f)
-                                config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
-                                dsp.applyRateToActiveTarget()
-                                updateSpeedAndPitchButtonText()
-                                if (abs(playbackPitch - lastVibPitch) >= 0.05f) {
-                                    lastVibPitch = playbackPitch
+                            } else if (abs(dy) >= moveStep && abs(dy) > abs(dx) * 1.35f) {
+                                anchorX = cx; anchorY = cy
+                                val curIdx = pickClosestPresetIdx(holdStartPitch)
+                                val nextIdx = if (dy < 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
+                                val nextPtc = unifiedRatePresets[nextIdx]
+                                if (nextPtc != holdStartPitch) {
+                                    holdStartPitch = nextPtc
+                                    config.sp.edit().putFloat("playing_hold_pitch", holdStartPitch).apply()
+                                    applyImmediatePresetRate(holdStartSpeed, holdStartPitch, forceApply = true)
+                                    playingArea.contentDescription = String.format(Locale.US, "Speed %.2gx | Pitch %.2gx", holdStartSpeed, holdStartPitch)
                                     safeVibrate(25L)
                                 }
                             }
@@ -1772,51 +1856,74 @@ class PlayerController(
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         holdRunnable?.let { handler.removeCallbacks(it) }
+                        playingLastUpMs = System.currentTimeMillis()
+                        if (twoFingerActive) {
+                            if (!twoFingerHandled) {
+                                val dx2 = twoFingerLastX - twoFingerStartX
+                                val dy2 = twoFingerLastY - twoFingerStartY
+                                val thr = 35f * density
+                                if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                                    onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down")
+                                } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
+                                    onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right")
+                                }
+                            }
+                            twoFingerActive = false
+                            return@setOnTouchListener true
+                        }
                         if (holdActive) {
                             holdActive = false
-                            playbackSpeed = baseSpeedBeforeHold
-                            playbackPitch = basePitchBeforeHold
-                            dsp.applyRateToActiveTarget()
-                            updateSpeedAndPitchButtonText()
+                            applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
+                            playingArea.contentDescription = "Playing"
                             safeVibrate(25L)
                             return@setOnTouchListener true
                         }
-                        if (scrubActive) {
+                        if (scrubActive && ev.actionMasked == MotionEvent.ACTION_UP) {
                             val slideMode = config.getSlideSeekMode()
                             if (slideMode == "rewind_forward") {
-                                if (ev.x - downX > 0) fastForward10Seconds() else rewind10Seconds()
+                                if (ev.rawX - downX > 0) fastForward10Seconds() else rewind10Seconds()
                             } else if (slideMode == "unlimited") {
-                                val deltaMs = (((ev.x - downX) / density) * 140f).toInt()
+                                val deltaMs = (((ev.rawX - downX) / density) * 140f).toInt()
                                 seekToPosition(scrubStartPos + deltaMs)
                             }
                             scrubActive = false
                             return@setOnTouchListener true
                         }
+                        scrubActive = false
                         val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
                         val isTouchExplore = am?.isTouchExplorationEnabled == true
-                        if (!isTouchExplore && !scrubActive && ev.actionMasked == MotionEvent.ACTION_UP) {
-                            val dxF = ev.x - downX
-                            val dyF = ev.y - downY
-                            if (abs(dyF) > abs(dxF) * 1.3f && abs(dyF) > 55f * density) {
-                                // Screen reader OFF: 1-finger swipe UP -> Next, DOWN -> Previous
-                                if (dyF < 0) playNextTrack() else playPreviousTrack()
-                                return@setOnTouchListener true
+                        if (!isTouchExplore && ev.actionMasked == MotionEvent.ACTION_UP) {
+                            val dxF = ev.rawX - downX
+                            val dyF = ev.rawY - downY
+                            val absDx = abs(dxF); val absDy = abs(dyF)
+                            if (absDy > absDx * 1.25f && absDy > 36f * density) {
+                                val gKey = if (dyF < 0) "swipe_up" else "swipe_down"
+                                if (config.isGestureControlsEnabled() && config.getGestureAction(gKey) != "none") {
+                                    onExecuteGestureAction?.invoke(gKey)
+                                    return@setOnTouchListener true
+                                }
+                            } else if (absDx > absDy * 1.25f && absDx > 36f * density) {
+                                val gKey = if (dxF > 0) "swipe_right" else "swipe_left"
+                                if (config.isGestureControlsEnabled() && config.getGestureAction(gKey) != "none") {
+                                    onExecuteGestureAction?.invoke(gKey)
+                                    return@setOnTouchListener true
+                                }
                             }
                         }
                         val now = System.currentTimeMillis()
-                        if (!isTouchExplore && now - lastTapAt < 320L && abs(ev.x - lastTapX) < 60f * density) {
+                        if (!isTouchExplore && !moved && now - lastTapAt < 320L && abs(ev.rawX - lastTapX) < 60f * density) {
                             lastTapAt = 0L
                             val w = max(1, v.width)
-                            if (ev.x < w * 0.33f && config.isDoubleTapSeekEnabled()) {
+                            if (ev.rawX < w * 0.33f && config.isDoubleTapSeekEnabled()) {
                                 seekToPosition(currentPosition - 5000)
-                            } else if (ev.x > w * 0.67f && config.isDoubleTapSeekEnabled()) {
+                            } else if (ev.rawX > w * 0.67f && config.isDoubleTapSeekEnabled()) {
                                 seekToPosition(currentPosition + 5000)
                             } else if (config.isDoubleTapPlayPauseEnabled()) {
                                 stopPauseButtonClicked()
                             }
-                        } else {
+                        } else if (!moved) {
                             lastTapAt = now
-                            lastTapX = ev.x
+                            lastTapX = ev.rawX
                             setPlayerControlsHidden(!controlsHidden)
                         }
                         true
@@ -1826,8 +1933,108 @@ class PlayerController(
             }
 
             playingArea.isFocusable = true
-            playingArea.setOnClickListener { setPlayerControlsHidden(!controlsHidden) }
+            playingArea.setOnClickListener {
+                if (System.currentTimeMillis() - playingLastUpMs > 250L) {
+                    setPlayerControlsHidden(!controlsHidden)
+                }
+            }
+            playingArea.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    info.isScrollable = true
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                }
+                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                    when (action) {
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
+                            onExecuteGestureAction?.invoke("swipe_up"); return true
+                        }
+                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
+                            onExecuteGestureAction?.invoke("swipe_down"); return true
+                        }
+                    }
+                    return super.performAccessibilityAction(host, action, args)
+                }
+            }
         }
+
+        // Bind directional + 2-finger swipes on player container & bottom bar so swipes anywhere in player work seamlessly
+        fun bindContainerSwipe(targetView: View?, consumeDown: Boolean) {
+            targetView ?: return
+            var gDownX = 0f; var gDownY = 0f; var gTwoF = false
+            var g2StartX = 0f; var g2StartY = 0f; var g2LastX = 0f; var g2LastY = 0f; var g2Done = false
+            targetView.setOnTouchListener { _, ev ->
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                val srOn = am?.isTouchExplorationEnabled == true
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        gDownX = ev.rawX; gDownY = ev.rawY; gTwoF = false; g2Done = false
+                        consumeDown
+                    }
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        if (ev.pointerCount >= 2) {
+                            gTwoF = true; g2Done = false
+                            g2StartX = (ev.getX(0) + ev.getX(1)) / 2f
+                            g2StartY = (ev.getY(0) + ev.getY(1)) / 2f
+                            g2LastX = g2StartX; g2LastY = g2StartY
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (gTwoF && ev.pointerCount >= 2) {
+                            g2LastX = (ev.getX(0) + ev.getX(1)) / 2f
+                            g2LastY = (ev.getY(0) + ev.getY(1)) / 2f
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        if (gTwoF && !g2Done) {
+                            val dx2 = g2LastX - g2StartX; val dy2 = g2LastY - g2StartY
+                            val thr = 35f * density
+                            if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                                g2Done = true; onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down"); return@setOnTouchListener true
+                            } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
+                                g2Done = true; onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right"); return@setOnTouchListener true
+                            }
+                        }
+                        false
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (gTwoF) {
+                            if (!g2Done) {
+                                val dx2 = g2LastX - g2StartX; val dy2 = g2LastY - g2StartY
+                                val thr = 35f * density
+                                if (abs(dy2) >= thr && abs(dy2) > abs(dx2)) {
+                                    onExecuteGestureAction?.invoke(if (dy2 < 0) "swipe_up" else "swipe_down"); gTwoF = false; return@setOnTouchListener true
+                                } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
+                                    onExecuteGestureAction?.invoke(if (dx2 < 0) "swipe_left" else "swipe_right"); gTwoF = false; return@setOnTouchListener true
+                                }
+                            }
+                            gTwoF = false; return@setOnTouchListener consumeDown
+                        }
+                        if (!srOn && config.isGestureControlsEnabled()) {
+                            val dx = ev.rawX - gDownX; val dy = ev.rawY - gDownY
+                            val thr = 36f * density
+                            if (abs(dy) > abs(dx) * 1.25f && abs(dy) > thr) {
+                                val k = if (dy < 0) "swipe_up" else "swipe_down"
+                                if (config.getGestureAction(k) != "none") { onExecuteGestureAction?.invoke(k); return@setOnTouchListener true }
+                            } else if (abs(dx) > abs(dy) * 1.25f && abs(dx) > thr) {
+                                val k = if (dx > 0) "swipe_right" else "swipe_left"
+                                if (config.getGestureAction(k) != "none") { onExecuteGestureAction?.invoke(k); return@setOnTouchListener true }
+                            }
+                        }
+                        consumeDown
+                    }
+                    else -> consumeDown
+                }
+            }
+        }
+        bindContainerSwipe(layoutPlayerView, true)
+        bindContainerSwipe(playerBottomControlsGroup, false)
+        bindContainerSwipe(idSongName, false)
+        bindContainerSwipe(idStartTime, false)
+        bindContainerSwipe(idEndTime, false)
 
         // Accessibility (TalkBack / Jieshuo) SeekBar swipe up/down & volume scrubbing
         idProgress?.accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -1848,22 +2055,45 @@ class PlayerController(
             }
         }
 
-        // Speed button: tap = toggle/cycle, hold & slide L/R = permanent Speed, U/D = permanent Pitch, hold & release = Speed/Pitch dialog
+        fun pickPresetClosest(v: Float): Int {
+            var idx = 3
+            var best = Float.MAX_VALUE
+            for (i in unifiedRatePresets.indices) {
+                val diff = abs(unifiedRatePresets[i] - v)
+                if (diff < best) { best = diff; idx = i }
+            }
+            return idx
+        }
+
+        // Speed button: tap = toggle/cycle, hold & slide L/R = preset Speed, U/D = preset Pitch, hold & release = Speed/Pitch dialog
         speedToggleButton?.let { sBtn ->
-            val density = activity.resources.displayMetrics.density
+            val densityS = activity.resources.displayMetrics.density
             var sDownX = 0f
             var sDownY = 0f
+            var sAnchorX = 0f
+            var sAnchorY = 0f
+            var sLastX = 0f
+            var sLastY = 0f
             var sHold = false
             var sDragged = false
-            var sStartSpd = 1.0f
-            var sStartPtc = 1.0f
-            var sLastVibSpd = 1.0f
-            var sLastVibPtc = 1.0f
             var sHoldRun: Runnable? = null
 
-            fun applyPermRate() {
+            fun applyPermPresetRate() {
                 if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    runCatching { mediaPlayer?.playbackParams = PlaybackParams().setSpeed(playbackSpeed).setPitch(playbackPitch) }
+                    val ok = runCatching {
+                        mediaPlayer?.playbackParams = PlaybackParams()
+                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                            .setSpeed(playbackSpeed)
+                            .setPitch(playbackPitch)
+                    }.isSuccess
+                    if (!ok) {
+                        runCatching {
+                            mediaPlayer?.playbackParams = PlaybackParams()
+                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
+                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
+                        }
+                    }
                 } else {
                     dsp.applyRateToActiveTarget()
                 }
@@ -1874,38 +2104,51 @@ class PlayerController(
                 updateSpeedAndPitchButtonText()
             }
 
-            sBtn.setOnTouchListener { _, ev ->
+            sBtn.setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
                         sDownX = ev.rawX; sDownY = ev.rawY
+                        sLastX = sDownX; sLastY = sDownY
+                        sAnchorX = sDownX; sAnchorY = sDownY
                         sHold = false; sDragged = false
                         val hr = Runnable {
                             sHold = true
-                            sStartSpd = playbackSpeed
-                            sStartPtc = playbackPitch
-                            sLastVibSpd = sStartSpd
-                            sLastVibPtc = sStartPtc
+                            holdActive = true
+                            sAnchorX = sLastX; sAnchorY = sLastY
                             safeVibrate(25L)
                         }
                         sHoldRun = hr
-                        handler.postDelayed(hr, 260L)
+                        handler.postDelayed(hr, 280L)
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val dx = ev.rawX - sDownX; val dy = ev.rawY - sDownY
-                        if (sHold && sqrt(dx * dx + dy * dy) / density > 10f) {
-                            sDragged = true
-                            if (abs(dx) >= abs(dy)) {
-                                playbackSpeed = (sStartSpd + (dx / density) * 0.008f).coerceIn(0.25f, 3.0f)
-                                applyPermRate()
-                                if (abs(playbackSpeed - sLastVibSpd) >= 0.08f) {
-                                    sLastVibSpd = playbackSpeed; safeVibrate(25L)
+                        val cx = ev.rawX; val cy = ev.rawY
+                        sLastX = cx; sLastY = cy
+                        if (sHold) {
+                            val dx = cx - sAnchorX; val dy = cy - sAnchorY
+                            val step = 24f * densityS
+                            if (abs(dx) >= step && abs(dx) > abs(dy) * 1.35f) {
+                                sAnchorX = cx; sAnchorY = cy
+                                sDragged = true
+                                val idx = pickPresetClosest(playbackSpeed)
+                                val nextIdx = if (dx > 0) min(unifiedRatePresets.lastIndex, idx + 1) else max(0, idx - 1)
+                                val nextSpd = unifiedRatePresets[nextIdx]
+                                if (nextSpd != playbackSpeed) {
+                                    playbackSpeed = nextSpd
+                                    applyPermPresetRate()
+                                    safeVibrate(25L)
                                 }
-                            } else {
-                                playbackPitch = (sStartPtc + (-dy / density) * 0.005f).coerceIn(0.5f, 2.0f)
-                                applyPermRate()
-                                if (abs(playbackPitch - sLastVibPtc) >= 0.04f) {
-                                    sLastVibPtc = playbackPitch; safeVibrate(25L)
+                            } else if (abs(dy) >= step && abs(dy) > abs(dx) * 1.35f) {
+                                sAnchorX = cx; sAnchorY = cy
+                                sDragged = true
+                                val idx = pickPresetClosest(playbackPitch)
+                                val nextIdx = if (dy < 0) min(unifiedRatePresets.lastIndex, idx + 1) else max(0, idx - 1)
+                                val nextPtc = unifiedRatePresets[nextIdx]
+                                if (nextPtc != playbackPitch) {
+                                    playbackPitch = nextPtc
+                                    applyPermPresetRate()
+                                    safeVibrate(25L)
                                 }
                             }
                         }
@@ -1915,6 +2158,7 @@ class PlayerController(
                         sHoldRun?.let { handler.removeCallbacks(it) }
                         if (sHold) {
                             sHold = false
+                            holdActive = false
                             if (!sDragged && ev.actionMasked == MotionEvent.ACTION_UP) {
                                 onShowSpeedDialog?.invoke()
                             } else {
@@ -1944,28 +2188,33 @@ class PlayerController(
             true
         }
 
-        // Hold & drag Play/Pause button for real-time Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
+        // Hold & drag Play/Pause button for real-time preset Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
         playPauseButton?.let { btn ->
-            val density = activity.resources.displayMetrics.density
-            var bDownX = 0f
-            var bDownY = 0f
+            val densityB = activity.resources.displayMetrics.density
+            var bDownX = 0f; var bDownY = 0f
+            var bAnchorX = 0f; var bAnchorY = 0f
+            var bLastX = 0f; var bLastY = 0f
             var bHold = false
-            var bMoved = false
-            var bBaseSpd = 1.0f
-            var bBasePtc = 1.0f
-            var bStartSpd = 2.0f
-            var bStartPtc = 1.0f
-            var bLastVibSpd = 2.0f
-            var bLastVibPtc = 1.0f
+            var bBaseSpd = 1.0f; var bBasePtc = 1.0f
+            var bHoldSpd = 2.0f; var bHoldPtc = 1.0f
             var bHoldRun: Runnable? = null
 
-            fun applyImmediateRate() {
+            fun applyImmediatePresetRate(spd: Float, ptc: Float) {
+                playbackSpeed = spd; playbackPitch = ptc
                 if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    runCatching {
+                    val ok = runCatching {
                         mediaPlayer?.playbackParams = PlaybackParams()
                             .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
                             .setSpeed(playbackSpeed)
                             .setPitch(playbackPitch)
+                    }.isSuccess
+                    if (!ok) {
+                        runCatching {
+                            mediaPlayer?.playbackParams = PlaybackParams()
+                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
+                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
+                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
+                        }
                     }
                 } else {
                     dsp.applyRateToActiveTarget()
@@ -1978,62 +2227,53 @@ class PlayerController(
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
-                        bDownX = ev.rawX
-                        bDownY = ev.rawY
+                        bDownX = ev.rawX; bDownY = ev.rawY
+                        bLastX = bDownX; bLastY = bDownY
+                        bAnchorX = bDownX; bAnchorY = bDownY
                         bHold = false
-                        bMoved = false
                         val hr = Runnable {
                             bHold = true
                             holdActive = true
-                            bBaseSpd = playbackSpeed
-                            bBasePtc = playbackPitch
-                            bStartSpd = config.sp.getFloat("playing_hold_speed", 2.0f)
-                            bStartPtc = config.sp.getFloat("playing_hold_pitch", 1.0f)
-                            bLastVibSpd = bStartSpd
-                            bLastVibPtc = bStartPtc
-                            playbackSpeed = bStartSpd
-                            playbackPitch = bStartPtc
-                            applyImmediateRate()
+                            bAnchorX = bLastX; bAnchorY = bLastY
+                            bBaseSpd = playbackSpeed; bBasePtc = playbackPitch
+                            bHoldSpd = unifiedRatePresets[pickPresetClosest(config.sp.getFloat("playing_hold_speed", 2.0f))]
+                            bHoldPtc = unifiedRatePresets[pickPresetClosest(config.sp.getFloat("playing_hold_pitch", 1.0f))]
+                            applyImmediatePresetRate(bHoldSpd, bHoldPtc)
                             safeVibrate(25L)
                         }
                         bHoldRun = hr
-                        handler.postDelayed(hr, 240L)
+                        handler.postDelayed(hr, 280L)
                         false
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val dx = ev.rawX - bDownX
-                        val dy = ev.rawY - bDownY
-                        val distDp = sqrt(dx * dx + dy * dy) / density
-                        val ratePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
-                        fun pickPreset(base: Float, deltaSteps: Int): Float {
-                            var baseIdx = 0
-                            var best = Float.MAX_VALUE
-                            for (i in ratePresets.indices) {
-                                val diff = abs(ratePresets[i] - base)
-                                if (diff < best) { best = diff; baseIdx = i }
-                            }
-                            return ratePresets[(baseIdx + deltaSteps).coerceIn(0, ratePresets.lastIndex)]
-                        }
-                        if (!bHold && distDp > 26f) {
-                            bMoved = true
+                        val cx = ev.rawX; val cy = ev.rawY
+                        bLastX = cx; bLastY = cy
+                        val totalDist = sqrt((cx - bDownX) * (cx - bDownX) + (cy - bDownY) * (cy - bDownY)) / densityB
+                        if (!bHold && totalDist > 26f) {
                             bHoldRun?.let { handler.removeCallbacks(it) }
                         } else if (bHold) {
-                            if (abs(dx) >= abs(dy)) {
-                                val steps = ((dx / density) / 26f).toInt()
-                                val targetSpd = pickPreset(bStartSpd, steps)
-                                if (targetSpd != playbackSpeed) {
-                                    playbackSpeed = targetSpd
-                                    config.sp.edit().putFloat("playing_hold_speed", playbackSpeed).apply()
-                                    applyImmediateRate()
+                            val dx = cx - bAnchorX; val dy = cy - bAnchorY
+                            val step = 24f * densityB
+                            if (abs(dx) >= step && abs(dx) > abs(dy) * 1.35f) {
+                                bAnchorX = cx; bAnchorY = cy
+                                val curIdx = pickPresetClosest(bHoldSpd)
+                                val nextIdx = if (dx > 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
+                                val targetSpd = unifiedRatePresets[nextIdx]
+                                if (targetSpd != bHoldSpd) {
+                                    bHoldSpd = targetSpd
+                                    config.sp.edit().putFloat("playing_hold_speed", bHoldSpd).apply()
+                                    applyImmediatePresetRate(bHoldSpd, bHoldPtc)
                                     safeVibrate(25L)
                                 }
-                            } else {
-                                val steps = ((-dy / density) / 26f).toInt()
-                                val targetPtc = pickPreset(bStartPtc, steps)
-                                if (targetPtc != playbackPitch) {
-                                    playbackPitch = targetPtc
-                                    config.sp.edit().putFloat("playing_hold_pitch", playbackPitch).apply()
-                                    applyImmediateRate()
+                            } else if (abs(dy) >= step && abs(dy) > abs(dx) * 1.35f) {
+                                bAnchorX = cx; bAnchorY = cy
+                                val curIdx = pickPresetClosest(bHoldPtc)
+                                val nextIdx = if (dy < 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
+                                val targetPtc = unifiedRatePresets[nextIdx]
+                                if (targetPtc != bHoldPtc) {
+                                    bHoldPtc = targetPtc
+                                    config.sp.edit().putFloat("playing_hold_pitch", bHoldPtc).apply()
+                                    applyImmediatePresetRate(bHoldSpd, bHoldPtc)
                                     safeVibrate(25L)
                                 }
                             }
@@ -2046,9 +2286,7 @@ class PlayerController(
                         if (bHold) {
                             bHold = false
                             holdActive = false
-                            playbackSpeed = bBaseSpd
-                            playbackPitch = bBasePtc
-                            applyImmediateRate()
+                            applyImmediatePresetRate(bBaseSpd, bBasePtc)
                             safeVibrate(25L)
                             return@setOnTouchListener true
                         }
@@ -2066,59 +2304,88 @@ class PlayerController(
         if (!config.isGestureControlsEnabled()) return false
         if (holdActive) {
             traceHadMultiTouch = true
+            tracePoints.clear()
             return false
         }
         val density = activity.resources.displayMetrics.density
-        val minLegPx = 32f * density
+        val minLegPx = 20f * density
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                traceStartX = ev.rawX
-                traceStartY = ev.rawY
-                traceMaxLeg1X = 0f
-                traceMaxLeg1Y = 0f
+                tracePoints.clear()
+                tracePoints.add(ev.rawX to ev.rawY)
                 traceHadMultiTouch = false
                 traceLastTimeMs = System.currentTimeMillis()
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 traceHadMultiTouch = true
+                tracePoints.clear()
             }
             MotionEvent.ACTION_MOVE -> {
                 if (ev.pointerCount > 1) {
                     traceHadMultiTouch = true
+                    tracePoints.clear()
                     return false
                 }
-                val dx = ev.rawX - traceStartX
-                val dy = ev.rawY - traceStartY
-                if (abs(dx) > abs(traceMaxLeg1X)) traceMaxLeg1X = dx
-                if (abs(dy) > abs(traceMaxLeg1Y)) traceMaxLeg1Y = dy
+                val last = tracePoints.lastOrNull()
+                if (last == null || abs(ev.rawX - last.first) + abs(ev.rawY - last.second) >= 3f) {
+                    tracePoints.add(ev.rawX to ev.rawY)
+                }
             }
             MotionEvent.ACTION_UP -> {
                 if (traceHadMultiTouch) {
                     traceHadMultiTouch = false
+                    tracePoints.clear()
                     return false
                 }
+                tracePoints.add(ev.rawX to ev.rawY)
+                val pts = tracePoints.toList()
+                tracePoints.clear()
                 val dt = System.currentTimeMillis() - traceLastTimeMs
-                if (dt > 1200L) return false
-                val endDx = ev.rawX - traceStartX
-                val endDy = ev.rawY - traceStartY
-                val key: String? = when {
-                    traceMaxLeg1Y < -minLegPx && endDy > traceMaxLeg1Y + minLegPx -> "swipe_up_down"
-                    traceMaxLeg1Y > minLegPx && endDy < traceMaxLeg1Y - minLegPx -> "swipe_down_up"
-                    traceMaxLeg1X > minLegPx && endDx < traceMaxLeg1X - minLegPx -> "swipe_right_left"
-                    traceMaxLeg1X < -minLegPx && endDx > traceMaxLeg1X + minLegPx -> "swipe_left_right"
-                    traceMaxLeg1Y > minLegPx && endDx > minLegPx -> "swipe_down_right"
-                    traceMaxLeg1Y > minLegPx && endDx < -minLegPx -> "swipe_down_left"
-                    traceMaxLeg1Y < -minLegPx && endDx > minLegPx -> "swipe_up_right"
-                    traceMaxLeg1Y < -minLegPx && endDx < -minLegPx -> "swipe_up_left"
-                    traceMaxLeg1X > minLegPx && endDy > minLegPx -> "swipe_right_down"
-                    traceMaxLeg1X < -minLegPx && endDy > minLegPx -> "swipe_left_down"
-                    traceMaxLeg1X > minLegPx && endDy < -minLegPx -> "swipe_right_up"
-                    traceMaxLeg1X < -minLegPx && endDy < -minLegPx -> "swipe_left_up"
-                    else -> null
+                if (dt > 1300L || pts.size < 2) return false
+                val legs = mutableListOf<Pair<String, Float>>()
+                var curDir: String? = null
+                var legDist = 0f
+                for (i in 1 until pts.size) {
+                    val dx = pts[i].first - pts[i - 1].first
+                    val dy = pts[i].second - pts[i - 1].second
+                    val dist = sqrt(dx * dx + dy * dy)
+                    if (dist >= 4f) {
+                        val dir = when {
+                            abs(dy) >= abs(dx) * 1.05f -> if (dy > 0) "down" else "up"
+                            abs(dx) >= abs(dy) * 1.05f -> if (dx > 0) "right" else "left"
+                            else -> null
+                        }
+                        if (dir != null) {
+                            if (curDir == null) { curDir = dir; legDist = dist }
+                            else if (curDir == dir) { legDist += dist }
+                            else {
+                                if (legDist >= minLegPx) legs.add(curDir to legDist)
+                                curDir = dir; legDist = dist
+                            }
+                        }
+                    }
                 }
-                if (key != null && config.getGestureAction(key) != "none") {
-                    onExecuteGestureAction?.invoke(key)
-                    return true
+                if (curDir != null && legDist >= minLegPx) legs.add(curDir to legDist)
+                if (legs.size >= 2) {
+                    val key = when ("${legs[legs.size - 2].first}_${legs[legs.size - 1].first}") {
+                        "up_down" -> "swipe_up_down"
+                        "down_up" -> "swipe_down_up"
+                        "left_right" -> "swipe_left_right"
+                        "right_left" -> "swipe_right_left"
+                        "down_right" -> "swipe_down_right"
+                        "down_left" -> "swipe_down_left"
+                        "up_right" -> "swipe_up_right"
+                        "up_left" -> "swipe_up_left"
+                        "right_down" -> "swipe_right_down"
+                        "left_down" -> "swipe_left_down"
+                        "right_up" -> "swipe_right_up"
+                        "left_up" -> "swipe_left_up"
+                        else -> null
+                    }
+                    if (key != null && config.getGestureAction(key) != "none") {
+                        onExecuteGestureAction?.invoke(key)
+                        return true
+                    }
                 }
             }
         }

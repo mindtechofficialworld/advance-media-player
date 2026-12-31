@@ -7,7 +7,10 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -71,7 +74,12 @@ data class AiChatMessage(
     val role: String, // "user" | "assistant"
     var text: String,
     val providerInfo: String = "",
-    val attachments: List<String> = emptyList()
+    val attachments: List<String> = emptyList(),
+    val canRetry: Boolean = false,
+    val retryPrompt: String = "",
+    val retryFiles: List<File> = emptyList(),
+    val retryBitmap: Bitmap? = null,
+    val isPlaceholder: Boolean = false
 )
 
 data class PendingMediaChoice(
@@ -180,8 +188,23 @@ class AiAssistantManager(
     private var sendBtn: Button? = null
     private var stopBtn: Button? = null
     private var isBusy = false
+    @Volatile
+    private var activeGenToken = 0L
+    @Volatile
+    private var activeConn: HttpURLConnection? = null
+    private var activeWaitIdx = -1
+    private var activeRetryPrompt = ""
+    private var activeRetryFiles: List<File> = emptyList()
+    private var activeRetryBitmap: Bitmap? = null
+    private var activeRetryMode = "home"
+    private var activeRetryFilePath: String? = null
+    private var activeRetryPosMs = 0L
+    private var activeRetryIsVideo = false
+    private var activeRetryOnlineTitle = ""
+    private var activeRetryOnlineUrl = ""
+    private var activeRetryOnlineSite = ""
 
-    // Live Mode State
+    // Live Mode & Dictation State
     @Volatile
     var isLiveModeActive = false
         private set
@@ -195,6 +218,8 @@ class AiAssistantManager(
     private var liveStatusTv: TextView? = null
     private var liveSpeechRecognizer: SpeechRecognizer? = null
     private var oneShotRecognizer: SpeechRecognizer? = null
+    private var dictationRecognizer: SpeechRecognizer? = null
+    private var dictationListening = false
     private var bargeThread: Thread? = null
 
     // TTS
@@ -725,7 +750,9 @@ class AiAssistantManager(
         systemPrompt: String,
         history: List<AiChatMessage>,
         attachFiles: List<File> = emptyList(),
-        extraBitmap: Bitmap? = null
+        extraBitmap: Bitmap? = null,
+        reqToken: Long = activeGenToken,
+        onUploadComplete: (() -> Unit)? = null
     ): Triple<Boolean, String, String> {
         val enabled = providers.filter { getActiveApiKey(it.id).isNotEmpty() }
         if (enabled.isEmpty()) {
@@ -766,29 +793,42 @@ class AiAssistantManager(
 
         val errors = mutableListOf<String>()
         for ((prov, model) in attempts) {
+            if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             val key = getActiveApiKey(prov.id)
             val res = if (prov.kind == "gemini") {
-                callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap)
+                callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap, reqToken, onUploadComplete)
             } else {
-                callOpenAiCompat(prov, model, key, prompt, systemPrompt, history)
+                callOpenAiCompat(prov, model, key, prompt, systemPrompt, history, reqToken)
             }
+            if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             if (res.first) return Triple(true, res.second, "${prov.name} ($model)")
             errors.add("${prov.name} ($model): ${res.second}")
         }
         return Triple(false, "All configured AI providers failed:\n${errors.take(3).joinToString("\n")}", "")
     }
 
-    private fun uploadMediaToGeminiFast(apiKey: String, file: File, mime: String): String? {
+    private fun uploadMediaToGeminiFast(
+        apiKey: String,
+        file: File,
+        mime: String,
+        reqToken: Long,
+        onUploadFinished: (() -> Unit)? = null
+    ): String? {
+        if (reqToken != activeGenToken) return null
         val now = System.currentTimeMillis()
         uploadedFileCache[file.absolutePath]?.let { (uri, ts) ->
-            if (now - ts < 3600_000L) return uri
+            if (now - ts < 3600_000L) {
+                onUploadFinished?.invoke()
+                return uri
+            }
         }
         return runCatching {
             val totalBytes = file.length().coerceAtLeast(1L)
-            val progVerb = if (currentAiMode == "home") "Uploading" else "Processing"
             handler.post {
-                uploadProgressTv?.text = "$progVerb 0%"
-                uploadProgressTv?.visibility = View.VISIBLE
+                if (reqToken == activeGenToken) {
+                    uploadProgressTv?.text = "Uploading 0%"
+                    uploadProgressTv?.visibility = View.VISIBLE
+                }
             }
             val initUrl = URL("https://generativelanguage.googleapis.com/upload/v1beta/files?key=$apiKey")
             val initConn = (initUrl.openConnection() as HttpURLConnection).apply {
@@ -802,9 +842,10 @@ class AiAssistantManager(
                 setRequestProperty("X-Goog-Upload-Header-Content-Type", mime)
                 setRequestProperty("Content-Type", "application/json")
             }
+            activeConn = initConn
             val meta = JSONObject().put("file", JSONObject().put("display_name", "media")).toString()
             initConn.outputStream.use { it.write(meta.toByteArray()) }
-            if (initConn.responseCode !in 200..299) return null
+            if (reqToken != activeGenToken || initConn.responseCode !in 200..299) return null
             val uploadUrl = initConn.getHeaderField("X-Goog-Upload-URL") ?: return null
 
             val upConn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
@@ -817,42 +858,61 @@ class AiAssistantManager(
                 setRequestProperty("X-Goog-Upload-Offset", "0")
                 setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
             }
-            val buf = ByteArray(262_144) // 256 KB buffer for fast upload
+            activeConn = upConn
+            val buf = ByteArray(524_288) // 512 KB buffer for fastest streaming upload
             var sent = 0L
             var lastPct = -1
-            file.inputStream().use { ins ->
-                upConn.outputStream.use { outs ->
+            var lastPostAt = 0L
+            java.io.BufferedInputStream(file.inputStream(), 524_288).use { ins ->
+                java.io.BufferedOutputStream(upConn.outputStream, 524_288).use { outs ->
                     while (true) {
+                        if (reqToken != activeGenToken) return null
                         val n = ins.read(buf)
                         if (n <= 0) break
                         outs.write(buf, 0, n)
                         sent += n
                         val pct = ((sent * 100L) / totalBytes).toInt().coerceIn(0, 100)
-                        if (pct != lastPct && (pct - lastPct >= 3 || pct == 100)) {
+                        val nowMs = System.currentTimeMillis()
+                        if (pct != lastPct && (pct - lastPct >= 2 || nowMs - lastPostAt >= 120L || pct == 100)) {
                             lastPct = pct
-                            handler.post { uploadProgressTv?.text = "$progVerb $pct%" }
+                            lastPostAt = nowMs
+                            handler.post {
+                                if (reqToken == activeGenToken) {
+                                    uploadProgressTv?.text = "Uploading $pct%"
+                                }
+                            }
                         }
                     }
                     outs.flush()
                 }
             }
+            if (reqToken != activeGenToken) return null
             val code = upConn.responseCode
             val resp = (if (code in 200..299) upConn.inputStream else upConn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) return null
+            if (code !in 200..299 || reqToken != activeGenToken) return null
+            handler.post {
+                if (reqToken == activeGenToken) {
+                    uploadProgressTv?.text = ""
+                    uploadProgressTv?.visibility = View.GONE
+                }
+            }
+            onUploadFinished?.invoke()
             val fileObj = JSONObject(resp).optJSONObject("file") ?: return null
             val fileUri = fileObj.optString("uri")
             val fileName = fileObj.optString("name")
             var state = fileObj.optString("state", "ACTIVE")
             var tries = 0
-            while (state == "PROCESSING" && tries < 25) {
-                Thread.sleep(700L)
+            while (state == "PROCESSING" && tries < 100 && reqToken == activeGenToken) {
+                Thread.sleep(300L)
                 tries++
                 val chk = URL("https://generativelanguage.googleapis.com/v1beta/$fileName?key=$apiKey").openConnection() as HttpURLConnection
+                activeConn = chk
                 chk.connectTimeout = 10_000
                 chk.readTimeout = 10_000
                 val chkText = chk.inputStream.bufferedReader().use { it.readText() }
                 state = JSONObject(chkText).optString("state", "ACTIVE")
             }
+            if (reqToken != activeGenToken) return null
             if (fileUri.isNotEmpty()) {
                 uploadedFileCache[file.absolutePath] = fileUri to System.currentTimeMillis()
                 fileUri
@@ -868,20 +928,14 @@ class AiAssistantManager(
         systemPrompt: String,
         history: List<AiChatMessage>,
         attachFiles: List<File>,
-        extraBitmap: Bitmap?
+        extraBitmap: Bitmap?,
+        reqToken: Long,
+        onUploadComplete: (() -> Unit)?
     ): Pair<Boolean, String> {
         return runCatching {
-            val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 20_000
-                readTimeout = 120_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-            }
-
             val contents = JSONArray()
             for (m in history.takeLast(8)) {
+                if (m.isPlaceholder || m.text.isBlank()) continue
                 contents.put(JSONObject().apply {
                     put("role", if (m.role == "assistant") "model" else "user")
                     put("parts", JSONArray().put(JSONObject().put("text", m.text)))
@@ -895,20 +949,50 @@ class AiAssistantManager(
                 val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
                 userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", b64)))
             }
-            for (f in attachFiles) {
+            var uploadSignalSent = false
+            for ((idx, f) in attachFiles.withIndex()) {
+                if (reqToken != activeGenToken) return false to "Stopped"
                 if (!f.exists()) continue
                 val mime = guessMime(f.name)
                 if (f.length() <= 1_500_000L) {
                     val b64 = Base64.encodeToString(f.readBytes(), Base64.NO_WRAP)
                     userParts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", mime).put("data", b64)))
                 } else {
-                    val fileUri = uploadMediaToGeminiFast(apiKey, f, mime)
+                    val isLastLarge = idx == attachFiles.indexOfLast { it.exists() && it.length() > 1_500_000L }
+                    val fileUri = uploadMediaToGeminiFast(apiKey, f, mime, reqToken) {
+                        if (isLastLarge && !uploadSignalSent) {
+                            uploadSignalSent = true
+                            onUploadComplete?.invoke()
+                        }
+                    }
+                    if (reqToken != activeGenToken) return false to "Stopped"
                     if (fileUri != null) {
                         userParts.put(JSONObject().put("file_data", JSONObject().put("mime_type", mime).put("file_uri", fileUri)))
                     }
                 }
             }
-            handler.post { uploadProgressTv?.visibility = View.GONE }
+            if (reqToken != activeGenToken) return false to "Stopped"
+            handler.post {
+                if (reqToken == activeGenToken) {
+                    uploadProgressTv?.text = ""
+                    uploadProgressTv?.visibility = View.GONE
+                }
+            }
+            if (attachFiles.isNotEmpty() && !uploadSignalSent) {
+                uploadSignalSent = true
+                onUploadComplete?.invoke()
+            }
+
+            val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            activeConn = conn
+
             val isGemma = model.contains("gemma", ignoreCase = true)
             userParts.put(JSONObject().put("text", if (isGemma) "$systemPrompt\n\n$prompt" else prompt))
             contents.put(JSONObject().put("role", "user").put("parts", userParts))
@@ -920,9 +1004,11 @@ class AiAssistantManager(
                 put("contents", contents)
             }
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (reqToken != activeGenToken) return false to "Stopped"
             val code = conn.responseCode
             val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (reqToken != activeGenToken) return false to "Stopped"
             if (code !in 200..299) {
                 providerCooldownUntil[prov.id] = System.currentTimeMillis() + if (code == 401 || code == 403) 600_000L else 90_000L
                 return false to "HTTP $code"
@@ -951,9 +1037,11 @@ class AiAssistantManager(
         apiKey: String,
         prompt: String,
         systemPrompt: String,
-        history: List<AiChatMessage>
+        history: List<AiChatMessage>,
+        reqToken: Long
     ): Pair<Boolean, String> {
         return runCatching {
+            if (reqToken != activeGenToken) return false to "Stopped"
             val url = URL("${prov.baseUrl}/chat/completions")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -964,18 +1052,22 @@ class AiAssistantManager(
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 if (prov.id == "openrouter") setRequestProperty("X-Title", "AI Assistant")
             }
+            activeConn = conn
             val msgs = JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", systemPrompt))
                 for (m in history.takeLast(8)) {
+                    if (m.isPlaceholder || m.text.isBlank()) continue
                     put(JSONObject().put("role", m.role).put("content", m.text))
                 }
                 put(JSONObject().put("role", "user").put("content", prompt))
             }
             val body = JSONObject().put("model", model).put("messages", msgs)
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            if (reqToken != activeGenToken) return false to "Stopped"
             val code = conn.responseCode
             val respText = (if (code in 200..299) conn.inputStream else conn.errorStream)
                 ?.bufferedReader()?.use { it.readText() } ?: ""
+            if (reqToken != activeGenToken) return false to "Stopped"
             if (code !in 200..299) {
                 providerCooldownUntil[prov.id] = System.currentTimeMillis() + 90_000L
                 return false to "HTTP $code"
@@ -1424,6 +1516,17 @@ class AiAssistantManager(
         root.addView(scroll)
 
         val density = activity.resources.displayMetrics.density
+        val tvDisc = TextView(activity).apply {
+            text = "AI can make mistakes. So double check it."
+            setTextColor(Color.GRAY)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(8, 4, 8, 4)
+            visibility = if (chatMessages.any { it.role == "assistant" && !it.isPlaceholder }) View.VISIBLE else View.GONE
+        }
+        disclaimerTv = tvDisc
+        root.addView(tvDisc)
+
         val tvUpProg = TextView(activity).apply {
             text = ""
             setTextColor(Color.parseColor("#80CBC4"))
@@ -1442,109 +1545,107 @@ class AiAssistantManager(
         attachPreviewRow = previewRow
         root.addView(previewRow)
 
-        val padH = (5 * density).toInt()
-        val padV = (7 * density).toInt()
+        val padH = (2 * density).toInt()
+        val padV = (4 * density).toInt()
         val btnMargin = (2 * density).toInt()
+        val sideBtnW = (44 * density).toInt()
+        val barBtnH = (44 * density).toInt()
         val botBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, (4 * density).toInt(), 0, 0)
         }
         val btnLeftAction = Button(activity).apply {
-            text = if (mode == "home") "Add Attachment" else "Model"
+            text = if (mode == "home") "Attach" else "Model"
+            contentDescription = if (mode == "home") "Add Attachment" else "Model"
             isAllCaps = false
-            textSize = 9.5f
+            textSize = 8.5f
             maxLines = 2
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * density).toInt()
-            minimumHeight = (38 * density).toInt()
+            minHeight = barBtnH
+            minimumHeight = barBtnH
             setPadding(padH, padV, padH, padV)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(sideBtnW, barBtnH).apply {
                 setMargins(0, 0, btnMargin, 0)
             }
         }
         val etInput = EditText(activity).apply {
             hint = "Ask me anything"
-            textSize = 13f
+            textSize = 14f
             maxLines = 3
-            minWidth = (72 * density).toInt()
+            minHeight = barBtnH
             setTextColor(Color.WHITE)
             setHintTextColor(Color.LTGRAY)
-            setPadding((6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt(), (6 * density).toInt())
+            setPadding((8 * density).toInt(), (6 * density).toInt(), (8 * density).toInt(), (6 * density).toInt())
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         inputEt = etInput
         val btnMic = Button(activity).apply {
-            text = "Voice Dictation"
+            text = "Mic"
+            contentDescription = "Voice Dictation"
             isAllCaps = false
-            textSize = 9.5f
+            textSize = 8.5f
             maxLines = 2
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * density).toInt()
-            minimumHeight = (38 * density).toInt()
+            minHeight = barBtnH
+            minimumHeight = barBtnH
             setPadding(padH, padV, padH, padV)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(sideBtnW, barBtnH).apply {
                 setMargins(btnMargin, 0, 0, 0)
             }
         }
         val btnSend = Button(activity).apply {
             text = "Send"
+            contentDescription = "Send"
             isAllCaps = false
-            textSize = 9.5f
+            textSize = 8.5f
+            maxLines = 1
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * density).toInt()
-            minimumHeight = (38 * density).toInt()
+            minHeight = barBtnH
+            minimumHeight = barBtnH
             setPadding(padH, padV, padH, padV)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            visibility = if (pendingAttachments.isNotEmpty() && !isBusy) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(sideBtnW, barBtnH).apply {
                 setMargins(btnMargin, 0, 0, 0)
             }
         }
         sendBtn = btnSend
         val btnStop = Button(activity).apply {
             text = "Stop"
+            contentDescription = "Stop Generating"
             isAllCaps = false
-            textSize = 9.5f
+            textSize = 8.5f
+            maxLines = 1
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * density).toInt()
-            minimumHeight = (38 * density).toInt()
+            minHeight = barBtnH
+            minimumHeight = barBtnH
             setPadding(padH, padV, padH, padV)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(sideBtnW, barBtnH).apply {
                 setMargins(btnMargin, 0, 0, 0)
             }
         }
         stopBtn = btnStop
         val btnLive = Button(activity).apply {
-            text = "Live Mode"
+            text = "Live"
+            contentDescription = "Live Mode"
             isAllCaps = false
-            textSize = 9.5f
-            maxLines = 2
+            textSize = 8.5f
+            maxLines = 1
             minWidth = 0
             minimumWidth = 0
-            minHeight = (38 * density).toInt()
-            minimumHeight = (38 * density).toInt()
+            minHeight = barBtnH
+            minimumHeight = barBtnH
             setPadding(padH, padV, padH, padV)
             visibility = if (mode == "home") View.VISIBLE else View.GONE
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(sideBtnW, barBtnH).apply {
                 setMargins(btnMargin, 0, 0, 0)
             }
         }
-
-        val tvDisc = TextView(activity).apply {
-            text = "AI can make mistakes. So double check it."
-            setTextColor(Color.GRAY)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setPadding(8, 4, 8, 4)
-            visibility = if (chatMessages.isNotEmpty()) View.VISIBLE else View.GONE
-        }
-        disclaimerTv = tvDisc
-        root.addView(tvDisc)
 
         botBar.addView(btnLeftAction)
         botBar.addView(etInput)
@@ -1572,6 +1673,7 @@ class AiAssistantManager(
         })
 
         fun handleAiBack() {
+            cancelActiveGeneration(false)
             if (mode == "home" && chatMessages.isNotEmpty()) {
                 chatMessages.clear()
                 pendingAttachments.clear()
@@ -1582,6 +1684,12 @@ class AiAssistantManager(
             }
         }
         btnBack.setOnClickListener { handleAiBack() }
+        dlg.setOnDismissListener {
+            cancelActiveGeneration(false)
+            runCatching { dictationRecognizer?.destroy() }
+            dictationRecognizer = null
+            dictationListening = false
+        }
         dlg.setOnKeyListener { _, keyCode, event ->
             if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
                 handleAiBack()
@@ -1594,6 +1702,7 @@ class AiAssistantManager(
                 .setMessage("Do you want to really start new chat?")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Switch to new chat") { _, _ ->
+                    cancelActiveGeneration(false)
                     chatMessages.clear()
                     pendingAttachments.clear()
                     refreshAttachmentPreview()
@@ -1622,9 +1731,20 @@ class AiAssistantManager(
         btnLeftAction.setOnClickListener {
             if (mode == "home") openAudioVideoAttachmentPicker() else openModelSelectorDialog()
         }
-        btnMic.setOnClickListener { startVoiceDictation { etInput.append(if (etInput.text.isEmpty()) it else " $it") } }
+        btnMic.setOnClickListener {
+            startVoiceDictation(
+                onStateChanged = { listening ->
+                    btnMic.text = if (listening) "Listening" else "Mic"
+                    btnMic.contentDescription = if (listening) "Stop Voice Dictation" else "Voice Dictation"
+                }
+            ) { spoken ->
+                val curTxt = etInput.text?.toString() ?: ""
+                etInput.append(if (curTxt.isBlank()) spoken else " $spoken")
+                etInput.setSelection(etInput.text?.length ?: 0)
+            }
+        }
         btnSend.setOnClickListener { sendCurrentMessage(mode, filePath, posMs, isVideo, onlineTitle, onlineUrl, onlineSite) }
-        btnStop.setOnClickListener { isBusy = false; btnStop.visibility = View.GONE; btnSend.visibility = View.VISIBLE }
+        btnStop.setOnClickListener { cancelActiveGeneration(true) }
         btnLive.setOnClickListener { startLiveMode(true) }
 
         renderChat()
@@ -1638,11 +1758,45 @@ class AiAssistantManager(
         }
     }
 
+    private fun cancelActiveGeneration(markStopped: Boolean) {
+        activeGenToken++
+        val connToClose = activeConn
+        activeConn = null
+        if (connToClose != null) {
+            executor.execute { runCatching { connToClose.disconnect() } }
+        }
+        isBusy = false
+        uploadProgressTv?.text = ""
+        uploadProgressTv?.visibility = View.GONE
+        stopBtn?.visibility = View.GONE
+        val hasMore = !(inputEt?.text.isNullOrBlank()) || pendingAttachments.isNotEmpty()
+        sendBtn?.visibility = if (hasMore) View.VISIBLE else View.GONE
+        val idx = activeWaitIdx
+        activeWaitIdx = -1
+        if (markStopped && idx in chatMessages.indices) {
+            val cur = chatMessages[idx]
+            if (cur.role == "assistant" && cur.isPlaceholder) {
+                chatMessages[idx] = AiChatMessage(
+                    role = "assistant",
+                    text = "Response generation stopped.",
+                    providerInfo = "Stopped",
+                    canRetry = activeRetryPrompt.isNotEmpty() || activeRetryFiles.isNotEmpty() || activeRetryBitmap != null,
+                    retryPrompt = activeRetryPrompt,
+                    retryFiles = activeRetryFiles,
+                    retryBitmap = activeRetryBitmap,
+                    isPlaceholder = false
+                )
+                renderChat()
+            }
+        }
+    }
+
     private fun renderChat() {
         val box = chatContainer ?: return
         box.removeAllViews()
         val hasMsgs = chatMessages.isNotEmpty()
-        disclaimerTv?.visibility = if (hasMsgs) View.VISIBLE else View.GONE
+        val hasRealAssistantReply = chatMessages.any { it.role == "assistant" && !it.isPlaceholder }
+        disclaimerTv?.visibility = if (hasRealAssistantReply) View.VISIBLE else View.GONE
         newChatBtn?.visibility = if (currentAiMode == "home" && hasMsgs) View.VISIBLE else View.GONE
         titleTopTv?.visibility = if (currentAiMode == "home" && hasMsgs) View.GONE else View.VISIBLE
         quickPromptRow?.visibility = if (hasMsgs) View.GONE else View.VISIBLE
@@ -1680,6 +1834,7 @@ class AiAssistantManager(
             return
         }
         for ((idx, msg) in chatMessages.withIndex()) {
+            if (msg.isPlaceholder && msg.providerInfo.isEmpty() && msg.text.isEmpty()) continue
             val isUser = msg.role == "user"
             val card = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1788,58 +1943,189 @@ class AiAssistantManager(
                     if (tail.isNotEmpty()) {
                         addParagraphViews(tail)
                     }
-
-                    val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 2) }
-                    row1.addView(Button(activity).apply {
-                        text = "Copy Message"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener {
-                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
-                        }
-                    })
-                    row1.addView(Button(activity).apply {
-                        text = "Good Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener { text = "Good ✓" }
-                    })
-                    row1.addView(Button(activity).apply {
-                        text = "Bad Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener { text = "Bad ✓" }
-                    })
-                    val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 2, 0, 4) }
-                    row2.addView(Button(activity).apply {
-                        text = "Share Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener {
-                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_TEXT, msg.text)
+                }
+                if (!msg.isPlaceholder) {
+                    if (msg.canRetry || msg.providerInfo.startsWith("Error") || msg.providerInfo == "Stopped") {
+                        card.addView(Button(activity).apply {
+                            text = "Try Again"
+                            textSize = 11.5f
+                            isAllCaps = false
+                            setOnClickListener {
+                                val rPrompt = msg.retryPrompt
+                                val rFiles = msg.retryFiles
+                                val rBmp = msg.retryBitmap
+                                if (idx in chatMessages.indices) {
+                                    chatMessages.removeAt(idx)
+                                }
+                                if (rPrompt.isNotEmpty() || rFiles.isNotEmpty() || rBmp != null) {
+                                    runGenerationTask(rPrompt, rFiles, rBmp)
+                                } else {
+                                    renderChat()
+                                }
                             }
-                            activity.startActivity(Intent.createChooser(sendIntent, "Share Response"))
-                        }
-                    })
-                    row2.addView(Button(activity).apply {
-                        text = "Play"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                        setOnClickListener {
-                            if (text == "Pause") {
-                                stopSpeaking()
-                                text = "Play"
-                            } else {
-                                text = "Pause"
-                                speak(msg.text, "msg") { handler.post { text = "Play" } }
+                        })
+                    }
+                    if (msg.text.isNotEmpty() && !msg.canRetry && msg.providerInfo != "Stopped" && !msg.providerInfo.startsWith("Error")) {
+                        val row1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 6, 0, 2) }
+                        row1.addView(Button(activity).apply {
+                            text = "Copy Message"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener {
+                                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("ai_reply", msg.text))
                             }
-                        }
-                    })
-                    card.addView(row1)
-                    card.addView(row2)
+                        })
+                        row1.addView(Button(activity).apply {
+                            text = "Good Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener { text = "Good ✓" }
+                        })
+                        row1.addView(Button(activity).apply {
+                            text = "Bad Response"; textSize = 10.5f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener { text = "Bad ✓" }
+                        })
+                        val row2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 2, 0, 4) }
+                        row2.addView(Button(activity).apply {
+                            text = "Share Response"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener {
+                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, msg.text)
+                                }
+                                activity.startActivity(Intent.createChooser(sendIntent, "Share Response"))
+                            }
+                        })
+                        row2.addView(Button(activity).apply {
+                            text = "Play"; textSize = 11f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            setOnClickListener {
+                                if (text == "Pause") {
+                                    stopSpeaking()
+                                    text = "Play"
+                                } else {
+                                    text = "Pause"
+                                    speak(msg.text, "msg") { handler.post { text = "Play" } }
+                                }
+                            }
+                        })
+                        card.addView(row1)
+                        card.addView(row2)
+                    }
                 }
             }
             box.addView(card)
         }
         chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun runGenerationTask(
+        fullPrompt: String,
+        filesCopy: List<File>,
+        frameBmp: Bitmap?
+    ) {
+        if (isBusy) cancelActiveGeneration(false)
+        val enabledProvs = providers.filter { getActiveApiKey(it.id).isNotEmpty() }
+        val activeSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
+        val firstActiveProvObj = if (filesCopy.isNotEmpty()) {
+            enabledProvs.firstOrNull { it.id == "gemini" } ?: enabledProvs.firstOrNull()
+        } else {
+            enabledProvs.firstOrNull()
+        }
+        val activeModelLbl = if (activeSel != "AUTO" && activeSel.contains("|")) {
+            activeSel.substringAfter("|")
+        } else {
+            firstActiveProvObj?.let { sp.getString("pref_${it.id}", null) ?: getAvailableModelsForProvider(it).firstOrNull() } ?: "Auto"
+        }
+        val activeProvName = if (filesCopy.isNotEmpty() && enabledProvs.any { it.id == "gemini" }) {
+            providers.firstOrNull { it.id == "gemini" }?.name ?: firstActiveProvObj?.name ?: "AI"
+        } else if (activeSel != "AUTO" && activeSel.contains("|")) {
+            providers.firstOrNull { it.id == activeSel.substringBefore("|") }?.name ?: firstActiveProvObj?.name ?: "AI"
+        } else {
+            firstActiveProvObj?.name ?: "AI"
+        }
+        val hasGeminiKey = enabledProvs.any { it.id == "gemini" }
+        val willUploadLarge = hasGeminiKey && filesCopy.any { it.exists() && it.length() > 1_500_000L }
+
+        isBusy = true
+        sendBtn?.visibility = View.GONE
+        stopBtn?.visibility = View.VISIBLE
+
+        val reqToken = ++activeGenToken
+        val waitIdx = chatMessages.size
+        activeWaitIdx = waitIdx
+        activeRetryPrompt = fullPrompt
+        activeRetryFiles = filesCopy
+        activeRetryBitmap = frameBmp
+
+        chatMessages.add(
+            AiChatMessage(
+                role = "assistant",
+                text = "",
+                providerInfo = if (willUploadLarge) "" else "Processing $activeProvName ($activeModelLbl)...",
+                isPlaceholder = true
+            )
+        )
+        if (willUploadLarge) {
+            uploadProgressTv?.text = "Uploading 0%"
+            uploadProgressTv?.visibility = View.VISIBLE
+        }
+        renderChat()
+
+        val sysPrompt = buildSystemPrompt()
+        val historySnapshot = chatMessages.dropLast(2).filter { !it.isPlaceholder && it.text.isNotBlank() }
+        val startedAtMs = System.currentTimeMillis()
+        var uploadNotified = false
+
+        executor.execute {
+            val (ok, rawReply, provInfo) = callLlmSync(fullPrompt, sysPrompt, historySnapshot, filesCopy, frameBmp, reqToken) {
+                handler.post {
+                    if (reqToken != activeGenToken || uploadNotified) return@post
+                    uploadNotified = true
+                    uploadProgressTv?.text = ""
+                    uploadProgressTv?.visibility = View.GONE
+                    if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
+                        chatMessages[waitIdx] = chatMessages[waitIdx].copy(
+                            providerInfo = "Processing $activeProvName ($activeModelLbl)..."
+                        )
+                        renderChat()
+                    }
+                }
+            }
+            handler.post {
+                activeConn = null
+                if (reqToken != activeGenToken) return@post
+                isBusy = false
+                activeWaitIdx = -1
+                uploadProgressTv?.text = ""
+                uploadProgressTv?.visibility = View.GONE
+                stopBtn?.visibility = View.GONE
+                val hasMore = !(inputEt?.text.isNullOrBlank()) || pendingAttachments.isNotEmpty()
+                sendBtn?.visibility = if (hasMore) View.VISIBLE else View.GONE
+
+                val displayReply = if (ok) handleEmbeddedCommands(rawReply) else rawReply
+                val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startedAtMs) / 1000.0)
+                val header = if (ok) "Answer by $provInfo ($elapsedSec)" else "Error ($elapsedSec)"
+                val doneMsg = AiChatMessage(
+                    role = "assistant",
+                    text = displayReply,
+                    providerInfo = header,
+                    canRetry = !ok,
+                    retryPrompt = if (!ok) fullPrompt else "",
+                    retryFiles = if (!ok) filesCopy else emptyList(),
+                    retryBitmap = if (!ok) frameBmp else null,
+                    isPlaceholder = false
+                )
+                if (waitIdx in chatMessages.indices) {
+                    chatMessages[waitIdx] = doneMsg
+                } else {
+                    chatMessages.add(doneMsg)
+                }
+                renderChat()
+                if (ok && sp.getBoolean("tts_auto", false)) speak(displayReply, "msg")
+            }
+        }
     }
 
     private fun sendCurrentMessage(
@@ -1855,7 +2141,11 @@ class AiAssistantManager(
         if (typed.isEmpty() && pendingAttachments.isEmpty()) return
         inputEt?.setText("")
 
-        chatMessages.add(AiChatMessage("user", typed, attachments = pendingAttachments.map { it.name }))
+        val filesCopy = pendingAttachments.toList()
+        pendingAttachments.clear()
+        refreshAttachmentPreview()
+
+        chatMessages.add(AiChatMessage("user", typed, attachments = filesCopy.map { it.name }))
         renderChat()
 
         tryAnswerApiCreditQuestion(typed)?.let { ans ->
@@ -1872,28 +2162,6 @@ class AiAssistantManager(
             return
         }
 
-        isBusy = true
-        sendBtn?.visibility = View.GONE
-        stopBtn?.visibility = View.VISIBLE
-
-        val filesCopy = pendingAttachments.toList()
-        pendingAttachments.clear()
-        refreshAttachmentPreview()
-
-        val waitIdx = chatMessages.size
-        val firstActiveProvObj = providers.firstOrNull { getActiveApiKey(it.id).isNotEmpty() }
-        val activeSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
-        val activeModelLbl = if (activeSel != "AUTO" && activeSel.contains("|")) {
-            activeSel.substringAfter("|")
-        } else {
-            firstActiveProvObj?.let { sp.getString("pref_${it.id}", null) ?: getAvailableModelsForProvider(it).firstOrNull() } ?: "Auto"
-        }
-        val activeProvName = if (activeSel != "AUTO" && activeSel.contains("|")) {
-            providers.firstOrNull { it.id == activeSel.substringBefore("|") }?.name ?: firstActiveProvObj?.name ?: "AI"
-        } else firstActiveProvObj?.name ?: "AI"
-        chatMessages.add(AiChatMessage("assistant", "", "Processing $activeProvName ($activeModelLbl)..."))
-        renderChat()
-
         var frameBmp: Bitmap? = null
         if (mode == "player" && isVideo && filePath != null && typed.lowercase().contains("scene")) {
             runCatching {
@@ -1909,27 +2177,7 @@ class AiAssistantManager(
             "online" -> "[Context: Online Stream titled '$onlineTitle' from $onlineSite, link: $onlineUrl, position ${player.formatTime(posMs.toInt())}.]\n"
             else -> ""
         }
-        val sysPrompt = buildSystemPrompt()
-        val historySnapshot = chatMessages.dropLast(2).toList()
-        val startedAtMs = System.currentTimeMillis()
-
-        executor.execute {
-            val (ok, rawReply, provInfo) = callLlmSync("$ctxNote$typed", sysPrompt, historySnapshot, filesCopy, frameBmp)
-            val displayReply = if (ok) handleEmbeddedCommands(rawReply) else rawReply
-            val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startedAtMs) / 1000.0)
-            handler.post {
-                isBusy = false
-                stopBtn?.visibility = View.GONE
-                val header = if (ok) "Answer by $provInfo ($elapsedSec)" else "Error ($elapsedSec)"
-                if (waitIdx in chatMessages.indices) {
-                    chatMessages[waitIdx] = AiChatMessage("assistant", displayReply, header)
-                } else {
-                    chatMessages.add(AiChatMessage("assistant", displayReply, header))
-                }
-                renderChat()
-                if (ok && sp.getBoolean("tts_auto", false)) speak(displayReply, "msg")
-            }
-        }
+        runGenerationTask("$ctxNote$typed", filesCopy, frameBmp)
     }
 
     private fun buildSystemPrompt(): String {
@@ -1949,6 +2197,10 @@ class AiAssistantManager(
     private fun refreshAttachmentPreview() {
         val row = attachPreviewRow ?: return
         row.removeAllViews()
+        if (!isBusy) {
+            val has = !(inputEt?.text.isNullOrBlank()) || pendingAttachments.isNotEmpty()
+            sendBtn?.visibility = if (has) View.VISIBLE else View.GONE
+        }
         if (pendingAttachments.isEmpty()) {
             row.visibility = View.GONE
             return
@@ -2317,13 +2569,28 @@ class AiAssistantManager(
             "HINDI" to "hi-IN",
             "URDU" to "ur-PK",
             "NEPALI" to "ne-NP",
+            "ARABIC" to "ar-SA",
             "BENGALI" to "bn-IN",
             "PUNJABI" to "pa-IN",
             "GUJARATI" to "gu-IN",
             "MARATHI" to "mr-IN",
             "TAMIL" to "ta-IN",
             "TELUGU" to "te-IN",
-            "KANNADA" to "kn-IN"
+            "KANNADA" to "kn-IN",
+            "MALAYALAM" to "ml-IN",
+            "ODIA" to "or-IN",
+            "ASSAMESE" to "as-IN",
+            "SINDHI" to "sd-IN",
+            "FARSI / PERSIAN" to "fa-IR",
+            "TURKISH" to "tr-TR",
+            "SPANISH" to "es-ES",
+            "FRENCH" to "fr-FR",
+            "GERMAN" to "de-DE",
+            "RUSSIAN" to "ru-RU",
+            "INDONESIAN" to "id-ID",
+            "JAPANESE" to "ja-JP",
+            "KOREAN" to "ko-KR",
+            "CHINESE" to "zh-CN"
         )
         fun refresh(q: String) {
             box.removeAllViews()
@@ -2957,11 +3224,8 @@ class AiAssistantManager(
                     handleLiveTurn(text, gen)
                 }
             })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra("android.speech.extra.BEEP_ENABLED", false)
-            }
+            val selLang = sp.getString("ai_lang", "auto") ?: "auto"
+            val intent = buildSpeechIntent(selLang, partialResults = true, suppressBeep = true)
             suppressRecognizerBeepTemporarily()
             sr.startListening(intent)
         }
@@ -3097,30 +3361,130 @@ class AiAssistantManager(
         sr.startListening(intent)
     }
 
-    private fun startVoiceDictation(onResult: (String) -> Unit) {
+    private fun buildSpeechIntent(selLang: String, partialResults: Boolean, suppressBeep: Boolean): Intent {
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, partialResults)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
+            if (suppressBeep) putExtra("android.speech.extra.BEEP_ENABLED", false)
+            if (selLang != "auto" && selLang.isNotBlank()) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, selLang)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, selLang)
+                putExtra("android.speech.extra.LANGUAGE_PREFERENCE", selLang)
+                putStringArrayListExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayListOf(selLang))
+                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, true)
+            } else {
+                putExtra("android.speech.extra.ENABLE_LANGUAGE_DETECTION", true)
+                putStringArrayListExtra(
+                    "android.speech.extra.LANGUAGE_DETECTION_ALLOWED_LANGUAGES",
+                    arrayListOf("hi-IN", "en-IN", "en-US", "ur-PK", "ne-NP", "ar-SA", "bn-IN", "pa-IN", "mr-IN", "gu-IN", "ta-IN", "te-IN", "kn-IN", "ml-IN")
+                )
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, Locale.getDefault().toLanguageTag())
+            }
+        }
+    }
+
+    private fun convertSpokenToNativeScript(spoken: String, langCode: String, onDone: (String) -> Unit) {
+        val hasKey = providers.any { getActiveApiKey(it.id).isNotEmpty() }
+        val hasLatin = spoken.any { it in 'a'..'z' || it in 'A'..'Z' }
+        if (!hasKey || !hasLatin || langCode == "en-US" || langCode == "en-IN") {
+            handler.post { onDone(spoken) }
+            return
+        }
+        val langHint = when {
+            langCode.startsWith("hi") -> "Hindi (Devanagari script)"
+            langCode.startsWith("ne") -> "Nepali (Devanagari script)"
+            langCode.startsWith("mr") -> "Marathi (Devanagari script)"
+            langCode.startsWith("ur") -> "Urdu (Perso-Arabic Urdu script)"
+            langCode.startsWith("ar") -> "Arabic (Arabic script)"
+            langCode.startsWith("fa") -> "Persian/Farsi (Persian script)"
+            langCode.startsWith("bn") -> "Bengali (Bengali script)"
+            langCode.startsWith("pa") -> "Punjabi (Gurmukhi script)"
+            langCode.startsWith("gu") -> "Gujarati (Gujarati script)"
+            langCode.startsWith("ta") -> "Tamil (Tamil script)"
+            langCode.startsWith("te") -> "Telugu (Telugu script)"
+            langCode.startsWith("kn") -> "Kannada (Kannada script)"
+            langCode.startsWith("ml") -> "Malayalam (Malayalam script)"
+            langCode.startsWith("or") -> "Odia (Odia script)"
+            langCode.startsWith("as") -> "Assamese (Assamese script)"
+            langCode.startsWith("sd") -> "Sindhi (Arabic script)"
+            else -> "auto-detected spoken language (convert Romanized Hindi/Nepali/Marathi to Devanagari, Urdu to Urdu script, Arabic to Arabic script, Bengali/Punjabi/etc. to native script; keep genuine English in English)"
+        }
+        val scriptSysPrompt = """
+            You are a speech-to-text script normalizer. Target language: $langHint.
+            Convert phonetic Romanized speech into authentic native script WITHOUT translating meaning or changing words.
+            Rules:
+            - Convert Romanized Hindi/Nepali/Marathi (e.g. "mera naam kya hai") to Devanagari ("मेरा नाम क्या है").
+            - Convert Romanized Urdu (e.g. "aap kaise hain") to Urdu script ("آپ کیسے ہیں").
+            - Convert Romanized Arabic (e.g. "kaifa haluk", "marhaba") to Arabic script ("كيف حالك", "مرحبا").
+            - Keep actual English words/sentences (e.g. "open equalizer settings", "what is this video about") in English Latin script.
+            - If the input mixes native words and English words, preserve authentic native script for the non-English words and English for technical/English terms.
+            - Output ONLY the normalized text with zero explanation, no quotes, no prefixes.
+        """.trimIndent()
+        val snapTok = activeGenToken
+        executor.execute {
+            val (ok, converted, _) = callLlmSync(spoken, scriptSysPrompt, emptyList(), reqToken = snapTok)
+            val cleaned = converted.trim().trim('"', '“', '”')
+            val out = if (ok && cleaned.isNotEmpty() && !cleaned.startsWith("All configured AI")) cleaned else spoken
+            handler.post { onDone(out) }
+        }
+    }
+
+    private fun startVoiceDictation(
+        onStateChanged: ((Boolean) -> Unit)? = null,
+        onResult: (String) -> Unit
+    ) {
+        if (dictationListening) {
+            dictationListening = false
+            onStateChanged?.invoke(false)
+            runCatching { dictationRecognizer?.stopListening() }
+            runCatching { dictationRecognizer?.destroy() }
+            dictationRecognizer = null
+            return
+        }
+        if (ContextCompat.checkSelfPermission(activity, android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(activity, arrayOf(android.Manifest.permission.RECORD_AUDIO), 102)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
+            android.widget.Toast.makeText(activity, "Speech recognition not available on this device", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching { dictationRecognizer?.destroy() }
         val sr = SpeechRecognizer.createSpeechRecognizer(activity)
+        dictationRecognizer = sr
+        dictationListening = true
+        onStateChanged?.invoke(true)
+        val selLang = sp.getString("ai_lang", "auto") ?: "auto"
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() {
+                dictationListening = false
+                onStateChanged?.invoke(false)
+            }
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
-            override fun onError(error: Int) { runCatching { sr.destroy() } }
+            override fun onError(error: Int) {
+                dictationListening = false
+                onStateChanged?.invoke(false)
+                runCatching { sr.destroy() }
+                if (dictationRecognizer === sr) dictationRecognizer = null
+            }
             override fun onResults(results: Bundle?) {
+                dictationListening = false
+                onStateChanged?.invoke(false)
                 val text = results?.getStringArrayList("results_recognition")?.firstOrNull()?.trim() ?: ""
                 runCatching { sr.destroy() }
-                if (text.isNotEmpty()) onResult(text)
+                if (dictationRecognizer === sr) dictationRecognizer = null
+                if (text.isNotEmpty()) {
+                    convertSpokenToNativeScript(text, selLang, onResult)
+                }
             }
         })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            val selLang = sp.getString("ai_lang", "auto") ?: "auto"
-            if (selLang != "auto") {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, selLang)
-            }
-        }
+        val intent = buildSpeechIntent(selLang, partialResults = false, suppressBeep = false)
         sr.startListening(intent)
     }
 }
