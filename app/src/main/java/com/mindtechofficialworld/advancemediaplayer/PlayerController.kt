@@ -2094,9 +2094,9 @@ class PlayerController(
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                 when (action) {
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> return fireGestureOnce("swipe_up")
-                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_down")
-                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_LEFT.id -> return fireGestureOnce("swipe_left")
-                                    android.view.accessibility.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> return fireGestureOnce("swipe_right")
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_down")
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> return fireGestureOnce("swipe_left")
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> return fireGestureOnce("swipe_right")
                                 }
                             }
                         }

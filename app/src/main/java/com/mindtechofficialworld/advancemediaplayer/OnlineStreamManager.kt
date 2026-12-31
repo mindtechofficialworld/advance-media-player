@@ -467,7 +467,7 @@ class OnlineStreamManager(
                 info.videoStreams.isNotEmpty() || info.audioUrl != null
             }.getOrDefault(false)
             if (ok) {
-                info.headers = mapOf("User-Agent" to uaStr)
+                info.headers = mutableMapOf("User-Agent" to uaStr)
                 return true
             }
         }
@@ -611,7 +611,7 @@ class OnlineStreamManager(
                                     info.videoStreams["144p"] = sd
                                 }
                                 if (mus.startsWith("http")) info.audioUrl = mus else if (sd.startsWith("http")) info.audioUrl = sd
-                                info.headers = mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                                info.headers = mutableMapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                                 resolved = info.videoStreams.isNotEmpty() || info.audioUrl != null
                             }
                         }
@@ -683,7 +683,7 @@ class OnlineStreamManager(
                         info.videoStreams["360p"] = directMp4
                         info.videoStreams["720p"] = directMp4
                         info.audioUrl = directMp4
-                        info.headers = mapOf("User-Agent" to chosenUA)
+                        info.headers = mutableMapOf("User-Agent" to chosenUA)
                         info.useWebEngine = false
                     } else {
                         info.useWebEngine = true
@@ -2021,17 +2021,23 @@ class OnlineStreamManager(
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
                             return executeOnlineGesture("swipe_down") || run { playPrev(); true }
                         }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> {
-                            return executeOnlineGesture("swipe_up") || run { playNext(); true }
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> {
-                            return executeOnlineGesture("swipe_down") || run { playPrev(); true }
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> {
-                            return executeOnlineGesture("swipe_left") || run { seekBy(-config.getRewindIntervalMs().toInt()); true }
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> {
-                            return executeOnlineGesture("swipe_right") || run { seekBy(config.getForwardIntervalMs().toInt()); true }
+                        else -> {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                when (action) {
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> {
+                                        return executeOnlineGesture("swipe_up") || run { playNext(); true }
+                                    }
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> {
+                                        return executeOnlineGesture("swipe_down") || run { playPrev(); true }
+                                    }
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> {
+                                        return executeOnlineGesture("swipe_left") || run { seekBy(-config.getRewindIntervalMs().toInt()); true }
+                                    }
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> {
+                                        return executeOnlineGesture("swipe_right") || run { seekBy(config.getForwardIntervalMs().toInt()); true }
+                                    }
+                                }
+                            }
                         }
                     }
                     return super.performAccessibilityAction(host, action, args)
@@ -2366,7 +2372,7 @@ class OnlineStreamManager(
         val safePtc = effPtc.coerceIn(0.25f, 3.0f)
         pSpeedBtn?.text = if (abs(curSpeed - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", curSpeed)
         if (!useWeb && mp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val wasPlaying = runCatching { mp?.isPlaying }.getOrDefault(isPlaying)
+            val wasPlaying = runCatching { mp?.isPlaying == true }.getOrDefault(isPlaying)
             val applied = runCatching {
                 mp?.playbackParams = PlaybackParams()
                     .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
@@ -2381,7 +2387,7 @@ class OnlineStreamManager(
                         .setPitch(safePtc.coerceIn(0.5f, 2.0f))
                 }
             }
-            if (!wasPlaying && runCatching { mp?.isPlaying }.getOrDefault(false)) {
+            if (!wasPlaying && runCatching { mp?.isPlaying == true }.getOrDefault(false)) {
                 runCatching { mp?.pause() }
             }
         } else if (useWeb) {
