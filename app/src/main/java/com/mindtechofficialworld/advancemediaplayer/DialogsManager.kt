@@ -1711,8 +1711,8 @@ class DialogsManager(
             gravity = android.view.Gravity.CENTER_VERTICAL
         }
         val btnClose = Button(activity).apply {
-            text = "Close"; isAllCaps = false; textSize = 12f
-            setOnClickListener { dlg.dismiss() }
+            text = "Navigate up"; isAllCaps = false; textSize = 12f
+            setOnClickListener { config.playClickSound(it); dlg.dismiss() }
         }
         val tvTitle = TextView(activity).apply {
             text = "Playback Queue (${player.playbackQueueItems.size})"
@@ -1751,6 +1751,7 @@ class DialogsManager(
             val actDlg = AlertDialog.Builder(activity)
                 .setTitle(qItem.displayName)
                 .setItems(opts.toTypedArray()) { _, which ->
+                    config.playClickSound()
                     val chosen = opts[which]
                     val curPath = player.currentSoundFilePath
                     when (chosen) {
@@ -1826,13 +1827,15 @@ class DialogsManager(
                     setTextColor(if (isPlayingThis) Color.parseColor("#80CBC4") else Color.WHITE)
                 }
                 row.findViewById<Button>(android.R.id.button1).setOnClickListener {
+                    config.playClickSound(it)
                     showQueueItemActions(p)
                 }
                 return row
             }
         }
         listView.adapter = adapter
-        listView.setOnItemClickListener { _, _, pos, _ ->
+        listView.setOnItemClickListener { _, view, pos, _ ->
+            config.playClickSound(view)
             if (pos in player.playbackQueueItems.indices) {
                 player.playSound(player.playbackQueueItems[pos].filePath, null)
                 syncQueueUi()
@@ -1845,74 +1848,155 @@ class DialogsManager(
         }
 
         btnAddFolder.setOnClickListener {
+            config.playClickSound(it)
+            val mediaFilter = when {
+                player.isCurrentTrackVideo -> "video"
+                player.currentSoundFilePath != null -> "audio"
+                else -> "all"
+            }
             val hidden = config.loadHiddenFoldersMap()
-            val folders = config.scanAllDeviceMediaFolders("all", true)
+            val folders = config.scanAllDeviceMediaFolders(mediaFilter, false)
                 .filter { !hidden.contains(it.path) && !config.isPathPendingDelete(it.path) }
             if (folders.isEmpty()) {
-                player.safeSpeak("No folders found")
+                player.safeSpeak(if (mediaFilter == "video") "No video folders found" else "No folders found")
                 return@setOnClickListener
             }
             val fLabels = folders.map { "${it.name} (${it.count})" }.toTypedArray()
+            val pickerTitle = when (mediaFilter) {
+                "video" -> "Select Video Folder"
+                "audio" -> "Select Audio Folder"
+                else -> "Select Folder"
+            }
             val fDlg = AlertDialog.Builder(activity)
-                .setTitle("Select Folder")
+                .setTitle(pickerTitle)
                 .setItems(fLabels) { _, fi ->
+                    config.playClickSound()
                     val chosenFld = folders[fi]
-                    val tracks = player.scanFolderMedia(chosenFld.path).sortedBy { it.displayName.lowercase() }
-                    if (tracks.isEmpty()) return@setItems
+                    val tracks = player.scanFolderMedia(chosenFld.path).filter { tr ->
+                        mediaFilter == "all" || config.getMediaTypeByExt(tr.displayName) == mediaFilter
+                    }.sortedBy { it.displayName.lowercase() }
+                    if (tracks.isEmpty()) {
+                        player.safeSpeak("No matching files in folder")
+                        return@setItems
+                    }
+                    val selectedPaths = linkedSetOf<String>()
                     val tRoot = LinearLayout(activity).apply {
                         orientation = LinearLayout.VERTICAL
                         setBackgroundColor(Color.BLACK)
                         setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
                     }
                     lateinit var tDlg: android.app.Dialog
-                    val tTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
-                    tTop.addView(Button(activity).apply { text = "Back"; isAllCaps = false; setOnClickListener { tDlg.dismiss() } })
+                    val tTop = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                    }
+                    tTop.addView(Button(activity).apply {
+                        text = "Navigate up"; isAllCaps = false; textSize = 12f
+                        setOnClickListener { config.playClickSound(it); tDlg.dismiss() }
+                    })
                     tTop.addView(TextView(activity).apply {
-                        text = chosenFld.name; setTextColor(Color.WHITE); textSize = 15f; setPadding(12, 0, 12, 0)
+                        text = "${chosenFld.name} (${tracks.size})"
+                        setTextColor(Color.WHITE); textSize = 15f; setPadding(12, 0, 12, 0)
+                        isSingleLine = true
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     })
-                    tTop.addView(Button(activity).apply {
-                        text = "Add All (${tracks.size})"; isAllCaps = false
-                        setOnClickListener {
-                            var added = 0
-                            for (tr in tracks) {
-                                if (player.playbackQueueItems.none { it.filePath == tr.filePath }) {
-                                    player.playbackQueueItems.add(tr)
-                                    added++
-                                }
-                            }
-                            syncQueueUi()
-                            player.safeSpeak("Added $added tracks to queue")
-                            tDlg.dismiss()
-                        }
-                    })
                     tRoot.addView(tTop)
-                    val tList = ListView(activity).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+
+                    val btnSelAll = Button(activity).apply {
+                        text = "Select All"; isAllCaps = false; textSize = 13f
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            setMargins(0, (6 * d).toInt(), 0, (4 * d).toInt())
+                        }
+                    }
+                    tRoot.addView(btnSelAll)
+
+                    val tList = ListView(activity).apply {
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                        dividerHeight = 2
+                    }
+                    tRoot.addView(tList)
+
+                    val tBot = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = android.view.Gravity.CENTER_VERTICAL
+                        setPadding(0, (8 * d).toInt(), 0, 0)
+                    }
+                    val tvSelCount = TextView(activity).apply {
+                        text = "Selected: 0"
+                        setTextColor(Color.WHITE); textSize = 14f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val btnAddSel = Button(activity).apply {
+                        text = "Add (0)"; isAllCaps = false; textSize = 13f
+                    }
+                    tBot.addView(tvSelCount); tBot.addView(btnAddSel)
+                    tRoot.addView(tBot)
+
                     lateinit var tAdp: android.widget.BaseAdapter
+                    fun refreshPickerState() {
+                        val allSelected = tracks.isNotEmpty() && selectedPaths.size == tracks.size
+                        btnSelAll.text = if (allSelected) "Deselect All" else "Select All"
+                        tvSelCount.text = "Selected: ${selectedPaths.size}"
+                        btnAddSel.text = "Add (${selectedPaths.size})"
+                        tAdp.notifyDataSetChanged()
+                    }
+                    btnSelAll.setOnClickListener {
+                        config.playClickSound(it)
+                        if (selectedPaths.size == tracks.size) {
+                            selectedPaths.clear()
+                        } else {
+                            selectedPaths.clear()
+                            tracks.forEach { tr -> selectedPaths.add(tr.filePath) }
+                        }
+                        refreshPickerState()
+                    }
+                    btnAddSel.setOnClickListener {
+                        config.playClickSound(it)
+                        if (selectedPaths.isEmpty()) {
+                            player.safeSpeak("Please select at least one file")
+                            return@setOnClickListener
+                        }
+                        var added = 0
+                        for (tr in tracks) {
+                            if (selectedPaths.contains(tr.filePath) && player.playbackQueueItems.none { q -> q.filePath == tr.filePath }) {
+                                player.playbackQueueItems.add(tr)
+                                added++
+                            }
+                        }
+                        syncQueueUi()
+                        player.safeSpeak("Added $added tracks to queue")
+                        tDlg.dismiss()
+                    }
+
                     tAdp = object : android.widget.BaseAdapter() {
                         override fun getCount() = tracks.size
                         override fun getItem(p: Int) = tracks[p]
                         override fun getItemId(p: Int) = p.toLong()
                         override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
                             val tr = tracks[p]
+                            val isSel = selectedPaths.contains(tr.filePath)
                             val inQ = player.playbackQueueItems.any { it.filePath == tr.filePath }
+                            val prefix = buildString {
+                                if (isSel) append("[Selected] ")
+                                if (inQ) append("[In Queue] ")
+                            }
                             return (cv as? TextView ?: TextView(activity).apply {
-                                setTextColor(Color.WHITE); textSize = 15f; setPadding(14, 18, 14, 18)
+                                textSize = 14f; setPadding(14, 18, 14, 18)
                             }).apply {
-                                text = if (inQ) "[In Queue] ${tr.displayName}" else tr.displayName
+                                text = "$prefix${tr.displayName}"
+                                setTextColor(if (isSel) Color.parseColor("#80CBC4") else Color.WHITE)
                             }
                         }
                     }
                     tList.adapter = tAdp
-                    tList.setOnItemClickListener { _, _, ti, _ ->
+                    tList.setOnItemClickListener { _, view, ti, _ ->
+                        config.playClickSound(view)
                         val tr = tracks[ti]
-                        if (player.playbackQueueItems.none { it.filePath == tr.filePath }) {
-                            player.playbackQueueItems.add(tr)
-                            syncQueueUi()
-                            tAdp.notifyDataSetChanged()
-                        }
+                        if (selectedPaths.contains(tr.filePath)) selectedPaths.remove(tr.filePath)
+                        else selectedPaths.add(tr.filePath)
+                        refreshPickerState()
                     }
-                    tRoot.addView(tList)
+                    refreshPickerState()
                     tDlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
                         setContentView(tRoot, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
                     }

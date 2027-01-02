@@ -78,7 +78,8 @@ data class ResolvedStreamInfo(
     var useWebEngine: Boolean = false,
     var webEmbedUrl: String? = null,
     var headers: MutableMap<String, String> = mutableMapOf(),
-    var resolvedAt: Long = System.currentTimeMillis()
+    var resolvedAt: Long = System.currentTimeMillis(),
+    var durationMs: Long = 0L
 )
 
 class OnlineStreamManager(
@@ -160,34 +161,48 @@ class OnlineStreamManager(
             if (!useWeb && mp != null) {
                 runCatching {
                     val pos = mp!!.currentPosition
-                    val dur = mp!!.duration.coerceAtLeast(1)
+                    val rawDur = runCatching { mp!!.duration }.getOrDefault(0)
+                    val resDur = (currentResolved?.durationMs ?: 0L).toInt()
+                    val dur = when {
+                        rawDur > 1000 -> rawDur
+                        resDur > 1000 -> resDur
+                        totalDurMs > 1000 -> totalDurMs
+                        else -> max(1, pos)
+                    }
                     currentPosMs = pos
                     totalDurMs = dur
-                    pSeekBar?.max = totalDurMs
-                    pSeekBar?.progress = currentPosMs
+                    pSeekBar?.max = max(dur, pos + 1)
+                    pSeekBar?.progress = currentPosMs.coerceIn(0, max(dur, pos + 1))
                     pStartTv?.text = player.formatTime(currentPosMs)
-                    pEndTv?.text = player.formatTime(totalDurMs)
+                    pEndTv?.text = if (rawDur > 1000 || resDur > 1000 || totalDurMs > 1000) player.formatTime(dur) else "00:00"
                     if (loopState == "active" && loopB > loopA && currentPosMs >= loopB) {
                         mp!!.seekTo(loopA)
                     }
                 }
             } else if (useWeb && webPlayer != null) {
                 webPlayer?.evaluateJavascript(
-                    "(function(){var v=document.querySelector('video,audio');if(!v)return '';return Math.floor((v.currentTime||0)*1000)+'|'+Math.floor((v.duration||0)*1000)+'|'+(v.paused?0:1);})()"
+                    "(function(){try{var t=0,d=0,p=0;var v=document.querySelector('video,audio');if(v){t=(v.currentTime&&isFinite(v.currentTime))?Math.floor(v.currentTime*1000):0;d=(v.duration&&isFinite(v.duration)&&v.duration>0)?Math.floor(v.duration*1000):0;p=v.paused?0:1;}var ym=document.getElementById('movie_player')||document.querySelector('.html5-video-player');if(ym){if(d<=0&&typeof ym.getDuration==='function'){var md=ym.getDuration();if(md&&isFinite(md)&&md>0)d=Math.floor(md*1000);}if(t<=0&&typeof ym.getCurrentTime==='function'){var mt=ym.getCurrentTime();if(mt&&isFinite(mt))t=Math.floor(mt*1000);}if(!v&&typeof ym.getPlayerState==='function'){p=(ym.getPlayerState()===1)?1:0;}}if(!v&&d<=0)return '';return t+'|'+d+'|'+p;}catch(e){return '';}})()"
                 ) { raw ->
                     val clean = raw?.trim()?.trim('"') ?: return@evaluateJavascript
                     val parts = clean.split("|")
                     if (parts.size >= 3) {
                         val pos = parts[0].toIntOrNull() ?: currentPosMs
-                        val dur = (parts[1].toIntOrNull() ?: totalDurMs).coerceAtLeast(1)
+                        val webDur = parts[1].toIntOrNull() ?: 0
+                        val resDur = (currentResolved?.durationMs ?: 0L).toInt()
+                        val dur = when {
+                            webDur > 1000 -> webDur
+                            resDur > 1000 -> resDur
+                            totalDurMs > 1000 -> totalDurMs
+                            else -> max(1, pos)
+                        }
                         val playing = parts[2] == "1"
                         currentPosMs = pos
                         totalDurMs = dur
                         isPlaying = playing
-                        pSeekBar?.max = totalDurMs
-                        pSeekBar?.progress = currentPosMs.coerceIn(0, totalDurMs)
+                        pSeekBar?.max = max(dur, pos + 1)
+                        pSeekBar?.progress = currentPosMs.coerceIn(0, max(dur, pos + 1))
                         pStartTv?.text = player.formatTime(currentPosMs)
-                        pEndTv?.text = player.formatTime(totalDurMs)
+                        pEndTv?.text = if (webDur > 1000 || resDur > 1000 || totalDurMs > 1000) player.formatTime(dur) else "00:00"
                         pPlayBtn?.text = if (playing) "Pause" else "Play"
                         if (loopState == "active" && loopB > loopA && currentPosMs >= loopB) {
                             webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${loopA / 1000.0};", null)
@@ -288,17 +303,21 @@ class OnlineStreamManager(
 
     // --- Site Detection & Network Resolution ---
     fun detectSite(url: String): String {
-        val u = url.lowercase()
+        val u = url.lowercase().trim()
+        val cleanPath = u.substringBefore('?').substringBefore('#')
         return when {
             u.contains("youtube.com") || u.contains("youtu.be") -> "YouTube"
             u.contains("instagram.com") || u.contains("instagr.am") -> "Instagram"
-            u.contains("facebook.com") || u.contains("fb.watch") -> "Facebook"
+            u.contains("facebook.com") || u.contains("fb.watch") || u.contains("fb.com") -> "Facebook"
             u.contains("tiktok.com") -> "TikTok"
             u.contains("twitter.com") || u.contains("x.com") -> "X (Twitter)"
             u.contains("soundcloud.com") -> "SoundCloud"
             u.contains("vimeo.com") -> "Vimeo"
-            u.endsWith(".mp3") || u.endsWith(".m4a") || u.endsWith(".wav") || u.endsWith(".ogg") || u.endsWith(".aac") -> "Direct Audio"
-            u.endsWith(".mp4") || u.endsWith(".m3u8") || u.endsWith(".webm") -> "Direct Video"
+            cleanPath.endsWith(".mp3") || cleanPath.endsWith(".m4a") || cleanPath.endsWith(".wav") ||
+                cleanPath.endsWith(".ogg") || cleanPath.endsWith(".aac") || cleanPath.endsWith(".flac") ||
+                cleanPath.endsWith(".opus") -> "Direct Audio"
+            cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".webm") ||
+                cleanPath.endsWith(".mkv") || cleanPath.endsWith(".mov") || cleanPath.endsWith(".mpd") -> "Direct Video"
             else -> "Web Link"
         }
     }
@@ -357,7 +376,11 @@ class OnlineStreamManager(
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/json")
-                for ((k, v) in headers) setRequestProperty(k, v)
+                setRequestProperty(
+                    "User-Agent",
+                    headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
+                )
+                for ((k, v) in headers) if (k != "User-Agent") setRequestProperty(k, v)
             }
             conn.outputStream.use { it.write(jsonBody.toByteArray()) }
             if (conn.responseCode in 200..299) {
@@ -377,7 +400,11 @@ class OnlineStreamManager(
                     requestMethod = "GET"
                     connectTimeout = 6000
                     readTimeout = 8000
-                    headers.forEach { (k, v) -> setRequestProperty(k, v) }
+                    setRequestProperty(
+                        "User-Agent",
+                        headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
+                    )
+                    headers.forEach { (k, v) -> if (k != "User-Agent") setRequestProperty(k, v) }
                 }
                 val c = conn.responseCode
                 if (c in 300..399) {
@@ -388,7 +415,9 @@ class OnlineStreamManager(
                 } else if (c in 200..299) {
                     val ctype = (conn.contentType ?: "").lowercase()
                     conn.disconnect()
-                    return if (!ctype.contains("text/html") && !ctype.contains("application/json")) cur else null
+                    val isMedia = ctype.startsWith("video/") || ctype.startsWith("audio/") ||
+                        ctype.contains("mpegurl") || ctype.contains("dash+xml") || ctype.contains("octet-stream")
+                    return if (isMedia) cur else null
                 } else {
                     conn.disconnect()
                     break
@@ -437,8 +466,12 @@ class OnlineStreamManager(
             val resp = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload, hdrs) ?: continue
             val ok = runCatching {
                 val root = JSONObject(resp)
-                root.optJSONObject("videoDetails")?.optString("title")?.takeIf { it.isNotEmpty() }?.let {
+                val vd = root.optJSONObject("videoDetails")
+                vd?.optString("title")?.takeIf { it.isNotEmpty() }?.let {
                     if (info.title == "YouTube" || info.title.isBlank()) info.title = it
+                }
+                vd?.optString("lengthSeconds")?.toLongOrNull()?.takeIf { it > 0L }?.let {
+                    if (info.durationMs <= 0L) info.durationMs = it * 1000L
                 }
                 val sd = root.optJSONObject("streamingData") ?: return@runCatching false
                 val formats = sd.optJSONArray("formats")
@@ -447,6 +480,9 @@ class OnlineStreamManager(
                         val f = formats.getJSONObject(i)
                         val u = f.optString("url")
                         val q = f.optString("qualityLabel")
+                        f.optString("approxDurationMs").toLongOrNull()?.takeIf { it > 0L }?.let {
+                            if (info.durationMs <= 0L) info.durationMs = it
+                        }
                         if (u.startsWith("http")) {
                             if (q.contains("720")) info.videoStreams["720p"] = u
                             else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
@@ -461,6 +497,9 @@ class OnlineStreamManager(
                         val f = adaptive.getJSONObject(i)
                         val u = f.optString("url")
                         val mime = f.optString("mimeType")
+                        f.optString("approxDurationMs").toLongOrNull()?.takeIf { it > 0L }?.let {
+                            if (info.durationMs <= 0L) info.durationMs = it
+                        }
                         if (u.startsWith("http") && mime.startsWith("audio/") && (info.audioUrl == null || mime.contains("mp4a"))) {
                             info.audioUrl = u
                         }
@@ -480,7 +519,8 @@ class OnlineStreamManager(
         val hosts = listOf(
             "https://pipedapi.kavin.rocks/streams/$ytId",
             "https://pipedapi.adminforge.de/streams/$ytId",
-            "https://pipedapi.tokhmi.xyz/streams/$ytId"
+            "https://pipedapi.tokhmi.xyz/streams/$ytId",
+            "https://api.piped.private.coffee/streams/$ytId"
         )
         for (h in hosts) {
             val resp = httpGet(h) ?: continue
@@ -488,6 +528,9 @@ class OnlineStreamManager(
                 val root = JSONObject(resp)
                 root.optString("title").takeIf { it.isNotEmpty() }?.let {
                     if (info.title == "YouTube" || info.title.isBlank()) info.title = it
+                }
+                root.optLong("duration", 0L).takeIf { it > 0L }?.let {
+                    if (info.durationMs <= 0L) info.durationMs = it * 1000L
                 }
                 val auds = root.optJSONArray("audioStreams")
                 if (auds != null) {
@@ -521,20 +564,89 @@ class OnlineStreamManager(
         return false
     }
 
+    private fun resolveYouTubeInvidious(ytId: String, info: ResolvedStreamInfo): Boolean {
+        val hosts = listOf(
+            "https://inv.nadeko.net/api/v1/videos/$ytId",
+            "https://iv.melmac.space/api/v1/videos/$ytId",
+            "https://yewtu.be/api/v1/videos/$ytId"
+        )
+        for (h in hosts) {
+            val resp = httpGet(h) ?: continue
+            val ok = runCatching {
+                val root = JSONObject(resp)
+                root.optString("title").takeIf { it.isNotEmpty() }?.let {
+                    if (info.title == "YouTube" || info.title.isBlank()) info.title = it
+                }
+                root.optLong("lengthSeconds", 0L).takeIf { it > 0L }?.let {
+                    if (info.durationMs <= 0L) info.durationMs = it * 1000L
+                }
+                val fmts = root.optJSONArray("formatStreams")
+                if (fmts != null) {
+                    for (i in 0 until fmts.length()) {
+                        val f = fmts.getJSONObject(i)
+                        val u = f.optString("url")
+                        val q = f.optString("qualityLabel", f.optString("resolution"))
+                        if (u.startsWith("http")) {
+                            if (q.contains("720")) info.videoStreams["720p"] = u
+                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
+                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
+                            if (info.audioUrl == null) info.audioUrl = u
+                        }
+                    }
+                }
+                val adp = root.optJSONArray("adaptiveFormats")
+                if (adp != null) {
+                    for (i in 0 until adp.length()) {
+                        val a = adp.getJSONObject(i)
+                        val u = a.optString("url")
+                        val t = a.optString("type")
+                        if (u.startsWith("http") && t.startsWith("audio/") && (info.audioUrl == null || t.contains("mp4a"))) {
+                            info.audioUrl = u
+                        }
+                    }
+                }
+                info.videoStreams.isNotEmpty() || info.audioUrl != null
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
     private fun resolveViaCobalt(targetUrl: String): Pair<String?, String?> {
         val instances = listOf(
             "https://cobalt-api.meowing.de/",
             "https://cobalt-backend.canine.tools/",
-            "https://co.eepy.today/"
+            "https://co.eepy.today/",
+            "https://api.cobalt.tools/"
         )
         val body = JSONObject().put("url", targetUrl).toString()
         for (inst in instances) {
             val resp = httpPostJson(inst, body) ?: continue
-            runCatching {
+            val parsed = runCatching {
                 val o = JSONObject(resp)
-                val u = o.optString("url")
-                if (u.startsWith("http")) return u to null
-            }
+                val direct = o.optString("url")
+                if (direct.startsWith("http")) {
+                    direct to null
+                } else {
+                    val picker = o.optJSONArray("picker")
+                    val audio = o.optString("audio").takeIf { it.startsWith("http") }
+                    var pickedVid: String? = null
+                    if (picker != null && picker.length() > 0) {
+                        for (i in 0 until picker.length()) {
+                            val item = picker.optJSONObject(i) ?: continue
+                            val itemUrl = item.optString("url")
+                            if (itemUrl.startsWith("http") && (pickedVid == null || item.optString("type") == "video")) {
+                                pickedVid = itemUrl
+                                if (item.optString("type") == "video") break
+                            }
+                        }
+                    }
+                    if (pickedVid != null) (pickedVid to (audio ?: pickedVid))
+                    else if (audio != null) (audio to audio)
+                    else null
+                }
+            }.getOrNull()
+            if (parsed != null) return parsed
         }
         return null to null
     }
@@ -578,6 +690,7 @@ class OnlineStreamManager(
                     if (ytId != null) {
                         gotDirect = resolveYouTubeInnertube(ytId, info)
                         if (!gotDirect) gotDirect = resolveYouTubePiped(ytId, info)
+                        if (!gotDirect) gotDirect = resolveYouTubeInvidious(ytId, info)
                     }
                     if (!gotDirect) {
                         val (cob, cobAud) = resolveViaCobalt(url)
@@ -587,6 +700,11 @@ class OnlineStreamManager(
                             info.audioUrl = cobAud ?: cob
                             gotDirect = true
                         }
+                    }
+                    if (info.durationMs <= 0L && ytId != null) {
+                        val watchHtml = httpGet("https://www.youtube.com/watch?v=$ytId")
+                        val sec = watchHtml?.let { Regex("\"lengthSeconds\":\"(\\d+)\"").find(it)?.groupValues?.getOrNull(1)?.toLongOrNull() }
+                        if (sec != null && sec > 0L) info.durationMs = sec * 1000L
                     }
                     if (gotDirect) {
                         info.useWebEngine = false
@@ -604,6 +722,7 @@ class OnlineStreamManager(
                             if (data != null) {
                                 info.title = data.optString("title", "TikTok Video").ifEmpty { "TikTok Video" }
                                 info.thumb = data.optString("cover", data.optString("origin_cover", ""))
+                                data.optLong("duration", 0L).takeIf { it > 0L }?.let { info.durationMs = it * 1000L }
                                 val hd = data.optString("hdplay")
                                 val sd = data.optString("play", data.optString("wmplay"))
                                 val mus = data.optString("music")
@@ -619,10 +738,10 @@ class OnlineStreamManager(
                         }
                     }
                     if (!resolved) {
-                        val (cob, _) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(url)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
-                            info.audioUrl = cob
+                            info.audioUrl = cobAud ?: cob
                             info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
@@ -649,12 +768,16 @@ class OnlineStreamManager(
                     var directMp4: String? = null
                     var chosenUA = deskUA
                     if (shortcode != null) {
-                        val embHtml = httpGet("https://www.instagram.com/p/$shortcode/embed/captioned/")
+                        val embHtml = httpGet("https://www.instagram.com/p/$shortcode/embed/captioned/", mapOf("User-Agent" to deskUA))
                         if (embHtml != null) {
+                            val rawDur = Regex("\"video_duration\"\\s*:\\s*([0-9.]+)").find(embHtml)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+                            if (rawDur != null && rawDur > 0.5) info.durationMs = (rawDur * 1000.0).toLong()
                             val rawVid = Regex("\"video_url\":\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"video_versions\"\\s*:\\s*\\[\\{[^}]*\"url\":\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"contentUrl\"\\s*:\\s*\"([^\"]+\\.mp4[^\"]*)\"").find(embHtml)?.groupValues?.getOrNull(1)
                                 ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
                             if (!rawVid.isNullOrEmpty()) {
-                                directMp4 = rawVid.replace("\\u0026", "&").replace("\\/", "/")
+                                directMp4 = rawVid.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
                             }
                         }
                     }
@@ -693,19 +816,36 @@ class OnlineStreamManager(
                     }
                 }
                 "Facebook" -> {
-                    val html = httpGet(url)
-                    val sd = html?.let { Regex("playable_url\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)?.replace("\\/", "/") }
-                    val hd = html?.let { Regex("playable_url_quality_hd\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)?.replace("\\/", "/") }
+                    val html = httpGet(url, mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"))
+                    fun cleanFbUrl(raw: String?): String? = raw?.replace("\\u0026", "&")?.replace("\\/", "/")?.replace("&amp;", "&")?.takeIf { it.startsWith("http") }
+                    val durMsFb = html?.let { Regex("\"playable_duration_in_ms\"\\s*:\\s*(\\d+)").find(it)?.groupValues?.getOrNull(1)?.toLongOrNull() }
+                    if (durMsFb != null && durMsFb > 0L) info.durationMs = durMsFb
+                    val hd = html?.let {
+                        cleanFbUrl(
+                            Regex("\"browser_native_hd_url\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"playable_url_quality_hd\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                        )
+                    }
+                    val sd = html?.let {
+                        cleanFbUrl(
+                            Regex("\"browser_native_sd_url\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                ?: Regex("\"playable_url\":\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                ?: Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                        )
+                    }
                     if (hd != null) info.videoStreams["720p"] = hd
                     if (sd != null) {
                         info.videoStreams["360p"] = sd
                         info.audioUrl = sd
+                    } else if (hd != null) {
+                        info.videoStreams["360p"] = hd
+                        info.audioUrl = hd
                     }
                     if (info.videoStreams.isEmpty()) {
-                        val (cob, _) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(url)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
-                            info.audioUrl = cob
+                            info.audioUrl = cobAud ?: cob
                             info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
@@ -716,23 +856,53 @@ class OnlineStreamManager(
                     }
                 }
                 else -> {
-                    val noembed = httpGet("https://noembed.com/embed?url=${URLEncoder.encode(url, "UTF-8")}")
-                    if (noembed != null) {
-                        runCatching {
-                            val o = JSONObject(noembed)
-                            val t = o.optString("title")
-                            if (t.isNotEmpty()) info.title = t
-                            info.thumb = o.optString("thumbnail_url", "")
-                        }
-                    }
-                    val (cob, _) = resolveViaCobalt(url)
-                    if (cob != null) {
-                        info.videoStreams["360p"] = cob
-                        info.audioUrl = cob
+                    val driveMatch = Regex("drive\\.google\\.com/(?:file/d/|open\\?id=|uc\\?[^#]*id=)([a-zA-Z0-9_-]+)").find(url)
+                    val dlUrl = if (driveMatch != null) {
+                        "https://drive.google.com/uc?export=download&confirm=t&id=${driveMatch.groupValues[1]}"
+                    } else url
+                    val directStream = followDirectMediaRedirect(dlUrl, emptyMap())
+                    if (directStream != null) {
+                        info.title = url.substringAfterLast('/').substringBefore('?').ifEmpty { "Direct Stream" }
+                        info.videoStreams["360p"] = directStream
+                        info.videoStreams["720p"] = directStream
+                        info.audioUrl = directStream
                         info.useWebEngine = false
                     } else {
-                        info.useWebEngine = true
-                        info.webEmbedUrl = url
+                        val noembed = httpGet("https://noembed.com/embed?url=${URLEncoder.encode(url, "UTF-8")}")
+                        if (noembed != null) {
+                            runCatching {
+                                val o = JSONObject(noembed)
+                                val t = o.optString("title")
+                                if (t.isNotEmpty()) info.title = t
+                                info.thumb = o.optString("thumbnail_url", "")
+                            }
+                        }
+                        val (cob, cobAud) = resolveViaCobalt(url)
+                        if (cob != null) {
+                            info.videoStreams["360p"] = cob
+                            info.audioUrl = cobAud ?: cob
+                            info.useWebEngine = false
+                        } else {
+                            val pageHtml = httpGet(url)
+                            val ogMedia = pageHtml?.let {
+                                Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                    ?: Regex("property=\"og:audio\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                                    ?: Regex("<(?:video|audio|source)[^>]+src=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
+                            }?.replace("&amp;", "&")
+                            if (info.title == site && pageHtml != null) {
+                                Regex("<title[^>]*>([^<]+)</title>", RegexOption.IGNORE_CASE).find(pageHtml)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                                    info.title = it
+                                }
+                            }
+                            if (!ogMedia.isNullOrEmpty() && ogMedia.startsWith("http")) {
+                                info.videoStreams["360p"] = ogMedia
+                                info.audioUrl = ogMedia
+                                info.useWebEngine = false
+                            } else {
+                                info.useWebEngine = true
+                                info.webEmbedUrl = url
+                            }
+                        }
                     }
                 }
             }
@@ -755,7 +925,7 @@ class OnlineStreamManager(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false }
+        val btnBack = Button(activity).apply { text = "Navigate up"; isAllCaps = false }
         val densityTop = activity.resources.displayMetrics.density
         val tvTitle = TextView(activity).apply {
             text = "Online Stream"
@@ -958,7 +1128,7 @@ class OnlineStreamManager(
         dialogs.registerChildDialog(dlg)
 
         val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val btnBack = Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
         val tvHeading = TextView(activity).apply { text = "Process Link"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) }
         topBar.addView(btnBack); topBar.addView(tvHeading)
         root.addView(topBar)
@@ -1217,7 +1387,8 @@ class OnlineStreamManager(
             )
             setOnPreparedListener {
                 pDebugTv?.visibility = View.GONE
-                totalDurMs = duration
+                val resDur = (currentResolved?.durationMs ?: 0L).toInt()
+                totalDurMs = if (duration > 1000) duration else resDur
                 if (seekStartMs > 0) seekTo(seekStartMs)
                 dsp.getOnlineBaseSpeed = { curSpeed }
                 dsp.getOnlineBasePitch = { curPitch }
@@ -1380,6 +1551,8 @@ class OnlineStreamManager(
         }
         pDebugTv?.visibility = View.GONE
 
+        val ytId = extractYouTubeId(embedUrl) ?: currentResolved?.originalUrl?.let { extractYouTubeId(it) }
+        var ytWatchFallbackTriggered = false
         fun injectCleanJs(wv: WebView?) {
             val seekSec = seekStartMs / 1000
             val effRate = if (abs(curPitch - 1.0f) < 0.02f) curSpeed.coerceIn(0.25f, 3.0f) else (curSpeed * curPitch).coerceIn(0.25f, 3.0f)
@@ -1410,6 +1583,10 @@ class OnlineStreamManager(
                         + 'video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:999999!important;}';
                       (document.head || document.documentElement).appendChild(st);
                     }
+                    if (location.pathname.indexOf('/embed/') === 0) {
+                      var errEl = document.querySelector('.ytp-error');
+                      if (errEl && errEl.offsetHeight > 0) return 'YT_EMBED_ERR';
+                    }
                     var v = document.querySelector('video,audio');
                     if (v) {
                       v.playsInline = true;
@@ -1423,10 +1600,16 @@ class OnlineStreamManager(
                       if (v.paused && window._lpWantPlay) { v.play().catch(function(){}); }
                     }
                   } catch(e){}
+                  return 'OK';
                 })();
             """.trimIndent()
-            wv?.evaluateJavascript(js, null)
-            dsp.applyAudioFxToSession(0)
+            wv?.evaluateJavascript(js) { res ->
+                if (res?.contains("YT_EMBED_ERR") == true && ytId != null && !ytWatchFallbackTriggered) {
+                    ytWatchFallbackTriggered = true
+                    wv.loadUrl("https://m.youtube.com/watch?v=$ytId")
+                }
+            }
+            applyWebEqJs(dsp.state.enabled, dsp.state.bands, dsp.state.custom["vol"] ?: 0f)
         }
 
         if (webPlayer == null) {
@@ -1449,7 +1632,10 @@ class OnlineStreamManager(
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val u = request?.url?.toString() ?: return false
-                        if (u.contains("m.youtube.com/watch") || u.contains("www.youtube.com/watch") || u.startsWith("vnd.youtube:") || u.startsWith("intent://")) {
+                        if (u.startsWith("vnd.youtube:") || u.startsWith("intent://")) {
+                            return true
+                        }
+                        if (!ytWatchFallbackTriggered && (u.contains("m.youtube.com/watch") || u.contains("www.youtube.com/watch"))) {
                             return true
                         }
                         if (u.startsWith("http://") || u.startsWith("https://")) return false
@@ -1468,7 +1654,6 @@ class OnlineStreamManager(
         pWebHost?.removeAllViews()
         webPlayer?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         pWebHost?.addView(webPlayer)
-        val ytId = extractYouTubeId(embedUrl) ?: currentResolved?.originalUrl?.let { extractYouTubeId(it) }
         if (ytId != null) {
             val startParam = if (seekStartMs > 0) "&start=${seekStartMs / 1000}" else ""
             val directEmbed = "https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0&fs=0&disablekb=1&iv_load_policy=3$startParam"
@@ -1561,7 +1746,7 @@ class OnlineStreamManager(
                             }
                             val dx2 = r2LastX - r2StartX
                             val dy2 = r2LastY - r2StartY
-                            val thr = 32f * d
+                            val thr = 22f * d
                             val gKey = when {
                                 abs(dy2) >= thr && abs(dy2) >= abs(dx2) -> if (dy2 < 0) "swipe_up" else "swipe_down"
                                 abs(dx2) >= thr && abs(dx2) > abs(dy2) -> if (dx2 < 0) "swipe_left" else "swipe_right"
@@ -2045,7 +2230,7 @@ class OnlineStreamManager(
                             }
                             val dx2 = m2LastX - m2StartX
                             val dy2 = m2LastY - m2StartY
-                            val thr = 32f * d
+                            val thr = 22f * d
                             if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
                                 m2Handled = true
                                 executeOnlineGesture(if (dy2 < 0) "swipe_up" else "swipe_down")
@@ -2062,7 +2247,7 @@ class OnlineStreamManager(
                             if (!m2Handled) {
                                 val dx2 = m2LastX - m2StartX
                                 val dy2 = m2LastY - m2StartY
-                                val thr = 32f * d
+                                val thr = 22f * d
                                 if (abs(dy2) >= thr && abs(dy2) >= abs(dx2)) {
                                     executeOnlineGesture(if (dy2 < 0) "swipe_up" else "swipe_down")
                                 } else if (abs(dx2) >= thr && abs(dx2) > abs(dy2)) {
@@ -2094,13 +2279,13 @@ class OnlineStreamManager(
                                 return@setOnTouchListener true
                             }
                             val dx = ev.rawX - mDownX; val dy = ev.rawY - mDownY
-                            if (!srOn && abs(dy) > abs(dx) * 1.15f && abs(dy) > 32f * d) {
+                            if (abs(dy) > abs(dx) * 1.15f && abs(dy) > 22f * d) {
                                 if (executeOnlineGesture(if (dy < 0) "swipe_up" else "swipe_down")) {
                                     mScrub = false
                                     return@setOnTouchListener true
                                 }
                             }
-                            if (!srOn && abs(dx) > abs(dy) * 1.15f && abs(dx) > 32f * d) {
+                            if (abs(dx) > abs(dy) * 1.15f && abs(dx) > 22f * d) {
                                 if (executeOnlineGesture(if (dx < 0) "swipe_left" else "swipe_right")) {
                                     mScrub = false
                                     return@setOnTouchListener true
@@ -2139,52 +2324,8 @@ class OnlineStreamManager(
                     else -> false
                 }
             }
-            val scrollDelegate = object : View.AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.isScrollable = true
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
-                    }
-                }
-                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
-                    if (onlineScreenLocked) return false
-                    when (action) {
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
-                            return executeOnlineGesture("swipe_up") || run { playNext(); true }
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
-                            return executeOnlineGesture("swipe_down") || run { playPrev(); true }
-                        }
-                        else -> {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                when (action) {
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> {
-                                        return executeOnlineGesture("swipe_down") || run { playPrev(); true }
-                                    }
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> {
-                                        return executeOnlineGesture("swipe_up") || run { playNext(); true }
-                                    }
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> {
-                                        return executeOnlineGesture("swipe_left") || run { seekBy(-config.getRewindIntervalMs().toInt()); true }
-                                    }
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> {
-                                        return executeOnlineGesture("swipe_right") || run { seekBy(config.getForwardIntervalMs().toInt()); true }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return super.performAccessibilityAction(host, action, args)
-                }
-            }
-            touchOverlay.accessibilityDelegate = scrollDelegate
-            root.accessibilityDelegate = scrollDelegate
+            touchOverlay.accessibilityDelegate = null
+            root.accessibilityDelegate = null
         }
         midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg); midBox.addView(touchOverlay)
         touchOverlay.bringToFront()
@@ -2197,10 +2338,26 @@ class OnlineStreamManager(
         playerDlg = dlg
         dialogs.registerChildDialog(dlg)
         dlg.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN && onlineScreenLocked) {
-                btnUnlock.announceForAccessibility("Screen is locked. Long press Unlock Screen button to unlock.")
-                player.safeVibrate(25L)
-                return@setOnKeyListener true
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (onlineScreenLocked) {
+                    if (keyCode == KeyEvent.KEYCODE_BACK) {
+                        btnUnlock.announceForAccessibility("Screen is locked. Long press Unlock Screen longer to unlock.")
+                        player.safeVibrate(25L)
+                        return@setOnKeyListener true
+                    }
+                }
+                when (keyCode) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_NEXT,
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                    KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                    KeyEvent.KEYCODE_MEDIA_REWIND,
+                    KeyEvent.KEYCODE_HEADSETHOOK -> {
+                        if (dispatchOnlineStreamMediaKey(keyCode)) return@setOnKeyListener true
+                    }
+                }
             }
             false
         }
@@ -2233,12 +2390,15 @@ class OnlineStreamManager(
             var uRun: Runnable? = null
             btnUnlock.setOnClickListener {
                 if (uUnlocked) { uUnlocked = false; return@setOnClickListener }
-                btnUnlock.announceForAccessibility("Hold Unlock Screen button to unlock")
+                btnUnlock.announceForAccessibility("Hold Unlock Screen longer to unlock")
                 player.safeVibrate(15L)
             }
             btnUnlock.setOnLongClickListener {
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+                if (am?.isTouchExplorationEnabled != true) return@setOnLongClickListener false
                 uRun?.let { handler.removeCallbacks(it) }
                 uUnlocked = true
+                player.safeVibrate(35L)
                 setOnlineScreenLocked(false)
                 true
             }
@@ -2248,9 +2408,10 @@ class OnlineStreamManager(
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         uDownX = ev.rawX; uDownY = ev.rawY; uUnlocked = false
+                        player.safeVibrate(18L)
                         uRun?.let { handler.removeCallbacks(it) }
-                        val r = Runnable { uUnlocked = true; setOnlineScreenLocked(false) }
-                        uRun = r; handler.postDelayed(r, 650L); false
+                        val r = Runnable { uUnlocked = true; player.safeVibrate(35L); setOnlineScreenLocked(false) }
+                        uRun = r; handler.postDelayed(r, 1600L); false
                     }
                     MotionEvent.ACTION_MOVE -> {
                         if (sqrt((ev.rawX - uDownX) * (ev.rawX - uDownX) + (ev.rawY - uDownY) * (ev.rawY - uDownY)) > 28f * d) {
@@ -2330,7 +2491,7 @@ class OnlineStreamManager(
         }
         lateinit var dlg: android.app.Dialog
         val topRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnClose = Button(activity).apply { text = "Close"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val btnClose = Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
         val tvTitle = TextView(activity).apply {
             text = "Playback Queue (${queue.size})"
             setTextColor(Color.WHITE); textSize = 16f; setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
@@ -2631,7 +2792,17 @@ class OnlineStreamManager(
             if (!wasPlaying && runCatching { mp?.isPlaying == true }.getOrDefault(false)) {
                 runCatching { mp?.pause() }
             }
-            runCatching { mp?.audioSessionId?.let { sid -> dsp.updateRateLoudnessMakeup(sid, safeSpd, safePtc) } }
+            runCatching {
+                mp?.audioSessionId?.let { sid ->
+                    dsp.updateRateLoudnessMakeup(sid, safeSpd, safePtc)
+                    dsp.applyAudioFxToSession(sid)
+                    handler.postDelayed({
+                        if (!useWeb && mp != null && isOnlineStreamActive) {
+                            runCatching { dsp.applyAudioFxToSession(mp!!.audioSessionId) }
+                        }
+                    }, 60L)
+                }
+            }
         } else if (useWeb) {
             val keepPitch = abs(safePtc - 1.0f) < 0.02f
             val webRate = if (keepPitch) safeSpd else (safeSpd * safePtc).coerceIn(0.25f, 3.0f)

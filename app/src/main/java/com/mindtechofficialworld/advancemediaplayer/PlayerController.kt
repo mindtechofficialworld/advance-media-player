@@ -482,6 +482,11 @@ class PlayerController(
     }
 
     fun scanFolderMedia(folderPath: String): List<TrackQueueItem> {
+        config.cachedFolderTracks[folderPath]?.let { cached ->
+            if (cached.isNotEmpty()) {
+                return cached.filter { !config.isPathPendingDelete(it.filePath) }
+            }
+        }
         if (folderPath == "__ALL_AUDIO__" || folderPath == "__ALL_VIDEO__" || folderPath == "__ALL_MEDIA__") {
             val fType = when (folderPath) {
                 "__ALL_AUDIO__" -> "audio"
@@ -490,26 +495,52 @@ class PlayerController(
             }
             val hidden = config.loadHiddenFoldersMap()
             val folders = config.scanAllDeviceMediaFolders(fType, false).filter { !hidden.contains(it.path) }
+            val cachedAll = config.cachedFolderTracks[folderPath]
+            if (!cachedAll.isNullOrEmpty()) {
+                return cachedAll.filter { !config.isPathPendingDelete(it.filePath) }
+            }
             val out = mutableListOf<TrackQueueItem>()
             for (fld in folders) {
-                File(fld.path).listFiles()?.forEach { f ->
-                    if (f.isFile && !config.isPathPendingDelete(f.absolutePath)) {
-                        val mt = config.getMediaTypeByExt(f.name)
-                        if (mt != null && (fType == "all" || mt == fType)) {
-                            out.add(TrackQueueItem(f.name, f.absolutePath, "folder"))
+                val cachedSub = config.cachedFolderTracks[fld.path]
+                if (!cachedSub.isNullOrEmpty()) {
+                    for (t in cachedSub) {
+                        if (!config.isPathPendingDelete(t.filePath)) {
+                            val mt = config.getMediaTypeByExt(t.displayName)
+                            if (mt != null && (fType == "all" || mt == fType)) out.add(t)
+                        }
+                    }
+                } else {
+                    File(fld.path).listFiles()?.forEach { f ->
+                        if (f.isFile && !config.isPathPendingDelete(f.absolutePath)) {
+                            val mt = config.getMediaTypeByExt(f.name)
+                            if (mt != null && (fType == "all" || mt == fType)) {
+                                config.cachedTrackMeta.putIfAbsent(
+                                    f.absolutePath,
+                                    CachedTrackMeta(f.lastModified(), f.length(), mt)
+                                )
+                                out.add(TrackQueueItem(f.name, f.absolutePath, "folder"))
+                            }
                         }
                     }
                 }
             }
+            config.cachedFolderTracks[folderPath] = out
             return out
         }
         val dir = File(folderPath)
         if (!dir.exists() || !dir.isDirectory) return emptyList()
-        return dir.listFiles()?.mapNotNull { f ->
-            if (f.isFile && !config.isPathPendingDelete(f.absolutePath) && config.getMediaTypeByExt(f.name) != null) {
+        val items = dir.listFiles()?.mapNotNull { f ->
+            val mt = if (f.isFile) config.getMediaTypeByExt(f.name) else null
+            if (mt != null && !config.isPathPendingDelete(f.absolutePath)) {
+                config.cachedTrackMeta.putIfAbsent(
+                    f.absolutePath,
+                    CachedTrackMeta(f.lastModified(), f.length(), mt)
+                )
                 TrackQueueItem(f.name, f.absolutePath, "folder")
             } else null
         } ?: emptyList()
+        config.cachedFolderTracks[folderPath] = items
+        return items
     }
 
     // --- Video Surface & Orientation ---
@@ -919,11 +950,10 @@ class PlayerController(
                 updateVideoSurfaceSize()
             }
 
-            val plan = dsp.computeReverbPlan()
             dsp.applyAudioFxToSession(mediaPlayer?.audioSessionId ?: 0)
             dsp.applyRateToActiveTarget()
 
-            if (plan != null) {
+            if (dsp.needsLocalPcmEngine()) {
                 mediaPlayer?.setVolume(0f, 0f)
                 if (isCurrentTrackVideo) {
                     mediaPlayer?.start()
@@ -934,6 +964,13 @@ class PlayerController(
                 applyEffectiveMediaVolume()
                 mediaPlayer?.start()
                 isPlaying = true
+                val sid = mediaPlayer?.audioSessionId ?: 0
+                dsp.applyAudioFxToSession(sid)
+                handler.postDelayed({
+                    if (isPlaying && !dsp.isEngineMode && mediaPlayer != null) {
+                        dsp.applyAudioFxToSession(mediaPlayer?.audioSessionId ?: 0)
+                    }
+                }, 65L)
             }
             dsp.syncBackgroundAmbient(true)
 
@@ -1537,14 +1574,17 @@ class PlayerController(
         val ms = MediaSession(activity, "AdvanceMediaPlayerSession")
         ms.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
         ms.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() { if (!isPlaying) stopPauseButtonClicked(true) }
-            override fun onPause() { if (isPlaying) stopPauseButtonClicked(true) }
-            override fun onSkipToNext() { playNextTrack() }
-            override fun onSkipToPrevious() { playPreviousTrack() }
-            override fun onFastForward() { fastForward10Seconds() }
-            override fun onRewind() { rewind10Seconds() }
-            override fun onStop() { stopCurrentPlayback() }
-            override fun onSeekTo(pos: Long) { seekToPosition(pos.toInt()) }
+            override fun onPlay() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_PLAY, true) }
+            override fun onPause() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_PAUSE, true) }
+            override fun onSkipToNext() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_NEXT, true) }
+            override fun onSkipToPrevious() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_PREVIOUS, true) }
+            override fun onFastForward() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD, true) }
+            override fun onRewind() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_REWIND, true) }
+            override fun onStop() { dispatchMediaKeyAction(KeyEvent.KEYCODE_MEDIA_STOP, true) }
+            override fun onSeekTo(pos: Long) {
+                if (isOnlineStreamActive()) return
+                seekToPosition(pos.toInt())
+            }
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
                 val ke = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
@@ -1553,7 +1593,8 @@ class PlayerController(
                     mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                 }
                 if (ke != null && ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
-                    return dispatchMediaKeyAction(ke.keyCode)
+                    val isTransport = ke.keyCode != KeyEvent.KEYCODE_HEADSETHOOK
+                    if (dispatchMediaKeyAction(ke.keyCode, isTransport)) return true
                 }
                 return super.onMediaButtonEvent(mediaButtonIntent)
             }
@@ -1572,7 +1613,8 @@ class PlayerController(
                 PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
                     PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
                     PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_FAST_FORWARD or
-                    PlaybackState.ACTION_REWIND or PlaybackState.ACTION_SEEK_TO
+                    PlaybackState.ACTION_REWIND or PlaybackState.ACTION_SEEK_TO or
+                    PlaybackState.ACTION_STOP
             )
             .setState(stateCode, currentPosition.toLong(), playbackSpeed)
             .build()
@@ -1586,12 +1628,12 @@ class PlayerController(
         }
     }
 
-    fun dispatchMediaKeyAction(keyCode: Int): Boolean {
+    fun dispatchMediaKeyAction(keyCode: Int, fromTransport: Boolean = false): Boolean {
         val now = System.currentTimeMillis()
         if (now - lastMediaGestureAtMs < 200L) return true
         lastMediaGestureAtMs = now
         if (isOnlineStreamActive() && onOnlineStreamMediaKey?.invoke(keyCode) == true) return true
-        if (!config.isHeadphoneControlEnabled()) return false
+        if (!fromTransport && !config.isHeadphoneControlEnabled()) return false
         return when (keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
                 stopPauseButtonClicked(true); true
@@ -1623,6 +1665,10 @@ class PlayerController(
 
     // --- Receivers & Shake Sensor ---
     fun registerReceivers() {
+        MediaPlaybackService.onServiceAction = { kc -> dispatchMediaKeyAction(kc, true) }
+        MediaPlaybackService.onServiceSeek = { pos ->
+            if (!isOnlineStreamActive()) seekToPosition(pos.toInt())
+        }
         if (headphoneReceiver == null) {
             headphoneReceiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -1672,7 +1718,7 @@ class PlayerController(
                             intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                         }
                         if (ke != null && ke.action == KeyEvent.ACTION_DOWN) {
-                            dispatchMediaKeyAction(ke.keyCode)
+                            dispatchMediaKeyAction(ke.keyCode, false)
                         }
                     }
                 }
@@ -1875,19 +1921,17 @@ class PlayerController(
                     g2Done = false
                     if (handled) return true
                 }
-                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-                val srOn = am?.isTouchExplorationEnabled == true
-                if (!srOn && !holdActive && !cIgnoreSwipe) {
+                if (!holdActive && !cIgnoreSwipe) {
                     val dx = ev.rawX - cDownX
                     val dy = ev.rawY - cDownY
                     val absDx = abs(dx)
                     val absDy = abs(dy)
                     val dt = System.currentTimeMillis() - cDownAt
                     val velX = (absDx / max(1L, dt).toFloat()) * 1000f
-                    val thr = 24f * density
-                    if (absDy >= thr && absDy > absDx * 1.1f && dt <= 550L) {
+                    val thr = 22f * density
+                    if (absDy >= thr && absDy > absDx * 1.1f && dt <= 900L) {
                         if (fireGestureOnce(if (dy < 0) "swipe_up" else "swipe_down")) return true
-                    } else if (absDx >= thr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 480L || velX >= 200f * density)) {
+                    } else if (absDx >= thr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 750L || velX >= 150f * density)) {
                         if (fireGestureOnce(if (dx > 0) "swipe_right" else "swipe_left")) return true
                     }
                 }
@@ -2128,16 +2172,14 @@ class PlayerController(
                             safeVibrate(25L)
                             return@setOnTouchListener true
                         }
-                        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
-                        val isTouchExplore = am?.isTouchExplorationEnabled == true
-                        if (!isTouchExplore && ev.actionMasked == MotionEvent.ACTION_UP && config.isGestureControlsEnabled()) {
+                        if (ev.actionMasked == MotionEvent.ACTION_UP && config.isGestureControlsEnabled()) {
                             val dxF = ev.rawX - downX
                             val dyF = ev.rawY - downY
                             val absDx = abs(dxF); val absDy = abs(dyF)
                             val dt = playingLastUpMs - downAt
                             val velX = (absDx / max(1L, dt).toFloat()) * 1000f
-                            val swipeThr = 24f * density
-                            if (absDy >= swipeThr && absDy > absDx * 1.1f) {
+                            val swipeThr = 22f * density
+                            if (absDy >= swipeThr && absDy > absDx * 1.1f && dt <= 900L) {
                                 val gKey = if (dyF < 0) "swipe_up" else "swipe_down"
                                 if (fireGestureOnce(gKey)) {
                                     scrubActive = false
@@ -2145,7 +2187,7 @@ class PlayerController(
                                     idStartTime?.text = formatTime(currentPosition)
                                     return@setOnTouchListener true
                                 }
-                            } else if (absDx >= swipeThr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 520L || velX >= 180f * density)) {
+                            } else if (absDx >= swipeThr && absDx > absDy * 1.1f && (config.getSlideSeekMode() == "off" || dt <= 750L || velX >= 150f * density)) {
                                 val gKey = if (dxF > 0) "swipe_right" else "swipe_left"
                                 if (fireGestureOnce(gKey)) {
                                     scrubActive = false
@@ -2167,6 +2209,8 @@ class PlayerController(
                             return@setOnTouchListener true
                         }
                         scrubActive = false
+                        val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                        val isTouchExplore = am?.isTouchExplorationEnabled == true
                         val now = System.currentTimeMillis()
                         if (!isTouchExplore && !moved && now - lastTapAt < 320L && abs(ev.rawX - lastTapX) < 60f * density) {
                             lastTapAt = 0L
@@ -2190,44 +2234,8 @@ class PlayerController(
             }
 
             playingArea.isFocusable = true
-            val scrollDelegate = object : View.AccessibilityDelegate() {
-                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
-                    super.onInitializeAccessibilityNodeInfo(host, info)
-                    info.isScrollable = true
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
-                    info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT)
-                        info.addAction(android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT)
-                    }
-                }
-                override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
-                    if (isPlayerScreenLocked) return false
-                    when (action) {
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
-                            return fireGestureOnce("swipe_up")
-                        }
-                        android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD.id -> {
-                            return fireGestureOnce("swipe_down")
-                        }
-                        else -> {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                                when (action) {
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> return fireGestureOnce("swipe_down")
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_up")
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> return fireGestureOnce("swipe_left")
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> return fireGestureOnce("swipe_right")
-                                }
-                            }
-                        }
-                    }
-                    return super.performAccessibilityAction(host, action, args)
-                }
-            }
-            playingArea.accessibilityDelegate = scrollDelegate
-            layoutPlayerView?.accessibilityDelegate = scrollDelegate
+            playingArea.accessibilityDelegate = null
+            layoutPlayerView?.accessibilityDelegate = null
         }
 
         // Accessibility (TalkBack / Jieshuo) SeekBar swipe up/down & volume scrubbing
@@ -2382,7 +2390,7 @@ class PlayerController(
             }
         }
 
-        // Unlock Screen requires a deliberate long press (650ms hold or accessibility long click)
+        // Unlock Screen requires a deliberate long press (1600ms hold or accessibility long click)
         btnUnlockScreen?.let { ub ->
             val uDensity = activity.resources.displayMetrics.density
             var uDownX = 0f
@@ -2396,12 +2404,16 @@ class PlayerController(
                     uUnlockedThisHold = false
                     return@setOnClickListener
                 }
-                ub.announceForAccessibility("Hold Unlock Screen button to unlock")
+                ub.announceForAccessibility("Hold Unlock Screen longer to unlock")
                 safeVibrate(15L)
             }
             ub.setOnLongClickListener {
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                val srOn = am?.isTouchExplorationEnabled == true
+                if (!srOn) return@setOnLongClickListener false
                 uHoldRun?.let { handler.removeCallbacks(it) }
                 uUnlockedThisHold = true
+                safeVibrate(35L)
                 setPlayerScreenLocked(false)
                 true
             }
@@ -2414,13 +2426,15 @@ class PlayerController(
                         uDownX = ev.rawX
                         uDownY = ev.rawY
                         uUnlockedThisHold = false
+                        safeVibrate(18L)
                         uHoldRun?.let { handler.removeCallbacks(it) }
                         val r = Runnable {
                             uUnlockedThisHold = true
+                            safeVibrate(35L)
                             setPlayerScreenLocked(false)
                         }
                         uHoldRun = r
-                        handler.postDelayed(r, 650L)
+                        handler.postDelayed(r, 1600L)
                         false
                     }
                     MotionEvent.ACTION_MOVE -> {

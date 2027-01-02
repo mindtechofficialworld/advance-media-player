@@ -9,7 +9,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
+import android.support.v4.media.session.PlaybackStateCompat
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.media.app.NotificationCompat.MediaStyle
@@ -28,6 +30,7 @@ class MediaPlaybackService : Service() {
         const val ACTION_CLOSE = "com.mindtechofficialworld.advancemediaplayer.ACTION_CLOSE"
 
         var onServiceAction: ((Int) -> Unit)? = null
+        var onServiceSeek: ((Long) -> Unit)? = null
 
         fun startOrUpdate(context: Context, title: String, isPlaying: Boolean) {
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
@@ -58,6 +61,41 @@ class MediaPlaybackService : Service() {
         super.onCreate()
         ensureChannel()
         compatSession = MediaSessionCompat(this, "AdvanceMediaPlayerNotif").apply {
+            setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPlay() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_PLAY) }
+                override fun onPause() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_PAUSE) }
+                override fun onSkipToNext() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_NEXT) }
+                override fun onSkipToPrevious() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_PREVIOUS) }
+                override fun onFastForward() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) }
+                override fun onRewind() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_REWIND) }
+                override fun onStop() { sendMediaKeyBroadcast(KeyEvent.KEYCODE_MEDIA_STOP) }
+                override fun onSeekTo(pos: Long) { onServiceSeek?.invoke(pos) }
+                override fun onMediaButtonEvent(mediaButtonEvent: Intent): Boolean {
+                    val ke = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (ke != null && ke.action == KeyEvent.ACTION_DOWN && ke.repeatCount == 0) {
+                        onServiceAction?.invoke(ke.keyCode)
+                        return true
+                    }
+                    return super.onMediaButtonEvent(mediaButtonEvent)
+                }
+            })
+            setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(
+                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
+                            PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_FAST_FORWARD or
+                            PlaybackStateCompat.ACTION_REWIND or PlaybackStateCompat.ACTION_STOP or
+                            PlaybackStateCompat.ACTION_SEEK_TO
+                    )
+                    .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1.0f)
+                    .build()
+            )
             isActive = true
         }
     }
@@ -81,6 +119,30 @@ class MediaPlaybackService : Service() {
         }
         val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Advance Media Player"
         val isPlaying = intent?.getBooleanExtra(EXTRA_PLAYING, false) ?: false
+        compatSession?.apply {
+            isActive = true
+            setMetadata(
+                MediaMetadataCompat.Builder()
+                    .putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
+                    .build()
+            )
+            setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(
+                        PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
+                            PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_FAST_FORWARD or
+                            PlaybackStateCompat.ACTION_REWIND or PlaybackStateCompat.ACTION_STOP or
+                            PlaybackStateCompat.ACTION_SEEK_TO
+                    )
+                    .setState(
+                        if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+                        PlaybackStateCompat.PLAYBACK_POSITION_UNKNOWN,
+                        1.0f
+                    )
+                    .build()
+            )
+        }
         val notif = buildNotification(title, isPlaying)
         runCatching {
             startForeground(NOTIF_ID, notif)
@@ -90,11 +152,6 @@ class MediaPlaybackService : Service() {
 
     private fun sendMediaKeyBroadcast(keyCode: Int) {
         onServiceAction?.invoke(keyCode)
-        val intent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
-            setPackage(packageName)
-            putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-        }
-        sendBroadcast(intent)
     }
 
     private fun ensureChannel() {

@@ -2,10 +2,14 @@ package com.mindtechofficialworld.advancemediaplayer
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioManager
 import android.os.Environment
+import android.os.SystemClock
 import android.os.Vibrator
 import android.provider.MediaStore
 import android.provider.Settings
+import android.view.SoundEffectConstants
+import android.view.View
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
@@ -19,6 +23,12 @@ data class MediaFolderItem(
     var latestTime: Long = 0L,
     var totalSize: Long = 0L,
     val isVirtualAll: Boolean = false
+)
+
+data class CachedTrackMeta(
+    val lastModified: Long,
+    val size: Long,
+    val mediaType: String
 )
 
 data class PlaylistData(
@@ -81,13 +91,61 @@ class ConfigManager(private val context: Context) {
         context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }.getOrNull()
 
+    private val audioManagerForClicks: AudioManager? = runCatching {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    }.getOrNull()
+
     val cachedFolderScan = ConcurrentHashMap<String, MutableList<MediaFolderItem>>()
+    val cachedFolderTracks = ConcurrentHashMap<String, List<TrackQueueItem>>()
+    val cachedTrackMeta = ConcurrentHashMap<String, CachedTrackMeta>()
+    @Volatile var lastFolderScanAtMs: Long = 0L
+    @Volatile private var lastClickSoundAtMs: Long = 0L
+
     var cachedHiddenMap: MutableSet<String>? = null
     var cachedDisabledExtsMap: MutableSet<String>? = null
     val pendingDeletePaths = ConcurrentHashMap<String, Boolean>()
 
     var folderSortMode: String = getSavedFolderSort()
     var fileSortMode: String = getSavedFileSort()
+
+    fun playClickSound(view: View? = null) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastClickSoundAtMs < 45L) return
+        lastClickSoundAtMs = now
+        runCatching {
+            val enabled = Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.SOUND_EFFECTS_ENABLED,
+                1
+            ) != 0
+            if (!enabled) return
+            if (view != null && view.isSoundEffectsEnabled) {
+                view.playSoundEffect(SoundEffectConstants.CLICK)
+            } else {
+                audioManagerForClicks?.playSoundEffect(AudioManager.FX_KEY_CLICK)
+            }
+        }
+    }
+
+    fun getFileLastModifiedFast(path: String): Long {
+        cachedTrackMeta[path]?.let { if (it.lastModified > 0L) return it.lastModified }
+        val f = File(path)
+        val lm = runCatching { f.lastModified() }.getOrDefault(0L)
+        val sz = cachedTrackMeta[path]?.size ?: runCatching { f.length() }.getOrDefault(0L)
+        val mt = cachedTrackMeta[path]?.mediaType ?: getMediaTypeByExt(f.name) ?: "audio"
+        cachedTrackMeta[path] = CachedTrackMeta(lm, sz, mt)
+        return lm
+    }
+
+    fun getFileSizeFast(path: String): Long {
+        cachedTrackMeta[path]?.let { if (it.size > 0L) return it.size }
+        val f = File(path)
+        val sz = runCatching { f.length() }.getOrDefault(0L)
+        val lm = cachedTrackMeta[path]?.lastModified ?: runCatching { f.lastModified() }.getOrDefault(0L)
+        val mt = cachedTrackMeta[path]?.mediaType ?: getMediaTypeByExt(f.name) ?: "audio"
+        cachedTrackMeta[path] = CachedTrackMeta(lm, sz, mt)
+        return sz
+    }
 
     fun isPathPendingDelete(p: String?): Boolean {
         if (p.isNullOrEmpty()) return false
@@ -100,6 +158,8 @@ class ConfigManager(private val context: Context) {
 
     fun clearFolderScanCache() {
         cachedFolderScan.clear()
+        cachedFolderTracks.clear()
+        lastFolderScanAtMs = 0L
     }
 
     fun isHomeShowAllFolders(): Boolean = sp.getBoolean("home_show_all_folders", false)
@@ -834,96 +894,132 @@ class ConfigManager(private val context: Context) {
         }
     }
 
+    private val scanLock = Any()
+
     fun scanAllDeviceMediaFolders(filterType: String = "all", forceRefresh: Boolean = false): MutableList<MediaFolderItem> {
         if (!forceRefresh) {
             cachedFolderScan[filterType]?.let { return it.toMutableList() }
         }
 
-        val audioMap = linkedMapOf<String, MediaFolderItem>()
-        val videoMap = linkedMapOf<String, MediaFolderItem>()
-        val allMap = linkedMapOf<String, MediaFolderItem>()
-
-        fun addFileToMaps(path: String?, size: Long, dateAdded: Long, mType: String?) {
-            if (path.isNullOrEmpty() || isPathPendingDelete(path)) return
-            val f = File(path)
-            val parent = f.parent ?: return
-            if (isPathPendingDelete(parent)) return
-            val parentFile = File(parent)
-            if (!parentFile.exists() || !parentFile.isDirectory) return
-            val actualType = mType ?: getMediaTypeByExt(f.name) ?: return
-
-            fun upsert(map: LinkedHashMap<String, MediaFolderItem>) {
-                val item = map.getOrPut(parent) {
-                    MediaFolderItem(name = parentFile.name.ifEmpty { parent }, path = parent)
-                }
-                item.count++
-                item.totalSize += size
-                if (dateAdded > item.latestTime) item.latestTime = dateAdded
+        synchronized(scanLock) {
+            if (!forceRefresh) {
+                cachedFolderScan[filterType]?.let { return it.toMutableList() }
             }
 
-            upsert(allMap)
-            if (actualType == "audio") upsert(audioMap)
-            if (actualType == "video") upsert(videoMap)
-        }
+            val audioMap = linkedMapOf<String, MediaFolderItem>()
+            val videoMap = linkedMapOf<String, MediaFolderItem>()
+            val allMap = linkedMapOf<String, MediaFolderItem>()
+            val perFolderTracks = hashMapOf<String, MutableList<TrackQueueItem>>()
+            val allAudioTracks = mutableListOf<TrackQueueItem>()
+            val allVideoTracks = mutableListOf<TrackQueueItem>()
+            val allCombinedTracks = mutableListOf<TrackQueueItem>()
 
-        fun queryUri(uri: android.net.Uri, expectedType: String) {
-            runCatching {
-                val proj = arrayOf(
-                    MediaStore.MediaColumns.DATA,
-                    MediaStore.MediaColumns.DATE_ADDED,
-                    MediaStore.MediaColumns.SIZE
-                )
-                context.contentResolver.query(uri, proj, null, null, null)?.use { c ->
-                    val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
-                    val dateIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
-                    val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
-                    while (c.moveToNext()) {
-                        val p = if (dataIdx >= 0) c.getString(dataIdx) else null
-                        val d = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
-                        val s = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
-                        if (p != null && getMediaTypeByExt(File(p).name) == expectedType) {
-                            addFileToMaps(p, s, d, expectedType)
+            fun addFileToMaps(path: String?, size: Long, dateAddedSec: Long, dateModSec: Long, mType: String?) {
+                if (path.isNullOrEmpty() || isPathPendingDelete(path)) return
+                val f = File(path)
+                val parent = f.parent ?: return
+                if (isPathPendingDelete(parent)) return
+                val actualType = mType ?: getMediaTypeByExt(f.name) ?: return
+
+                val lmMs = if (dateModSec > 0L) dateModSec * 1000L else dateAddedSec * 1000L
+                cachedTrackMeta[path] = CachedTrackMeta(lmMs, size, actualType)
+                val tItem = TrackQueueItem(f.name, path, "folder")
+                perFolderTracks.getOrPut(parent) { mutableListOf() }.add(tItem)
+                allCombinedTracks.add(tItem)
+                if (actualType == "audio") allAudioTracks.add(tItem)
+                if (actualType == "video") allVideoTracks.add(tItem)
+
+                val sortTime = max(dateModSec, dateAddedSec)
+                fun upsert(map: LinkedHashMap<String, MediaFolderItem>) {
+                    val item = map.getOrPut(parent) {
+                        MediaFolderItem(name = File(parent).name.ifEmpty { parent }, path = parent)
+                    }
+                    item.count++
+                    item.totalSize += size
+                    if (sortTime > item.latestTime) item.latestTime = sortTime
+                }
+
+                upsert(allMap)
+                if (actualType == "audio") upsert(audioMap)
+                if (actualType == "video") upsert(videoMap)
+            }
+
+            fun queryUri(uri: android.net.Uri, expectedType: String) {
+                runCatching {
+                    val proj = arrayOf(
+                        MediaStore.MediaColumns.DATA,
+                        MediaStore.MediaColumns.DATE_ADDED,
+                        MediaStore.MediaColumns.DATE_MODIFIED,
+                        MediaStore.MediaColumns.SIZE
+                    )
+                    context.contentResolver.query(uri, proj, null, null, null)?.use { c ->
+                        val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                        val dateIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+                        val modIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                        val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        while (c.moveToNext()) {
+                            val p = if (dataIdx >= 0) c.getString(dataIdx) else null
+                            val d = if (dateIdx >= 0) c.getLong(dateIdx) else 0L
+                            val m = if (modIdx >= 0) c.getLong(modIdx) else d
+                            val s = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L
+                            if (p != null) {
+                                val slashIdx = p.lastIndexOf('/')
+                                val fileName = if (slashIdx >= 0) p.substring(slashIdx + 1) else p
+                                if (getMediaTypeByExt(fileName) == expectedType) {
+                                    addFileToMaps(p, s, d, m, expectedType)
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
-        queryUri(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio")
-        queryUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video")
+            queryUri(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, "audio")
+            queryUri(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video")
 
-        if (allMap.isEmpty()) {
-            val skipDirs = setOf("Android", "MIUI", ".thumbnails", "cache", "temp", "logs")
-            fun walkDirFast(dir: File, depth: Int) {
-                if (depth > 3 || !dir.exists() || !dir.isDirectory) return
-                val files = dir.listFiles() ?: return
-                for (f in files) {
-                    val nm = f.name
-                    if (nm.startsWith(".")) continue
-                    if (f.isDirectory) {
-                        if (!skipDirs.contains(nm)) walkDirFast(f, depth + 1)
-                    } else if (f.isFile) {
-                        val mt = getMediaTypeByExt(nm)
-                        if (mt != null) {
-                            addFileToMaps(f.absolutePath, f.length(), f.lastModified() / 1000L, mt)
+            if (allMap.isEmpty()) {
+                val skipDirs = setOf("Android", "MIUI", ".thumbnails", "cache", "temp", "logs")
+                fun walkDirFast(dir: File, depth: Int) {
+                    if (depth > 3 || !dir.exists() || !dir.isDirectory) return
+                    val files = dir.listFiles() ?: return
+                    for (f in files) {
+                        val nm = f.name
+                        if (nm.startsWith(".")) continue
+                        if (f.isDirectory) {
+                            if (!skipDirs.contains(nm)) walkDirFast(f, depth + 1)
+                        } else if (f.isFile) {
+                            val mt = getMediaTypeByExt(nm)
+                            if (mt != null) {
+                                val lmSec = f.lastModified() / 1000L
+                                addFileToMaps(f.absolutePath, f.length(), lmSec, lmSec, mt)
+                            }
                         }
                     }
                 }
+                Environment.getExternalStorageDirectory()?.let { walkDirFast(it, 0) }
             }
-            Environment.getExternalStorageDirectory()?.let { walkDirFast(it, 0) }
-        }
 
-        val audioList = audioMap.values.toMutableList()
-        val videoList = videoMap.values.toMutableList()
-        val allList = allMap.values.toMutableList()
-        cachedFolderScan["audio"] = audioList
-        cachedFolderScan["video"] = videoList
-        cachedFolderScan["all"] = allList
+            cachedFolderTracks.clear()
+            for ((k, v) in perFolderTracks) {
+                cachedFolderTracks[k] = v
+            }
+            cachedFolderTracks["__ALL_AUDIO__"] = allAudioTracks
+            cachedFolderTracks["__ALL_VIDEO__"] = allVideoTracks
+            cachedFolderTracks["__ALL_MEDIA__"] = allCombinedTracks
 
-        return when (filterType) {
-            "audio" -> audioList.toMutableList()
-            "video" -> videoList.toMutableList()
-            else -> allList.toMutableList()
+            val audioList = audioMap.values.toMutableList()
+            val videoList = videoMap.values.toMutableList()
+            val allList = allMap.values.toMutableList()
+            cachedFolderScan["audio"] = audioList
+            cachedFolderScan["video"] = videoList
+            cachedFolderScan["all"] = allList
+            lastFolderScanAtMs = System.currentTimeMillis()
+
+            return when (filterType) {
+                "audio" -> audioList.toMutableList()
+                "video" -> videoList.toMutableList()
+                else -> allList.toMutableList()
+            }
         }
     }
 

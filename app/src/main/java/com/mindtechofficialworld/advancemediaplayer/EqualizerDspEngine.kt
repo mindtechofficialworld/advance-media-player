@@ -20,9 +20,15 @@ import android.media.audiofx.Virtualizer
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.SoundEffectConstants
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
+import android.view.accessibility.AccessibilityManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -179,6 +185,8 @@ class EqualizerDspEngine(
     var onEngineCompleted: (() -> Unit)? = null
     var onSpeak: ((String) -> Unit)? = null
     var onRegisterChildDialog: ((AlertDialog) -> Unit)? = null
+    var onEqualizerGesture: ((String) -> Boolean)? = null
+    var onEqualizerMediaKey: ((Int) -> Boolean)? = null
 
     // Online Stream callbacks
     var getOnlineBaseSpeed: () -> Float = { 1.0f }
@@ -445,9 +453,9 @@ class EqualizerDspEngine(
     }
 
     fun needsLocalPcmEngine(): Boolean {
-        if (onlineSessionId != 0 || isCurrentVideo()) return false
+        if (onlineSessionId != 0) return false
         val (_, ptc) = computeEffectiveRate()
-        return computeReverbPlan() != null || abs(ptc - 1.0f) > 0.03f
+        return computeReverbPlan() != null || (!isCurrentVideo() && abs(ptc - 1.0f) > 0.03f)
     }
 
     private fun applyParamsSafely(applyFn: (PlaybackParams) -> Unit, spd: Float, ptc: Float) {
@@ -472,6 +480,10 @@ class EqualizerDspEngine(
 
     fun updateRateLoudnessMakeup(sessionId: Int, spd: Float, ptc: Float) {
         if (sessionId <= 0) return
+        if (attachedSessionId != sessionId || fxEq == null) {
+            applyAudioFxToSession(sessionId)
+            return
+        }
         val devPtc = abs(ptc - 1.0f)
         val devSpd = abs(spd - 1.0f)
         val makeupMb = if (!isEngineMode && (devPtc > 0.04f || devSpd > 0.04f)) {
@@ -484,10 +496,8 @@ class EqualizerDspEngine(
             for (fx in activeFxList) baseGain += fx.loud
         }
         val totalGain = (baseGain + makeupMb).coerceIn(0, 3200)
-        if (attachedSessionId != sessionId || fxLe == null) {
-            if (totalGain <= 0) return
-            runCatching { fxLe?.release() }
-            runCatching { fxLe = LoudnessEnhancer(sessionId); attachedSessionId = sessionId }
+        if (fxLe == null && totalGain > 0) {
+            runCatching { fxLe = LoudnessEnhancer(sessionId) }
         }
         runCatching {
             fxLe?.let { le ->
@@ -505,18 +515,28 @@ class EqualizerDspEngine(
             onlineRateCb?.invoke(spd, ptc)
             if (onlineSessionId > 0) {
                 applyAudioFxToSession(onlineSessionId)
+                mainHandler.postDelayed({
+                    if (onlineSessionId > 0) applyAudioFxToSession(onlineSessionId)
+                }, 60L)
             }
             return
         }
         if (isEngineMode && engineTrack != null) {
-            // Keep AudioTrack hardware Pitch at 1.0f: clean OLA pitch shifter handles pitch without Sonic buzz
+            // Keep AudioTrack hardware Pitch at 1.0f: SOLA OLA pitch shifter handles pitch smoothly without crackle
             if (abs(lastAppliedSpd - spd) > 0.002f || abs(lastAppliedPtc - 1.0f) > 0.002f) {
                 lastAppliedSpd = spd
                 lastAppliedPtc = 1.0f
                 applyParamsSafely({ pp -> engineTrack?.playbackParams = pp }, spd, 1.0f)
+                engineTrack?.audioSessionId?.takeIf { it > 0 }?.let { sid ->
+                    applyAudioFxToSession(sid)
+                    mainHandler.postDelayed({
+                        val et = engineTrack
+                        if (isEngineMode && et != null && et.audioSessionId == sid) applyAudioFxToSession(sid)
+                    }, 60L)
+                }
             }
             val mp = getMediaPlayer()
-            if (mp != null && isCurrentVideo() && mp.isPlaying) {
+            if (mp != null && isCurrentVideo() && runCatching { mp.isPlaying }.getOrDefault(false)) {
                 applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, 1.0f)
             }
             if (!needsLocalPcmEngine()) {
@@ -526,7 +546,7 @@ class EqualizerDspEngine(
         }
         val mp = getMediaPlayer() ?: return
         val curPath = getCurrentFilePath()
-        if (!isCurrentVideo() && curPath != null && runCatching { mp.isPlaying }.getOrDefault(false) && needsLocalPcmEngine()) {
+        if (curPath != null && runCatching { mp.isPlaying }.getOrDefault(false) && needsLocalPcmEngine()) {
             val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
             syncEngineState(curPath, pos, true)
             return
@@ -535,7 +555,13 @@ class EqualizerDspEngine(
             val wasPlaying = mp.isPlaying
             applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, ptc)
             if (!wasPlaying && mp.isPlaying) mp.pause()
-            applyAudioFxToSession(mp.audioSessionId)
+            val sid = mp.audioSessionId
+            applyAudioFxToSession(sid)
+            mainHandler.postDelayed({
+                if (!isEngineMode && getMediaPlayer() === mp) {
+                    runCatching { applyAudioFxToSession(mp.audioSessionId) }
+                }
+            }, 60L)
         }
     }
 
@@ -921,9 +947,15 @@ class EqualizerDspEngine(
             }
         }
         stopEngineInternal()
+        freeAudioFxSafe()
         if (mp != null) {
             onVolumeUpdateNeeded?.invoke()
             applyAudioFxToSession(mp.audioSessionId)
+            mainHandler.postDelayed({
+                if (!isEngineMode && getMediaPlayer() === mp) {
+                    runCatching { applyAudioFxToSession(mp.audioSessionId) }
+                }
+            }, 60L)
         }
     }
 
@@ -951,21 +983,71 @@ class EqualizerDspEngine(
         }
     }
 
-    private fun sampleRingCubic(buf: FloatArray, wIdx: Int, cap: Int, delay: Double): Float {
-        var pos = wIdx.toDouble() - delay
-        while (pos < 0.0) pos += cap
-        while (pos >= cap) pos -= cap
-        val i1 = pos.toInt()
-        val t = (pos - i1).toFloat()
-        val i0 = (i1 - 1 + cap) % cap
-        val i2 = (i1 + 1) % cap
-        val i3 = (i1 + 2) % cap
+    private fun sampleRingCubicMask(buf: FloatArray, wIdx: Int, mask: Int, delay: Double): Float {
+        val cap = mask + 1
+        val safeDelay = delay.coerceIn(16.0, cap - 16.0)
+        var pos = wIdx.toDouble() - safeDelay
+        if (pos < 0.0) pos += cap
+        if (pos >= cap) pos -= cap
+        val i1 = pos.toInt() and mask
+        val t = (pos - pos.toInt()).toFloat()
+        val i0 = (i1 - 1) and mask
+        val i2 = (i1 + 1) and mask
+        val i3 = (i1 + 2) and mask
         val y0 = buf[i0]; val y1 = buf[i1]; val y2 = buf[i2]; val y3 = buf[i3]
         val c0 = y1
         val c1 = 0.5f * (y2 - y0)
         val c2 = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
         val c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2)
         return ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    private fun softKneePcm(v: Float): Short {
+        if (v.isNaN() || v.isInfinite()) return 0
+        val s = v * 32767f
+        val limited = when {
+            s > 28000f -> {
+                val x = (s - 28000f) / 4700f
+                28000f + 4700f * x / (1f + x)
+            }
+            s < -28000f -> {
+                val x = (-s - 28000f) / 4700f
+                -(28000f + 4700f * x / (1f + x))
+            }
+            else -> s
+        }
+        return limited.coerceIn(-32767f, 32767f).toInt().toShort()
+    }
+
+    private fun findSolaAlignOffset(
+        ring: FloatArray,
+        wIdx: Int,
+        mask: Int,
+        nomDelay: Int,
+        refDelay: Int,
+        searchSpan: Int
+    ): Double {
+        var bestShift = 0
+        var bestCorr = Float.NEGATIVE_INFINITY
+        val cmpLen = 72
+        var shift = 0
+        while (shift <= searchSpan) {
+            val candD = nomDelay + shift
+            var corr = 0f
+            var k = 0
+            while (k < cmpLen) {
+                val a = ring[(wIdx - refDelay - k) and mask]
+                val b = ring[(wIdx - candD - k) and mask]
+                corr += a * b
+                k += 3
+            }
+            if (corr > bestCorr) {
+                bestCorr = corr
+                bestShift = shift
+            }
+            shift += 3
+        }
+        return bestShift.toDouble()
     }
 
     private fun startEnginePlayback(filePath: String, startPosMs: Long, plan: ReverbPlan) {
@@ -992,6 +1074,7 @@ class EqualizerDspEngine(
         }
 
         val t = Thread {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             val extractor = MediaExtractor()
             var codec: MediaCodec? = null
             var track: AudioTrack? = null
@@ -1057,20 +1140,25 @@ class EqualizerDspEngine(
                     engineTrack = track
                 }
                 val localTrack = track!!
-                applyAudioFxToSession(localTrack.audioSessionId)
                 lastAppliedSpd = initSpd
                 lastAppliedPtc = 1.0f
                 applyParamsSafely({ pp -> localTrack.playbackParams = pp }, initSpd, 1.0f)
+                applyAudioFxToSession(localTrack.audioSessionId)
                 if (engineCancelled || myGen != engineGenId) return@Thread
 
-                // Dual-Tap Sine-Windowed Cubic OLA Pitch Shifter buffers (zero Sonic buzz, zero volume drop)
-                val pRingCap = 8192
+                // Unity-Gain SOLA Phase-Locked Cubic Pitch Shifter (zero stale reads, zero high-pitch crackle)
+                val pRingCap = 16384
+                val pRingMask = pRingCap - 1
                 val pRingL = FloatArray(pRingCap)
                 val pRingR = FloatArray(pRingCap)
                 var pWrite = 0
                 var pPhase = 0.0
-                var pLpL = 0f
-                var pLpR = 0f
+                var pPrev1 = 0.0
+                var pPrev2 = 0.5
+                var alignOff1 = 0.0
+                var alignOff2 = 0.0
+                var pLpL1 = 0f; var pLpL2 = 0f
+                var pLpR1 = 0f; var pLpR2 = 0f
                 var pPrevPtc = 1.0f
 
                 // Schroeder Reverb (RT60 room-scaled combs + pre-delay + unit-gain allpass) + Echo + Chorus + Exciter + Compressor
@@ -1202,22 +1290,28 @@ class EqualizerDspEngine(
 
                             val curPtc = liveEffPitch.coerceIn(0.25f, 3.0f)
                             val doPitchShift = abs(curPtc - 1.0f) > 0.02f
-                            val winLen = (sampleRate * 0.060).coerceIn(512.0, 3600.0)
+                            val minGuard = 24.0
+                            val winLen = (sampleRate * 0.056).coerceIn(512.0, 3400.0)
+                            val searchSpan = (sampleRate / 110).coerceIn(96, 480)
                             val dStep = (1.0 - curPtc.toDouble()) / winLen
-                            val lpAlpha = if (curPtc > 1.35f) (1.0f / curPtc).coerceIn(0.30f, 0.90f) else 1.0f
+                            val lpAlpha = if (curPtc > 1.35f) (1.35f / curPtc).coerceIn(0.28f, 0.92f) else 1.0f
 
                             for (f in 0 until nFrames) {
-                                var l = shortBuf.get(f * channels) / 32768f
-                                var r = if (channels > 1) shortBuf.get(f * channels + 1) / 32768f else l
+                                val rawL = shortBuf.get(f * channels) / 32768f
+                                val rawR = if (channels > 1) shortBuf.get(f * channels + 1) / 32768f else rawL
+                                var l = rawL
+                                var r = rawR
 
                                 if (curPtc > 1.35f) {
-                                    pLpL += lpAlpha * (l - pLpL)
-                                    pLpR += lpAlpha * (r - pLpR)
-                                    pRingL[pWrite] = pLpL
-                                    pRingR[pWrite] = pLpR
+                                    pLpL1 += lpAlpha * (l - pLpL1)
+                                    pLpL2 += lpAlpha * (pLpL1 - pLpL2)
+                                    pLpR1 += lpAlpha * (r - pLpR1)
+                                    pLpR2 += lpAlpha * (pLpR1 - pLpR2)
+                                    pRingL[pWrite] = pLpL2
+                                    pRingR[pWrite] = pLpR2
                                 } else {
-                                    pLpL = l
-                                    pLpR = r
+                                    pLpL1 = l; pLpL2 = l
+                                    pLpR1 = r; pLpR2 = r
                                     pRingL[pWrite] = l
                                     pRingR[pWrite] = r
                                 }
@@ -1226,18 +1320,37 @@ class EqualizerDspEngine(
                                     pPhase -= kotlin.math.floor(pPhase)
                                     val p1 = pPhase
                                     val p2 = if (p1 >= 0.5) p1 - 0.5 else p1 + 0.5
-                                    val w1 = sin(PI * p1).toFloat()
-                                    val w2 = sin(PI * p2).toFloat()
+                                    if (abs(p1 - pPrev1) > 0.5) {
+                                        val refD = (minGuard + p2 * winLen + alignOff2).roundToInt().coerceIn(24, pRingCap - 64)
+                                        val nom1 = (minGuard + p1 * winLen).roundToInt()
+                                        alignOff1 = findSolaAlignOffset(pRingL, pWrite, pRingMask, nom1, refD, searchSpan)
+                                    }
+                                    if (abs(p2 - pPrev2) > 0.5) {
+                                        val refD = (minGuard + p1 * winLen + alignOff1).roundToInt().coerceIn(24, pRingCap - 64)
+                                        val nom2 = (minGuard + p2 * winLen).roundToInt()
+                                        alignOff2 = findSolaAlignOffset(pRingL, pWrite, pRingMask, nom2, refD, searchSpan)
+                                    }
+                                    pPrev1 = p1
+                                    pPrev2 = p2
 
-                                    val d1 = p1 * winLen
-                                    val d2 = p2 * winLen
-                                    l = sampleRingCubic(pRingL, pWrite, pRingCap, d1) * w1 + sampleRingCubic(pRingL, pWrite, pRingCap, d2) * w2
-                                    r = sampleRingCubic(pRingR, pWrite, pRingCap, d1) * w1 + sampleRingCubic(pRingR, pWrite, pRingCap, d2) * w2
+                                    val s1 = sin(PI * p1).toFloat()
+                                    val s2 = sin(PI * p2).toFloat()
+                                    val w1 = s1 * s1
+                                    val w2 = s2 * s2
+
+                                    val d1 = minGuard + p1 * winLen + alignOff1
+                                    val d2 = minGuard + p2 * winLen + alignOff2
+                                    l = sampleRingCubicMask(pRingL, pWrite, pRingMask, d1) * w1 + sampleRingCubicMask(pRingL, pWrite, pRingMask, d2) * w2
+                                    r = sampleRingCubicMask(pRingR, pWrite, pRingMask, d1) * w1 + sampleRingCubicMask(pRingR, pWrite, pRingMask, d2) * w2
                                 } else if (abs(pPrevPtc - 1.0f) > 0.02f) {
                                     pPhase = 0.0
+                                    pPrev1 = 0.0
+                                    pPrev2 = 0.5
+                                    alignOff1 = 0.0
+                                    alignOff2 = 0.0
                                 }
                                 pPrevPtc = curPtc
-                                pWrite = (pWrite + 1) % pRingCap
+                                pWrite = (pWrite + 1) and pRingMask
 
                                 if (curPlan.cmp > 0.01f) {
                                     val pk = max(abs(l), abs(r))
@@ -1330,23 +1443,6 @@ class EqualizerDspEngine(
 
                                 val outL = l * dryGain + wetL
                                 val outR = r * dryGain + wetR
-
-                                fun softKneePcm(v: Float): Short {
-                                    if (v.isNaN() || v.isInfinite()) return 0
-                                    val s = v * 32767f
-                                    val limited = when {
-                                        s > 28000f -> {
-                                            val x = (s - 28000f) / 4700f
-                                            28000f + 4700f * x / (1f + x)
-                                        }
-                                        s < -28000f -> {
-                                            val x = (-s - 28000f) / 4700f
-                                            -(28000f + 4700f * x / (1f + x))
-                                        }
-                                        else -> s
-                                    }
-                                    return limited.coerceIn(-32767f, 32767f).toInt().toShort()
-                                }
                                 outSb.put(softKneePcm(outL))
                                 outSb.put(softKneePcm(outR))
                             }
@@ -1356,6 +1452,7 @@ class EqualizerDspEngine(
                                     engineTrackStarted = true
                                     onVolumeUpdateNeeded?.invoke()
                                     localTrack.play()
+                                    val sidNow = localTrack.audioSessionId
                                     mainHandler.post {
                                         if (myGen == engineGenId && isEngineMode) {
                                             val curMp = getMediaPlayer()
@@ -1365,9 +1462,15 @@ class EqualizerDspEngine(
                                                     if (curMp.isPlaying) curMp.pause()
                                                 }
                                             }
+                                            applyAudioFxToSession(sidNow)
                                             onVolumeUpdateNeeded?.invoke()
                                         }
                                     }
+                                    mainHandler.postDelayed({
+                                        if (myGen == engineGenId && isEngineMode) {
+                                            applyAudioFxToSession(sidNow)
+                                        }
+                                    }, 65L)
                                 }
                                 samplesPlayed += nFrames
                                 enginePosMs = syncedStartMs + (samplesPlayed * 1000L) / max(1, sampleRate)
@@ -1476,7 +1579,7 @@ class EqualizerDspEngine(
             setPadding(0, 0, 0, 8)
         }
         val backBtn = Button(context).apply {
-            text = "Back"
+            text = "Navigate up"
             textSize = 15f
             isAllCaps = false
             setBackgroundColor(cBtn)
@@ -1853,6 +1956,178 @@ class EqualizerDspEngine(
 
         renderTab(0)
         dlg.show()
-        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        dlg.window?.let { win ->
+            win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+            val origCb = win.callback
+            if (origCb != null) {
+                val d = context.resources.displayMetrics.density.coerceAtLeast(1f)
+                var eqDownX = 0f
+                var eqDownY = 0f
+                var eqDownTime = 0L
+                var eqMaxPtrs = 0
+                var eqStartedOnSeekBar = false
+                var eqSrOn = false
+                var eqHandled = false
+                var eqHadMulti = false
+                val eqTracePts = ArrayList<Pair<Float, Float>>(64)
+                val locBuf = IntArray(2)
+
+                fun isTouchInsideSeekBar(v: View?, rx: Float, ry: Float): Boolean {
+                    if (v == null || !v.isShown) return false
+                    if (v is SeekBar) {
+                        v.getLocationOnScreen(locBuf)
+                        val l = locBuf[0].toFloat()
+                        val t = locBuf[1].toFloat()
+                        if (rx >= l && rx <= l + v.width && ry >= t && ry <= t + v.height) return true
+                    }
+                    if (v is ViewGroup) {
+                        for (i in 0 until v.childCount) {
+                            if (isTouchInsideSeekBar(v.getChildAt(i), rx, ry)) return true
+                        }
+                    }
+                    return false
+                }
+
+                win.callback = object : Window.Callback by origCb {
+                    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            when (event.keyCode) {
+                                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                                KeyEvent.KEYCODE_MEDIA_PLAY,
+                                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                                KeyEvent.KEYCODE_MEDIA_NEXT,
+                                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                                KeyEvent.KEYCODE_MEDIA_REWIND,
+                                KeyEvent.KEYCODE_HEADSETHOOK -> {
+                                    onEqualizerMediaKey?.invoke(event.keyCode)
+                                    return true
+                                }
+                            }
+                        }
+                        return origCb.dispatchKeyEvent(event)
+                    }
+
+                    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                        val action = ev.actionMasked
+                        val rx = ev.rawX
+                        val ry = ev.rawY
+                        when (action) {
+                            MotionEvent.ACTION_DOWN -> {
+                                eqDownX = rx; eqDownY = ry
+                                eqDownTime = System.currentTimeMillis()
+                                eqMaxPtrs = ev.pointerCount
+                                eqStartedOnSeekBar = isTouchInsideSeekBar(win.decorView, rx, ry)
+                                val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                                eqSrOn = am != null && am.isEnabled && am.isTouchExplorationEnabled
+                                eqHandled = false
+                                eqHadMulti = ev.pointerCount > 1
+                                eqTracePts.clear()
+                                eqTracePts.add(rx to ry)
+                            }
+                            MotionEvent.ACTION_POINTER_DOWN -> {
+                                if (ev.pointerCount > eqMaxPtrs) eqMaxPtrs = ev.pointerCount
+                                eqHadMulti = true
+                                eqTracePts.clear()
+                            }
+                            MotionEvent.ACTION_MOVE -> {
+                                if (ev.pointerCount > eqMaxPtrs) eqMaxPtrs = ev.pointerCount
+                                if (ev.pointerCount > 1) {
+                                    eqHadMulti = true
+                                    eqTracePts.clear()
+                                } else if (!eqHadMulti) {
+                                    val last = eqTracePts.lastOrNull()
+                                    if (last == null || abs(rx - last.first) + abs(ry - last.second) >= 3f) {
+                                        eqTracePts.add(rx to ry)
+                                    }
+                                }
+                            }
+                            MotionEvent.ACTION_UP -> {
+                                val dx = rx - eqDownX
+                                val dy = ry - eqDownY
+                                val dt = System.currentTimeMillis() - eqDownTime
+                                val thresh = 22f * d
+                                var gestureName: String? = null
+
+                                if (!eqHandled && !eqStartedOnSeekBar && !eqHadMulti && config.isGestureControlsEnabled() && dt <= 1300L && eqTracePts.size >= 2) {
+                                    eqTracePts.add(rx to ry)
+                                    val minLegPx = 20f * d
+                                    val legs = mutableListOf<Pair<String, Float>>()
+                                    var curDir: String? = null
+                                    var legDist = 0f
+                                    for (i in 1 until eqTracePts.size) {
+                                        val sdx = eqTracePts[i].first - eqTracePts[i - 1].first
+                                        val sdy = eqTracePts[i].second - eqTracePts[i - 1].second
+                                        val dist = sqrt(sdx * sdx + sdy * sdy)
+                                        if (dist >= 4f) {
+                                            val dir = when {
+                                                abs(sdy) >= abs(sdx) * 1.05f -> if (sdy > 0) "down" else "up"
+                                                abs(sdx) >= abs(sdy) * 1.05f -> if (sdx > 0) "right" else "left"
+                                                else -> null
+                                            }
+                                            if (dir != null) {
+                                                if (curDir == null) { curDir = dir; legDist = dist }
+                                                else if (curDir == dir) { legDist += dist }
+                                                else {
+                                                    if (legDist >= minLegPx) legs.add(curDir to legDist)
+                                                    curDir = dir; legDist = dist
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (curDir != null && legDist >= minLegPx) legs.add(curDir to legDist)
+                                    if (legs.size >= 2) {
+                                        val candidate = when ("${legs[legs.size - 2].first}_${legs[legs.size - 1].first}") {
+                                            "up_down" -> "swipe_up_down"
+                                            "down_up" -> "swipe_down_up"
+                                            "left_right" -> "swipe_left_right"
+                                            "right_left" -> "swipe_right_left"
+                                            "down_right" -> "swipe_down_right"
+                                            "down_left" -> "swipe_down_left"
+                                            "up_right" -> "swipe_up_right"
+                                            "up_left" -> "swipe_up_left"
+                                            "right_down" -> "swipe_right_down"
+                                            "left_down" -> "swipe_left_down"
+                                            "right_up" -> "swipe_right_up"
+                                            "left_up" -> "swipe_left_up"
+                                            else -> null
+                                        }
+                                        if (candidate != null && config.getGestureAction(candidate) != "none") {
+                                            gestureName = candidate
+                                        }
+                                    }
+                                }
+
+                                if (gestureName == null && !eqHandled && config.isGestureControlsEnabled() &&
+                                    (eqMaxPtrs >= 2 || (eqSrOn && !eqStartedOnSeekBar && dt <= 900L))
+                                ) {
+                                    if (max(abs(dx), abs(dy)) > thresh) {
+                                        val candidate = if (abs(dx) > abs(dy)) {
+                                            if (dx > 0f) "swipe_right" else "swipe_left"
+                                        } else {
+                                            if (dy > 0f) "swipe_down" else "swipe_up"
+                                        }
+                                        if (config.getGestureAction(candidate) != "none") {
+                                            gestureName = candidate
+                                        }
+                                    }
+                                }
+
+                                if (gestureName != null) {
+                                    eqHandled = true
+                                    val cancel = MotionEvent.obtain(ev)
+                                    cancel.action = MotionEvent.ACTION_CANCEL
+                                    origCb.dispatchTouchEvent(cancel)
+                                    cancel.recycle()
+                                    onEqualizerGesture?.invoke(gestureName)
+                                    return true
+                                }
+                            }
+                        }
+                        return origCb.dispatchTouchEvent(ev)
+                    }
+                }
+            }
+        }
     }
 }

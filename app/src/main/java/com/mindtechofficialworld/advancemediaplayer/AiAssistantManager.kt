@@ -487,12 +487,12 @@ class AiAssistantManager(
 
         // Pending media choice disambiguation
         if (pendingMediaChoices.isNotEmpty()) {
-            if (low.contains("cancel") || low.contains("कैंसल") || low.contains("रद्द") || low.contains("नहीं")) {
+            if (low == "no" || low == "nope" || low.contains("cancel") || low.contains("कैंसल") || low.contains("रद्द") || low.contains("नहीं") || low.contains("होइन") || low.contains("मत")) {
                 pendingMediaChoices.clear()
                 return "Cancelled selection."
             }
             val idxWords = mapOf(
-                "1" to 1, "one" to 1, "first" to 1, "एक" to 1, "पहला" to 1, "हाँ" to 1, "हा" to 1, "yes" to 1, "ok" to 1, "जी" to 1,
+                "1" to 1, "one" to 1, "first" to 1, "एक" to 1, "पहला" to 1, "हाँ" to 1, "हा" to 1, "हां" to 1, "हांजी" to 1, "yes" to 1, "ok" to 1, "okay" to 1, "जी" to 1, "हो" to 1,
                 "2" to 2, "two" to 2, "second" to 2, "दो" to 2, "दूसरा" to 2,
                 "3" to 3, "three" to 3, "third" to 3, "तीन" to 3, "तीसरा" to 3,
                 "4" to 4, "four" to 4, "चार" to 4, "5" to 5, "five" to 5, "पांच" to 5
@@ -500,6 +500,12 @@ class AiAssistantManager(
             for ((w, i) in idxWords) {
                 if (low == w || low.contains("$w नंबर") || low.contains("number $w")) {
                     return onPlayPendingChoice?.invoke(i) ?: "Playing choice $i"
+                }
+            }
+            if (pendingMediaChoices.size == 1) {
+                val affirm = listOf("हाँ", "हां", "हांजी", "हो", "बजा", "चला", "लगा", "प्ले", "yes", "yeah", "yep", "sure", "ok", "okay", "play it", "play kar", "chala do", "baja", "thik")
+                if (affirm.any { low.contains(it) }) {
+                    return onPlayPendingChoice?.invoke(1) ?: "Playing..."
                 }
             }
         }
@@ -562,20 +568,17 @@ class AiAssistantManager(
             return "Player closed."
         }
 
-        // Bookmarks / Favorites / Playlists shortcuts
+        // Bookmarks / Favorites / Playlists shortcuts (keep AI dialog open underneath!)
         val wantsOpen = low.contains("open") || low.contains("khol") || low.contains("खोल") || low.contains("dikha") || low.contains("दिखा") || low.contains("show") || low.contains("जाओ")
         if (wantsOpen && (low.contains("bookmark") || low.contains("बुकमार्क"))) {
-            aiDlg?.dismiss()
             onOpenBookmarks?.invoke()
             return "Opened Bookmarks."
         }
         if (wantsOpen && (low.contains("favorite") || low.contains("favourite") || low.contains("फेवरेट"))) {
-            aiDlg?.dismiss()
             onOpenFavorites?.invoke()
             return "Opened Favorites."
         }
         if (wantsOpen && (low.contains("playlist") || low.contains("प्लेलिस्ट"))) {
-            aiDlg?.dismiss()
             onOpenPlaylists?.invoke()
             return "Opened Playlists."
         }
@@ -980,7 +983,8 @@ class AiAssistantManager(
         attachFiles: List<File> = emptyList(),
         extraBitmap: Bitmap? = null,
         reqToken: Long = activeGenToken,
-        onUploadComplete: (() -> Unit)? = null
+        onUploadComplete: (() -> Unit)? = null,
+        onModelTrying: ((String, String) -> Unit)? = null
     ): Triple<Boolean, String, String> {
         val enabled = providers.filter { getActiveApiKey(it.id).isNotEmpty() }
         if (enabled.isEmpty()) {
@@ -991,6 +995,21 @@ class AiAssistantManager(
         val eligibleProviders = if (hasMedia) enabled.filter { it.kind == "gemini" } else enabled
         if (hasMedia && eligibleProviders.isEmpty()) {
             return Triple(false, "Audio/video analysis requires a Google Gemini API key. Open AI Settings -> API Settings to add one.", "")
+        }
+
+        val pLow = prompt.lowercase(Locale.US)
+        val isComplex = hasMedia || prompt.length > 105 ||
+            Regex("\\b(explain|compare|analyze|summarize|architecture|algorithm|code|program|script|translate|essay|detailed|difference|step by step)\\b|कैसे काम|विस्तार|प्रोग्राम|कोड|समझाओ|विश्लेषण|अंतर|व्याख्या|कसरी काम|विस्तृत").containsMatchIn(pLow)
+        fun isFastModel(m: String): Boolean {
+            val lm = m.lowercase(Locale.US)
+            return lm.contains("lite") || lm.contains("mini") || lm.contains("helium") ||
+                lm.contains("8b") || lm.contains("9b") || lm.contains("fast") || lm.contains("instant")
+        }
+        fun isCapableModel(m: String): Boolean {
+            val lm = m.lowercase(Locale.US)
+            return lm.contains("carbon") || lm.contains("hydrogen") || lm.contains("neon") ||
+                lm.contains("pro") || lm.contains("70b") || lm.contains("235b") ||
+                lm.contains("r1") || lm.contains("gpt-4.1") || lm == "gpt-4o" || lm == "grok-3"
         }
 
         val lastSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
@@ -1020,10 +1039,14 @@ class AiAssistantManager(
             val lastFastTs = sp.getLong("fast_ts_${p.id}", 0L)
             when {
                 nowMs < cd -> -100
-                p.id == "groq" && !hasMedia && lastFastTs > 0L -> 24
+                !isComplex && !hasMedia && p.id == "groq" && lastFastTs > 0L -> 28
+                !isComplex && !hasMedia && p.id == "gemini" -> 25
+                !isComplex && !hasMedia && p.id == "groq" -> 22
+                isComplex && !hasMedia && p.id == "gemini" -> 26
+                isComplex && !hasMedia && p.id == "openrouter" -> 20
                 p.id == "gemini" -> 22
                 p.id == "groq" -> 16
-                else -> 5
+                else -> 10
             }
         }
         for (p in sorted) {
@@ -1032,10 +1055,12 @@ class AiAssistantManager(
             val pref = sp.getString("pref_${p.id}", null)
                 ?.takeIf { !isNonChatModel(it) && !isDead(p.id, it) }
             val avail = getAvailableModelsForProvider(p).filter { !isDead(p.id, it) }
-            val baseCands = if (hasMedia) {
-                (listOfNotNull(fastMod, pref) + avail.filter { !it.contains("carbon", true) && !it.contains("pro", true) } + avail).distinct()
-            } else {
-                (listOfNotNull(fastMod, pref) + avail.take(3)).distinct()
+            val fastCandidates = avail.filter { isFastModel(it) }
+            val capCandidates = avail.filter { isCapableModel(it) }
+            val baseCands = when {
+                hasMedia -> (listOfNotNull(fastMod, pref) + avail.filter { !it.contains("carbon", true) && !it.contains("pro", true) } + avail).distinct()
+                !isComplex -> (listOfNotNull(fastMod) + fastCandidates + listOfNotNull(pref) + avail.take(3)).distinct()
+                else -> (listOfNotNull(pref) + capCandidates + listOfNotNull(fastMod) + avail.take(4)).distinct()
             }
             for (m in baseCands) {
                 if (!isNonChatModel(m) && !isDead(p.id, m) && attempts.none { it.first.id == p.id && it.second == m }) {
@@ -1044,13 +1069,14 @@ class AiAssistantManager(
             }
         }
 
-        val cappedAttempts = attempts.take(4)
+        val cappedAttempts = attempts.take(6)
         val errors = mutableListOf<String>()
         val failedUploadKeys = mutableSetOf<String>()
         for ((prov, model) in cappedAttempts) {
             if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             val key = getActiveApiKey(prov.id)
             if (hasMedia && failedUploadKeys.contains(key)) continue
+            onModelTrying?.invoke(prov.name, model)
             val res = if (prov.kind == "gemini") {
                 callGemini(prov, model, key, prompt, systemPrompt, history, attachFiles, extraBitmap, reqToken, onUploadComplete)
             } else {
@@ -1689,9 +1715,9 @@ class AiAssistantManager(
                     aiDlg?.dismiss()
                 }
             }
-            "open_bookmarks" -> { aiDlg?.dismiss(); onOpenBookmarks?.invoke() }
-            "open_favorites" -> { aiDlg?.dismiss(); onOpenFavorites?.invoke() }
-            "open_playlists" -> { aiDlg?.dismiss(); onOpenPlaylists?.invoke() }
+            "open_bookmarks" -> { onOpenBookmarks?.invoke() }
+            "open_favorites" -> { onOpenFavorites?.invoke() }
+            "open_playlists" -> { onOpenPlaylists?.invoke() }
             "create_playlist" -> {
                 val name = obj.optString("name", obj.optString("query")).trim()
                 if (name.isNotEmpty()) onCreatePlaylistByName?.invoke(name)
@@ -1750,7 +1776,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnClose = Button(activity).apply { text = "CLOSE"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val btnClose = Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
         val paOn = sp.getBoolean("personal_assistant", true)
         val btnPa = Button(activity).apply {
             text = "PERSONAL ASSISTANT: ${if (paOn) "ON" else "OFF"}"
@@ -1891,7 +1917,7 @@ class AiAssistantManager(
         }
 
         val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnBack = Button(activity).apply { text = "Back"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
+        val btnBack = Button(activity).apply { text = "Navigate up"; isAllCaps = false; minWidth = 0; minimumWidth = 0 }
         val tvTitle = TextView(activity).apply {
             text = when (mode) {
                 "player", "online" -> "Ask AI"
@@ -1974,17 +2000,6 @@ class AiAssistantManager(
         root.addView(scroll)
 
         val density = activity.resources.displayMetrics.density
-        val tvDisc = TextView(activity).apply {
-            text = "AI can make mistakes. So double check it."
-            setTextColor(Color.GRAY)
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setPadding(8, 4, 8, 4)
-            visibility = if (chatMessages.any { it.role == "assistant" && !it.isPlaceholder }) View.VISIBLE else View.GONE
-        }
-        disclaimerTv = tvDisc
-        root.addView(tvDisc)
-
         val tvUpProg = TextView(activity).apply {
             text = ""
             setTextColor(Color.parseColor("#80CBC4"))
@@ -1994,6 +2009,17 @@ class AiAssistantManager(
         }
         uploadProgressTv = tvUpProg
         root.addView(tvUpProg)
+
+        val tvDisc = TextView(activity).apply {
+            text = "AI can make mistakes. So double check it."
+            setTextColor(Color.GRAY)
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setPadding(8, 4, 8, 4)
+            visibility = if (!isBusy && chatMessages.any { it.role == "assistant" && !it.isPlaceholder }) View.VISIBLE else View.GONE
+        }
+        disclaimerTv = tvDisc
+        root.addView(tvDisc)
 
         val previewRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2254,7 +2280,7 @@ class AiAssistantManager(
         box.removeAllViews()
         val hasMsgs = chatMessages.isNotEmpty()
         val hasRealAssistantReply = chatMessages.any { it.role == "assistant" && !it.isPlaceholder }
-        disclaimerTv?.visibility = if (hasRealAssistantReply) View.VISIBLE else View.GONE
+        disclaimerTv?.visibility = if (hasRealAssistantReply && !isBusy) View.VISIBLE else View.GONE
         newChatBtn?.visibility = if (currentAiMode == "home" && hasMsgs) View.VISIBLE else View.GONE
         titleTopTv?.visibility = if (currentAiMode == "home" && hasMsgs) View.GONE else View.VISIBLE
         quickPromptRow?.visibility = if (hasMsgs) View.GONE else View.VISIBLE
@@ -2374,7 +2400,7 @@ class AiAssistantManager(
                                 }
                                 val fTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                                 val fullDlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-                                fTop.addView(Button(activity).apply { text = "Close"; isAllCaps = false; setOnClickListener { fullDlg.dismiss() } })
+                                fTop.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { fullDlg.dismiss() } })
                                 fTop.addView(TextView(activity).apply { text = langUpper; setTextColor(Color.WHITE); textSize = 16f; setPadding(12, 0, 12, 0); layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) })
                                 fTop.addView(Button(activity).apply {
                                     text = "COPY $langUpper"; isAllCaps = false
@@ -2511,6 +2537,7 @@ class AiAssistantManager(
         isBusy = true
         sendBtn?.visibility = View.GONE
         stopBtn?.visibility = View.VISIBLE
+        disclaimerTv?.visibility = View.GONE
 
         val reqToken = ++activeGenToken
         val waitIdx = chatMessages.size
@@ -2519,11 +2546,13 @@ class AiAssistantManager(
         activeRetryFiles = filesCopy
         activeRetryBitmap = frameBmp
 
+        var liveProvName = activeProvName
+        var liveModelLbl = activeModelLbl
         chatMessages.add(
             AiChatMessage(
                 role = "assistant",
                 text = "",
-                providerInfo = if (willUploadLarge) "" else "Processing $activeProvName ($activeModelLbl)...",
+                providerInfo = "Processing $activeProvName ($activeModelLbl)...",
                 isPlaceholder = true
             )
         )
@@ -2538,24 +2567,48 @@ class AiAssistantManager(
         var uploadNotified = false
 
         executor.execute {
-            val sysPrompt = buildSystemPrompt()
-            val (ok, rawReply, provInfo) = callLlmSync(fullPrompt, sysPrompt, historySnapshot, filesCopy, frameBmp, reqToken) {
-                handler.post {
-                    if (reqToken != activeGenToken || uploadNotified) return@post
-                    uploadNotified = true
-                    uploadProgressTv?.text = ""
-                    uploadProgressTv?.visibility = View.GONE
-                    if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
-                        val txt = "Processing $activeProvName ($activeModelLbl)..."
-                        chatMessages[waitIdx] = chatMessages[waitIdx].copy(providerInfo = txt)
-                        if (activeStatusTv != null) {
-                            activeStatusTv?.text = txt
-                        } else {
-                            renderChat()
+            val sysPrompt = buildSystemPrompt(fullPrompt)
+            val (ok, rawReply, provInfo) = callLlmSync(
+                fullPrompt,
+                sysPrompt,
+                historySnapshot,
+                filesCopy,
+                frameBmp,
+                reqToken,
+                onUploadComplete = {
+                    handler.post {
+                        if (reqToken != activeGenToken || uploadNotified) return@post
+                        uploadNotified = true
+                        uploadProgressTv?.text = ""
+                        uploadProgressTv?.visibility = View.GONE
+                        if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
+                            val txt = "Processing $liveProvName ($liveModelLbl)..."
+                            chatMessages[waitIdx] = chatMessages[waitIdx].copy(providerInfo = txt)
+                            if (activeStatusTv != null) {
+                                activeStatusTv?.text = txt
+                            } else {
+                                renderChat()
+                            }
+                        }
+                    }
+                },
+                onModelTrying = { pName, mName ->
+                    handler.post {
+                        if (reqToken != activeGenToken) return@post
+                        liveProvName = pName
+                        liveModelLbl = mName
+                        if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
+                            val txt = "Processing $pName ($mName)..."
+                            chatMessages[waitIdx] = chatMessages[waitIdx].copy(providerInfo = txt)
+                            if (activeStatusTv != null) {
+                                activeStatusTv?.text = txt
+                            } else {
+                                renderChat()
+                            }
                         }
                     }
                 }
-            }
+            )
             handler.post {
                 activeConn = null
                 if (reqToken != activeGenToken) return@post
@@ -2647,8 +2700,8 @@ class AiAssistantManager(
         runGenerationTask("$ctxNote$typed", filesCopy, frameBmp)
     }
 
-    private fun buildSystemPrompt(): String {
-        val customInstr = sp.getString("ai_custom_instruction", "") ?: ""
+    private fun buildSystemPrompt(userQuery: String = ""): String {
+        val customInstr = (sp.getString("ai_custom_instruction", "") ?: "").trim()
         val tone = sp.getString("ai_tone", "Default") ?: "Default"
         val emoji = sp.getString("ai_emoji", "Default") ?: "Default"
         val lang = sp.getString("ai_lang_label", "AUTO") ?: "AUTO"
@@ -2673,20 +2726,47 @@ class AiAssistantManager(
             }
         }
         val foldersSummary = cachedFoldersSummary
+        val fileSamples = runCatching {
+            val allMedia = player.scanFolderMedia("__ALL_MEDIA__")
+            val qTokens = userQuery.lowercase(Locale.US)
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 2 }
+            val matched = if (qTokens.isNotEmpty()) {
+                allMedia.filter { item ->
+                    val dn = item.displayName.lowercase(Locale.US)
+                    qTokens.any { dn.contains(it) }
+                }.take(15)
+            } else emptyList()
+            val picks = (matched + allMedia.take(12)).distinctBy { it.filePath }.take(18)
+            picks.joinToString(", ") { it.displayName }
+        }.getOrDefault("")
+
         val activeFx = dsp.state.effects.joinToString(",").ifEmpty { "none" }
         val fxList = dsp.audioEffects.joinToString(", ") { it.label }
         val eqList = dsp.eqPresets.joinToString(", ") { it.name }
         val vcList = dsp.voicePresets.joinToString(", ") { it.label }
 
+        val customPriorityBlock = if (customInstr.isNotEmpty()) {
+            "HIGHEST PRIORITY USER CUSTOM INSTRUCTIONS (ALWAYS OBEY ABOVE ALL DEFAULTS, INCLUDING LANGUAGE, TONE, OR STYLE OVERRIDES):\n$customInstr\n\n"
+        } else ""
+        val langDirective = if (lang.equals("AUTO", true)) {
+            "LANGUAGE RULE (STRICT): Match and reply in the EXACT same language and script as the user's latest message (Nepali Devnagari -> Nepali Devnagari, Hindi Devnagari -> Hindi Devnagari, Roman Nepali/Hinglish -> Roman script, English -> English), unless overridden by Custom Instructions above."
+        } else {
+            "LANGUAGE RULE: Always respond in $lang unless overridden by Custom Instructions above."
+        }
+
         return """
-            You are a smart, friendly, accessible AI Assistant built into Advance Media Player.
+            ${customPriorityBlock}You are a smart, friendly, accessible AI Assistant built into Advance Media Player.
             Today's date is ${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.
-            Understand natural, casual, broken, or mixed Hindi, Hinglish, Urdu, Nepali, and English requests effortlessly. Respond in the user's language (Language pref: $lang, Tone: $tone, Emoji: $emoji).
+            Understand natural, casual, broken, or mixed Hindi, Hinglish, Urdu, Nepali, and English requests effortlessly.
+            $langDirective (Tone: $tone, Emoji: $emoji).
 
             LIVE APP STATE:
             - $curInfo | OnlineStream=${onlineStream.isOnlineStreamActive}
             - DSP EQ=${dsp.state.eqPreset}, Voice=${dsp.state.voiceId}, ActiveEffects=[$activeFx], AudioDucking=${config.isAudioDuckingEnabled()}, BgPlay=${config.sp.getBoolean("bg_play_enabled", false)}, AutoPlay=${config.isAutoPlayEnabled()}
             - Device folders: $foldersSummary
+            - Library Access: You have FULL local media library read access via commands. Never claim you cannot inspect or find device files.
+            - Matching/Library Files Sample: $fileSamples
             - Available EQ Presets: $eqList
             - Available Audio Effects: $fxList
             - Available Voice Changers: $vcList
@@ -2698,7 +2778,6 @@ class AiAssistantManager(
 
             STRICT SAFETY RULE: You MUST NEVER delete, erase, or remove any file or folder from storage. Politely refuse all deletion requests and NEVER emit any delete command.
             Be direct, natural, and concise.
-            $customInstr
         """.trimIndent()
     }
 
@@ -2769,7 +2848,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val topBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val btnBack = Button(activity).apply { text = "BACK"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { dlg.dismiss() } }
+        val btnBack = Button(activity).apply { text = "Navigate up"; isAllCaps = false; minWidth = 0; minimumWidth = 0; setOnClickListener { dlg.dismiss() } }
         val tvTitle = TextView(activity).apply { text = "Add Attachment"; setTextColor(Color.WHITE); textSize = 16f; setPadding(10, 0, 10, 0) }
         val etSearch = EditText(activity).apply {
             hint = "search..."
@@ -3016,7 +3095,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3045,7 +3124,7 @@ class AiAssistantManager(
         val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "Customise AI"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3073,7 +3152,7 @@ class AiAssistantManager(
                 val cDlg = AlertDialog.Builder(activity).setView(cRoot).create()
                 dialogs.registerChildDialog(cDlg)
                 val cTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                cTop.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { cDlg.dismiss() } })
+                cTop.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { cDlg.dismiss() } })
                 cTop.addView(TextView(activity).apply { text = "Custom instruction"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
                 cRoot.addView(cTop)
                 val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 12, 0, 12) }
@@ -3120,7 +3199,7 @@ class AiAssistantManager(
         val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "Language"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3188,7 +3267,7 @@ class AiAssistantManager(
         val dlg = AlertDialog.Builder(activity).setView(root).create()
         dialogs.registerChildDialog(dlg)
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "Help"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
         val tv = TextView(activity).apply {
@@ -3246,7 +3325,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "API Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3298,7 +3377,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = p.name; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3398,7 +3477,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "Voice Settings"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3444,7 +3523,7 @@ class AiAssistantManager(
         dialogs.registerChildDialog(dlg)
 
         val top = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        top.addView(Button(activity).apply { text = "BACK"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
+        top.addView(Button(activity).apply { text = "Navigate up"; isAllCaps = false; setOnClickListener { dlg.dismiss() } })
         top.addView(TextView(activity).apply { text = "TTS Configuration"; setTextColor(Color.WHITE); textSize = 18f; setPadding(14, 0, 0, 0) })
         root.addView(top)
 
@@ -3814,7 +3893,7 @@ class AiAssistantManager(
         val hist = chatMessages.dropLast(1).takeLast(6)
         val attachments = pendingAttachments.toList()
         executor.execute {
-            val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt() + "\nReply in 1-2 short spoken sentences.", hist, attachFiles = attachments)
+            val (ok, raw, _) = callLlmSync(spoken, buildSystemPrompt(spoken) + "\nReply in 1-2 short spoken sentences.", hist, attachFiles = attachments)
             val reply = if (ok) handleEmbeddedCommands(raw) else raw
             handler.post {
                 if (isLiveModeActive && gen == liveGen) {
