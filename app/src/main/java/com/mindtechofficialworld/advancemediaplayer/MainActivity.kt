@@ -329,7 +329,11 @@ class MainActivity : AppCompatActivity() {
         aiAssistant = AiAssistantManager(this, config, player, dsp, dialogs, onlineStream)
 
         // Wire cross-module callbacks
-        dsp.onEqualizerGesture = { key -> executeConfiguredGestureAction(key) }
+        dsp.onEqualizerGesture = { key ->
+            val handled = config.isGestureControlsEnabled() && config.getGestureAction(key) != "none"
+            if (handled) executeConfiguredGestureAction(key)
+            handled
+        }
         dsp.onEqualizerMediaKey = { code -> player.dispatchMediaKeyAction(code, true) }
         player.onSpeak = { /* Non-AI toggles/notifications stay silent; system screen reader handles them */ }
         player.onUpdateFavoriteUI = { updateFavoriteButtonUI() }
