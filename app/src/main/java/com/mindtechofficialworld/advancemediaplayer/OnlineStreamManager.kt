@@ -15,6 +15,7 @@ import android.media.MediaPlayer
 import android.media.MediaScannerConnection
 import android.media.PlaybackParams
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -44,15 +45,19 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -336,91 +341,131 @@ class OnlineStreamManager(
         return null
     }
 
+    private val defaultBrowserUA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    var onPlayLocalFile: ((String, String) -> Unit)? = null
+
     private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap()): String? {
         return runCatching {
             var current = urlStr
             var hops = 0
             while (hops < 6) {
-                val conn = (URL(current).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 8000
-                    readTimeout = 14000
-                    instanceFollowRedirects = false
-                    setRequestProperty(
-                        "User-Agent",
-                        headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36"
-                    )
-                    headers.forEach { (k, v) -> if (k != "User-Agent") setRequestProperty(k, v) }
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(current).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 8000
+                        readTimeout = 14000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultBrowserUA)
+                        setRequestProperty("Accept", headers["Accept"] ?: "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7")
+                        setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                        headers.forEach { (k, v) -> if (k != "User-Agent" && k != "Accept") setRequestProperty(k, v) }
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: break
+                        current = URL(URL(current), loc).toString()
+                        hops++
+                        continue
+                    }
+                    if (code in 200..299) {
+                        return conn.inputStream.bufferedReader().use { it.readText().take(1_200_000) }
+                    }
+                    break
+                } finally {
+                    runCatching { conn?.disconnect() }
                 }
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    val loc = conn.getHeaderField("Location") ?: break
-                    current = URL(URL(current), loc).toString()
-                    hops++
-                    continue
-                }
-                if (code in 200..299) {
-                    return conn.inputStream.bufferedReader().use { it.readText().take(1_200_000) }
-                }
-                break
             }
             null
         }.getOrNull()
     }
 
     private fun httpPostJson(urlStr: String, jsonBody: String, headers: Map<String, String> = emptyMap()): String? {
+        var conn: HttpURLConnection? = null
         return runCatching {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 8000
                 readTimeout = 14000
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty(
-                    "User-Agent",
-                    headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
-                )
-                for ((k, v) in headers) if (k != "User-Agent") setRequestProperty(k, v)
+                setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultBrowserUA)
+                for ((k, v) in headers) if (k != "User-Agent" && k != "Accept" && k != "Content-Type") setRequestProperty(k, v)
             }
-            conn.outputStream.use { it.write(jsonBody.toByteArray()) }
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
+            conn!!.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            if (conn!!.responseCode in 200..299) {
+                conn!!.inputStream.bufferedReader().use { it.readText() }
             } else null
-        }.getOrNull()
+        }.getOrNull().also { runCatching { conn?.disconnect() } }
     }
 
     private var currentDirectStreamUrl: String? = null
+
+    private fun probePlayableUrl(urlStr: String, headers: Map<String, String>): Boolean {
+        if (!urlStr.startsWith("http")) return false
+        return runCatching {
+            var cur = urlStr
+            for (hop in 0 until 5) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(cur).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        requestMethod = "GET"
+                        connectTimeout = 4500
+                        readTimeout = 5500
+                        setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultBrowserUA)
+                        setRequestProperty("Range", "bytes=0-1023")
+                        headers.forEach { (k, v) -> if (k != "User-Agent" && k != "Range") setRequestProperty(k, v) }
+                    }
+                    val c = conn.responseCode
+                    if (c in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: return false
+                        cur = URL(URL(cur), loc).toString()
+                        continue
+                    }
+                    if (c in 200..299) {
+                        val ctype = (conn.contentType ?: "").lowercase(Locale.US)
+                        return !ctype.contains("text/html") && !ctype.contains("application/json")
+                    }
+                    return false
+                } finally {
+                    runCatching { conn?.disconnect() }
+                }
+            }
+            false
+        }.getOrDefault(false)
+    }
 
     private fun followDirectMediaRedirect(urlStr: String, headers: Map<String, String>): String? {
         return runCatching {
             var cur = urlStr
             for (hop in 0 until 6) {
-                val conn = (URL(cur).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = false
-                    requestMethod = "GET"
-                    connectTimeout = 6000
-                    readTimeout = 8000
-                    setRequestProperty(
-                        "User-Agent",
-                        headers["User-Agent"] ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"
-                    )
-                    headers.forEach { (k, v) -> if (k != "User-Agent") setRequestProperty(k, v) }
-                }
-                val c = conn.responseCode
-                if (c in 300..399) {
-                    val loc = conn.getHeaderField("Location")
-                    conn.disconnect()
-                    if (loc.isNullOrBlank()) break
-                    cur = URL(URL(cur), loc).toString()
-                } else if (c in 200..299) {
-                    val ctype = (conn.contentType ?: "").lowercase()
-                    conn.disconnect()
-                    val isMedia = ctype.startsWith("video/") || ctype.startsWith("audio/") ||
-                        ctype.contains("mpegurl") || ctype.contains("dash+xml") || ctype.contains("octet-stream")
-                    return if (isMedia) cur else null
-                } else {
-                    conn.disconnect()
-                    break
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL(cur).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = false
+                        requestMethod = "GET"
+                        connectTimeout = 6000
+                        readTimeout = 8000
+                        setRequestProperty("User-Agent", headers["User-Agent"] ?: defaultBrowserUA)
+                        setRequestProperty("Range", "bytes=0-1023")
+                        headers.forEach { (k, v) -> if (k != "User-Agent" && k != "Range") setRequestProperty(k, v) }
+                    }
+                    val c = conn.responseCode
+                    if (c in 300..399) {
+                        val loc = conn.getHeaderField("Location")
+                        if (loc.isNullOrBlank()) break
+                        cur = URL(URL(cur), loc).toString()
+                    } else if (c in 200..299) {
+                        val ctype = (conn.contentType ?: "").lowercase(Locale.US)
+                        val isMedia = ctype.startsWith("video/") || ctype.startsWith("audio/") ||
+                            ctype.contains("mpegurl") || ctype.contains("dash+xml") || ctype.contains("octet-stream")
+                        return if (isMedia) cur else null
+                    } else {
+                        break
+                    }
+                } finally {
+                    runCatching { conn?.disconnect() }
                 }
             }
             null
@@ -430,9 +475,10 @@ class OnlineStreamManager(
     private fun resolveYouTubeInnertube(ytId: String, info: ResolvedStreamInfo): Boolean {
         val clients = listOf(
             Triple("ANDROID_VR", "1.60.19", "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"),
+            Triple("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"),
             Triple("IOS", "19.45.4", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"),
             Triple("ANDROID", "20.10.38", "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"),
-            Triple("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            Triple("MWEB", "2.20241202.07.00", defaultBrowserUA)
         )
         for ((cName, cVer, uaStr) in clients) {
             val clientObj = JSONObject().apply {
@@ -459,13 +505,17 @@ class OnlineStreamManager(
                     "ANDROID_VR" -> "28"
                     "IOS" -> "5"
                     "TVHTML5_SIMPLY_EMBEDDED_PLAYER" -> "85"
+                    "MWEB" -> "2"
                     else -> "3"
                 },
                 "X-YouTube-Client-Version" to cVer
             )
             val resp = httpPostJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload, hdrs) ?: continue
+            val candVid = mutableMapOf<String, String>()
+            var candAud: String? = null
             val ok = runCatching {
                 val root = JSONObject(resp)
+                val pStatus = root.optJSONObject("playabilityStatus")?.optString("status") ?: "OK"
                 val vd = root.optJSONObject("videoDetails")
                 vd?.optString("title")?.takeIf { it.isNotEmpty() }?.let {
                     if (info.title == "YouTube" || info.title.isBlank()) info.title = it
@@ -473,6 +523,7 @@ class OnlineStreamManager(
                 vd?.optString("lengthSeconds")?.toLongOrNull()?.takeIf { it > 0L }?.let {
                     if (info.durationMs <= 0L) info.durationMs = it * 1000L
                 }
+                if (pStatus != "OK") return@runCatching false
                 val sd = root.optJSONObject("streamingData") ?: return@runCatching false
                 val formats = sd.optJSONArray("formats")
                 if (formats != null) {
@@ -484,10 +535,10 @@ class OnlineStreamManager(
                             if (info.durationMs <= 0L) info.durationMs = it
                         }
                         if (u.startsWith("http")) {
-                            if (q.contains("720")) info.videoStreams["720p"] = u
-                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
-                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
-                            if (info.audioUrl == null) info.audioUrl = u
+                            if (q.contains("720")) candVid["720p"] = u
+                            else if (q.contains("360") || !candVid.containsKey("360p")) candVid["360p"] = u
+                            if (!candVid.containsKey("144p")) candVid["144p"] = u
+                            if (candAud == null) candAud = u
                         }
                     }
                 }
@@ -500,16 +551,22 @@ class OnlineStreamManager(
                         f.optString("approxDurationMs").toLongOrNull()?.takeIf { it > 0L }?.let {
                             if (info.durationMs <= 0L) info.durationMs = it
                         }
-                        if (u.startsWith("http") && mime.startsWith("audio/") && (info.audioUrl == null || mime.contains("mp4a"))) {
-                            info.audioUrl = u
+                        if (u.startsWith("http") && mime.startsWith("audio/") && (candAud == null || mime.contains("mp4a"))) {
+                            candAud = u
                         }
                     }
                 }
-                info.videoStreams.isNotEmpty() || info.audioUrl != null
+                candVid.isNotEmpty() || candAud != null
             }.getOrDefault(false)
             if (ok) {
-                info.headers = mutableMapOf("User-Agent" to uaStr)
-                return true
+                val testUrl = candVid["360p"] ?: candVid.values.firstOrNull() ?: candAud
+                val mediaHdrs = mutableMapOf("User-Agent" to uaStr, "Referer" to "https://www.youtube.com/")
+                if (testUrl != null && probePlayableUrl(testUrl, mediaHdrs)) {
+                    info.videoStreams.putAll(candVid)
+                    info.audioUrl = candAud ?: candVid["360p"] ?: candVid.values.firstOrNull()
+                    info.headers = mediaHdrs
+                    return true
+                }
             }
         }
         return false
@@ -518,12 +575,16 @@ class OnlineStreamManager(
     private fun resolveYouTubePiped(ytId: String, info: ResolvedStreamInfo): Boolean {
         val hosts = listOf(
             "https://pipedapi.kavin.rocks/streams/$ytId",
+            "https://api.piped.private.coffee/streams/$ytId",
             "https://pipedapi.adminforge.de/streams/$ytId",
-            "https://pipedapi.tokhmi.xyz/streams/$ytId",
-            "https://api.piped.private.coffee/streams/$ytId"
+            "https://pipedapi.darkness.services/streams/$ytId",
+            "https://pipedapi.ducks.party/streams/$ytId",
+            "https://pipedapi.tokhmi.xyz/streams/$ytId"
         )
         for (h in hosts) {
             val resp = httpGet(h) ?: continue
+            val candVid = mutableMapOf<String, String>()
+            var candAud: String? = null
             val ok = runCatching {
                 val root = JSONObject(resp)
                 root.optString("title").takeIf { it.isNotEmpty() }?.let {
@@ -538,8 +599,8 @@ class OnlineStreamManager(
                         val a = auds.getJSONObject(i)
                         val u = a.optString("url")
                         val mime = a.optString("mimeType")
-                        if (u.startsWith("http") && (info.audioUrl == null || mime.contains("mp4"))) {
-                            info.audioUrl = u
+                        if (u.startsWith("http") && (candAud == null || mime.contains("mp4"))) {
+                            candAud = u
                         }
                     }
                 }
@@ -551,15 +612,25 @@ class OnlineStreamManager(
                         val q = v.optString("quality")
                         val vOnly = v.optBoolean("videoOnly", true)
                         if (u.startsWith("http") && !vOnly) {
-                            if (q.contains("720")) info.videoStreams["720p"] = u
-                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
-                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
+                            if (q.contains("720")) candVid["720p"] = u
+                            else if (q.contains("360") || !candVid.containsKey("360p")) candVid["360p"] = u
+                            if (!candVid.containsKey("144p")) candVid["144p"] = u
                         }
                     }
                 }
-                info.videoStreams.isNotEmpty() || info.audioUrl != null
+                candVid.isNotEmpty() || candAud != null
             }.getOrDefault(false)
-            if (ok) return true
+            if (ok) {
+                val chosenAud = candAud ?: candVid["360p"] ?: candVid.values.firstOrNull()
+                val testUrl = candVid["360p"] ?: chosenAud
+                val hdrs = mutableMapOf("User-Agent" to defaultBrowserUA)
+                if (testUrl != null && probePlayableUrl(testUrl, hdrs)) {
+                    info.videoStreams.putAll(candVid)
+                    info.audioUrl = chosenAud
+                    info.headers = hdrs
+                    return true
+                }
+            }
         }
         return false
     }
@@ -567,11 +638,14 @@ class OnlineStreamManager(
     private fun resolveYouTubeInvidious(ytId: String, info: ResolvedStreamInfo): Boolean {
         val hosts = listOf(
             "https://inv.nadeko.net/api/v1/videos/$ytId",
+            "https://yewtu.be/api/v1/videos/$ytId",
             "https://iv.melmac.space/api/v1/videos/$ytId",
-            "https://yewtu.be/api/v1/videos/$ytId"
+            "https://invidious.nerdvpn.de/api/v1/videos/$ytId"
         )
         for (h in hosts) {
             val resp = httpGet(h) ?: continue
+            val candVid = mutableMapOf<String, String>()
+            var candAud: String? = null
             val ok = runCatching {
                 val root = JSONObject(resp)
                 root.optString("title").takeIf { it.isNotEmpty() }?.let {
@@ -587,10 +661,10 @@ class OnlineStreamManager(
                         val u = f.optString("url")
                         val q = f.optString("qualityLabel", f.optString("resolution"))
                         if (u.startsWith("http")) {
-                            if (q.contains("720")) info.videoStreams["720p"] = u
-                            else if (q.contains("360") || !info.videoStreams.containsKey("360p")) info.videoStreams["360p"] = u
-                            if (!info.videoStreams.containsKey("144p")) info.videoStreams["144p"] = u
-                            if (info.audioUrl == null) info.audioUrl = u
+                            if (q.contains("720")) candVid["720p"] = u
+                            else if (q.contains("360") || !candVid.containsKey("360p")) candVid["360p"] = u
+                            if (!candVid.containsKey("144p")) candVid["144p"] = u
+                            if (candAud == null) candAud = u
                         }
                     }
                 }
@@ -600,30 +674,47 @@ class OnlineStreamManager(
                         val a = adp.getJSONObject(i)
                         val u = a.optString("url")
                         val t = a.optString("type")
-                        if (u.startsWith("http") && t.startsWith("audio/") && (info.audioUrl == null || t.contains("mp4a"))) {
-                            info.audioUrl = u
+                        if (u.startsWith("http") && t.startsWith("audio/") && (candAud == null || t.contains("mp4a"))) {
+                            candAud = u
                         }
                     }
                 }
-                info.videoStreams.isNotEmpty() || info.audioUrl != null
+                candVid.isNotEmpty() || candAud != null
             }.getOrDefault(false)
-            if (ok) return true
+            if (ok) {
+                val testUrl = candVid["360p"] ?: candAud
+                val hdrs = mutableMapOf("User-Agent" to defaultBrowserUA)
+                if (testUrl != null && probePlayableUrl(testUrl, hdrs)) {
+                    info.videoStreams.putAll(candVid)
+                    info.audioUrl = candAud ?: candVid["360p"] ?: candVid.values.firstOrNull()
+                    info.headers = hdrs
+                    return true
+                }
+            }
         }
         return false
     }
 
-    private fun resolveViaCobalt(targetUrl: String): Pair<String?, String?> {
+    private fun resolveViaCobalt(targetUrl: String, audioOnly: Boolean = false): Pair<String?, String?> {
         val instances = listOf(
             "https://cobalt-api.meowing.de/",
             "https://cobalt-backend.canine.tools/",
             "https://co.eepy.today/",
+            "https://cobalt-api.kwiatekmiki.com/",
             "https://api.cobalt.tools/"
         )
-        val body = JSONObject().put("url", targetUrl).toString()
+        val body = JSONObject().apply {
+            put("url", targetUrl)
+            put("downloadMode", if (audioOnly) "audio" else "auto")
+            put("videoQuality", "720")
+            put("audioFormat", "mp3")
+        }.toString()
         for (inst in instances) {
             val resp = httpPostJson(inst, body) ?: continue
             val parsed = runCatching {
                 val o = JSONObject(resp)
+                val status = o.optString("status")
+                if (status == "error") return@runCatching null
                 val direct = o.optString("url")
                 if (direct.startsWith("http")) {
                     direct to null
@@ -646,7 +737,9 @@ class OnlineStreamManager(
                     else null
                 }
             }.getOrNull()
-            if (parsed != null) return parsed
+            if (parsed?.first != null && probePlayableUrl(parsed.first!!, mapOf("User-Agent" to defaultBrowserUA))) {
+                return parsed
+            }
         }
         return null to null
     }
@@ -654,28 +747,33 @@ class OnlineStreamManager(
     fun resolveUrl(url: String, forceFresh: Boolean = false, callback: (ResolvedStreamInfo) -> Unit) {
         if (!forceFresh) {
             cache[url]?.let {
-                if (System.currentTimeMillis() - it.resolvedAt < 1800_000L) {
+                val hasDirect = !it.useWebEngine && (it.audioUrl != null || it.videoStreams.isNotEmpty())
+                if (hasDirect && System.currentTimeMillis() - it.resolvedAt < 600_000L) {
                     callback(it)
                     return
                 }
             }
         }
         executor.execute {
-            val site = detectSite(url)
-            val info = ResolvedStreamInfo(originalUrl = url, title = site, site = site)
+            val cleanUrl = url.trim().let {
+                if (!it.startsWith("http://") && !it.startsWith("https://") && it.contains(".")) "https://$it" else it
+            }
+            val site = detectSite(cleanUrl)
+            val info = ResolvedStreamInfo(originalUrl = cleanUrl, title = site, site = site)
 
             when (site) {
                 "Direct Audio", "Direct Video" -> {
-                    info.title = url.substringAfterLast('/').substringBefore('?').ifEmpty { site }
-                    info.audioUrl = url
-                    info.videoStreams["144p"] = url
-                    info.videoStreams["360p"] = url
-                    info.videoStreams["720p"] = url
+                    info.title = cleanUrl.substringAfterLast('/').substringBefore('?').ifEmpty { site }
+                    info.audioUrl = cleanUrl
+                    info.videoStreams["144p"] = cleanUrl
+                    info.videoStreams["360p"] = cleanUrl
+                    info.videoStreams["720p"] = cleanUrl
+                    info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                     info.useWebEngine = false
                 }
                 "YouTube" -> {
-                    val ytId = extractYouTubeId(url)
-                    val oembed = httpGet("https://www.youtube.com/oembed?url=${URLEncoder.encode(url, "UTF-8")}&format=json")
+                    val ytId = extractYouTubeId(cleanUrl)
+                    val oembed = httpGet("https://www.youtube.com/oembed?url=${URLEncoder.encode(cleanUrl, "UTF-8")}&format=json")
                     if (oembed != null) {
                         runCatching {
                             val o = JSONObject(oembed)
@@ -688,16 +786,18 @@ class OnlineStreamManager(
                     }
                     var gotDirect = false
                     if (ytId != null) {
-                        gotDirect = resolveYouTubeInnertube(ytId, info)
-                        if (!gotDirect) gotDirect = resolveYouTubePiped(ytId, info)
+                        gotDirect = resolveYouTubePiped(ytId, info)
                         if (!gotDirect) gotDirect = resolveYouTubeInvidious(ytId, info)
+                        if (!gotDirect) gotDirect = resolveYouTubeInnertube(ytId, info)
                     }
                     if (!gotDirect) {
-                        val (cob, cobAud) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(cleanUrl, audioOnly = false)
+                        val (_, cobOnlyAud) = if (cobAud == null) resolveViaCobalt(cleanUrl, audioOnly = true) else (null to cobAud)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
                             info.videoStreams["720p"] = cob
-                            info.audioUrl = cobAud ?: cob
+                            info.audioUrl = cobOnlyAud ?: cobAud ?: cob
+                            info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                             gotDirect = true
                         }
                     }
@@ -710,11 +810,11 @@ class OnlineStreamManager(
                         info.useWebEngine = false
                     } else {
                         info.useWebEngine = true
-                        info.webEmbedUrl = if (ytId != null) "https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0" else url
+                        info.webEmbedUrl = if (ytId != null) "https://m.youtube.com/watch?v=$ytId" else cleanUrl
                     }
                 }
                 "TikTok" -> {
-                    val api = httpGet("https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1")
+                    val api = httpGet("https://www.tikwm.com/api/?url=${URLEncoder.encode(cleanUrl, "UTF-8")}&hd=1")
                     var resolved = false
                     if (api != null) {
                         runCatching {
@@ -726,35 +826,41 @@ class OnlineStreamManager(
                                 val hd = data.optString("hdplay")
                                 val sd = data.optString("play", data.optString("wmplay"))
                                 val mus = data.optString("music")
-                                if (hd.startsWith("http")) info.videoStreams["720p"] = hd
-                                if (sd.startsWith("http")) {
-                                    info.videoStreams["360p"] = sd
-                                    info.videoStreams["144p"] = sd
+                                val hdrs = mutableMapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                                val testCand = hd.takeIf { it.startsWith("http") } ?: sd.takeIf { it.startsWith("http") }
+                                if (testCand != null && probePlayableUrl(testCand, hdrs)) {
+                                    if (hd.startsWith("http")) info.videoStreams["720p"] = hd
+                                    if (sd.startsWith("http")) {
+                                        info.videoStreams["360p"] = sd
+                                        info.videoStreams["144p"] = sd
+                                    }
+                                    if (mus.startsWith("http")) info.audioUrl = mus else if (sd.startsWith("http")) info.audioUrl = sd
+                                    info.headers = hdrs
+                                    resolved = info.videoStreams.isNotEmpty() || info.audioUrl != null
                                 }
-                                if (mus.startsWith("http")) info.audioUrl = mus else if (sd.startsWith("http")) info.audioUrl = sd
-                                info.headers = mutableMapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
-                                resolved = info.videoStreams.isNotEmpty() || info.audioUrl != null
                             }
                         }
                     }
                     if (!resolved) {
-                        val (cob, cobAud) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(cleanUrl)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
+                            info.videoStreams["720p"] = cob
                             info.audioUrl = cobAud ?: cob
+                            info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                             info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
-                            info.webEmbedUrl = url
+                            info.webEmbedUrl = cleanUrl
                         }
                     }
                 }
                 "Instagram" -> {
-                    var targetUrl = url
+                    var targetUrl = cleanUrl
                     val deskUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                     val botUA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
                     if (targetUrl.contains("/share/")) {
-                        val shareHtml = httpGet(targetUrl)
+                        val shareHtml = httpGet(targetUrl, mapOf("User-Agent" to deskUA))
                         val canon = shareHtml?.let {
                             Regex("rel=\"canonical\" href=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
                                 ?: Regex("property=\"og:url\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
@@ -777,31 +883,36 @@ class OnlineStreamManager(
                                 ?: Regex("\"contentUrl\"\\s*:\\s*\"([^\"]+\\.mp4[^\"]*)\"").find(embHtml)?.groupValues?.getOrNull(1)
                                 ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(embHtml)?.groupValues?.getOrNull(1)
                             if (!rawVid.isNullOrEmpty()) {
-                                directMp4 = rawVid.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+                                val cand = rawVid.replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+                                if (probePlayableUrl(cand, mapOf("User-Agent" to deskUA))) directMp4 = cand
                             }
                         }
                     }
                     if (directMp4 == null && shortcode != null) {
                         val mirrors = listOf("kkinstagram.com", "vxinstagram.com", "ddinstagram.com", "eeinstagram.com")
                         for (m in mirrors) {
-                            val mHtml = httpGet(
-                                "https://www.$m/p/$shortcode/",
-                                mapOf("User-Agent" to botUA)
-                            ) ?: continue
+                            val mHtml = httpGet("https://www.$m/p/$shortcode/", mapOf("User-Agent" to botUA)) ?: continue
                             val ogVid = Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
                                 ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(mHtml)?.groupValues?.getOrNull(1)
                             if (!ogVid.isNullOrEmpty() && ogVid.startsWith("http")) {
                                 val cand = ogVid.replace("&amp;", "&")
                                 val redir = followDirectMediaRedirect(cand, mapOf("User-Agent" to botUA))
-                                directMp4 = redir ?: cand
-                                chosenUA = if (redir != null) deskUA else botUA
-                                break
+                                val finalUrl = redir ?: cand
+                                val testUa = if (redir != null) deskUA else botUA
+                                if (probePlayableUrl(finalUrl, mapOf("User-Agent" to testUa))) {
+                                    directMp4 = finalUrl
+                                    chosenUA = testUa
+                                    break
+                                }
                             }
                         }
                     }
                     if (directMp4 == null) {
                         val (cob, _) = resolveViaCobalt(targetUrl)
-                        if (cob != null) directMp4 = cob
+                        if (cob != null) {
+                            directMp4 = cob
+                            chosenUA = defaultBrowserUA
+                        }
                     }
 
                     if (directMp4 != null) {
@@ -816,7 +927,8 @@ class OnlineStreamManager(
                     }
                 }
                 "Facebook" -> {
-                    val html = httpGet(url, mapOf("User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"))
+                    val deskUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+                    val html = httpGet(cleanUrl, mapOf("User-Agent" to deskUA))
                     fun cleanFbUrl(raw: String?): String? = raw?.replace("\\u0026", "&")?.replace("\\/", "/")?.replace("&amp;", "&")?.takeIf { it.startsWith("http") }
                     val durMsFb = html?.let { Regex("\"playable_duration_in_ms\"\\s*:\\s*(\\d+)").find(it)?.groupValues?.getOrNull(1)?.toLongOrNull() }
                     if (durMsFb != null && durMsFb > 0L) info.durationMs = durMsFb
@@ -833,42 +945,91 @@ class OnlineStreamManager(
                                 ?: Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
                         )
                     }
-                    if (hd != null) info.videoStreams["720p"] = hd
-                    if (sd != null) {
+                    val fbHdrs = mutableMapOf("User-Agent" to deskUA)
+                    if (hd != null && probePlayableUrl(hd, fbHdrs)) info.videoStreams["720p"] = hd
+                    if (sd != null && probePlayableUrl(sd, fbHdrs)) {
                         info.videoStreams["360p"] = sd
                         info.audioUrl = sd
-                    } else if (hd != null) {
-                        info.videoStreams["360p"] = hd
-                        info.audioUrl = hd
+                    } else if (info.videoStreams["720p"] != null) {
+                        info.videoStreams["360p"] = info.videoStreams["720p"]!!
+                        info.audioUrl = info.videoStreams["720p"]
                     }
                     if (info.videoStreams.isEmpty()) {
-                        val (cob, cobAud) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(cleanUrl)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
+                            info.videoStreams["720p"] = cob
                             info.audioUrl = cobAud ?: cob
+                            info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                             info.useWebEngine = false
                         } else {
                             info.useWebEngine = true
-                            info.webEmbedUrl = "https://www.facebook.com/plugins/video.php?href=${URLEncoder.encode(url, "UTF-8")}"
+                            info.webEmbedUrl = "https://www.facebook.com/plugins/video.php?href=${URLEncoder.encode(cleanUrl, "UTF-8")}"
                         }
                     } else {
+                        info.headers = fbHdrs
                         info.useWebEngine = false
                     }
                 }
+                "X (Twitter)" -> {
+                    var resolved = false
+                    val apiUrl = cleanUrl
+                        .replace("https://x.com/", "https://api.vxtwitter.com/")
+                        .replace("https://twitter.com/", "https://api.vxtwitter.com/")
+                        .replace("https://mobile.twitter.com/", "https://api.vxtwitter.com/")
+                        .substringBefore('?')
+                    val apiResp = httpGet(apiUrl)
+                    if (apiResp != null) {
+                        runCatching {
+                            val o = JSONObject(apiResp)
+                            o.optString("text").takeIf { it.isNotBlank() }?.let { info.title = it.take(60) }
+                            val arr = o.optJSONArray("media_extended")
+                            if (arr != null) {
+                                for (i in 0 until arr.length()) {
+                                    val m = arr.optJSONObject(i) ?: continue
+                                    val u = m.optString("url")
+                                    if (u.startsWith("http") && (m.optString("type") == "video" || u.contains(".mp4"))) {
+                                        info.videoStreams["360p"] = u
+                                        info.videoStreams["720p"] = u
+                                        info.audioUrl = u
+                                        info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
+                                        info.useWebEngine = false
+                                        resolved = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!resolved) {
+                        val (cob, cobAud) = resolveViaCobalt(cleanUrl)
+                        if (cob != null) {
+                            info.videoStreams["360p"] = cob
+                            info.videoStreams["720p"] = cob
+                            info.audioUrl = cobAud ?: cob
+                            info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
+                            info.useWebEngine = false
+                        } else {
+                            info.useWebEngine = true
+                            info.webEmbedUrl = cleanUrl
+                        }
+                    }
+                }
                 else -> {
-                    val driveMatch = Regex("drive\\.google\\.com/(?:file/d/|open\\?id=|uc\\?[^#]*id=)([a-zA-Z0-9_-]+)").find(url)
+                    val driveMatch = Regex("drive\\.google\\.com/(?:file/d/|open\\?id=|uc\\?[^#]*id=)([a-zA-Z0-9_-]+)").find(cleanUrl)
                     val dlUrl = if (driveMatch != null) {
                         "https://drive.google.com/uc?export=download&confirm=t&id=${driveMatch.groupValues[1]}"
-                    } else url
+                    } else cleanUrl
                     val directStream = followDirectMediaRedirect(dlUrl, emptyMap())
                     if (directStream != null) {
-                        info.title = url.substringAfterLast('/').substringBefore('?').ifEmpty { "Direct Stream" }
+                        info.title = cleanUrl.substringAfterLast('/').substringBefore('?').ifEmpty { "Direct Stream" }
                         info.videoStreams["360p"] = directStream
                         info.videoStreams["720p"] = directStream
                         info.audioUrl = directStream
+                        info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                         info.useWebEngine = false
                     } else {
-                        val noembed = httpGet("https://noembed.com/embed?url=${URLEncoder.encode(url, "UTF-8")}")
+                        val noembed = httpGet("https://noembed.com/embed?url=${URLEncoder.encode(cleanUrl, "UTF-8")}")
                         if (noembed != null) {
                             runCatching {
                                 val o = JSONObject(noembed)
@@ -877,13 +1038,15 @@ class OnlineStreamManager(
                                 info.thumb = o.optString("thumbnail_url", "")
                             }
                         }
-                        val (cob, cobAud) = resolveViaCobalt(url)
+                        val (cob, cobAud) = resolveViaCobalt(cleanUrl)
                         if (cob != null) {
                             info.videoStreams["360p"] = cob
+                            info.videoStreams["720p"] = cob
                             info.audioUrl = cobAud ?: cob
+                            info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                             info.useWebEngine = false
                         } else {
-                            val pageHtml = httpGet(url)
+                            val pageHtml = httpGet(cleanUrl)
                             val ogMedia = pageHtml?.let {
                                 Regex("property=\"og:video(?::secure_url)?\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
                                     ?: Regex("property=\"og:audio\" content=\"([^\"]+)\"").find(it)?.groupValues?.getOrNull(1)
@@ -894,20 +1057,27 @@ class OnlineStreamManager(
                                     info.title = it
                                 }
                             }
-                            if (!ogMedia.isNullOrEmpty() && ogMedia.startsWith("http")) {
+                            if (!ogMedia.isNullOrEmpty() && ogMedia.startsWith("http") && probePlayableUrl(ogMedia, mapOf("User-Agent" to defaultBrowserUA))) {
                                 info.videoStreams["360p"] = ogMedia
+                                info.videoStreams["720p"] = ogMedia
                                 info.audioUrl = ogMedia
+                                info.headers = mutableMapOf("User-Agent" to defaultBrowserUA)
                                 info.useWebEngine = false
                             } else {
                                 info.useWebEngine = true
-                                info.webEmbedUrl = url
+                                info.webEmbedUrl = cleanUrl
                             }
                         }
                     }
                 }
             }
 
-            cache[url] = info
+            if (!info.useWebEngine && (info.audioUrl != null || info.videoStreams.isNotEmpty())) {
+                cache[url] = info
+                cache[cleanUrl] = info
+            } else {
+                cache.remove(url)
+            }
             handler.post { callback(info) }
         }
     }
@@ -1201,7 +1371,7 @@ class OnlineStreamManager(
                 when (w) {
                     0 -> startStream(item.url, true, getVidQuality())
                     1 -> startStream(item.url, false, getVidQuality())
-                    2 -> openDownloadComingSoon()
+                    2 -> openDownloaderScreen(item.url)
                     3 -> { removeSavedLink(item.url); refreshSavedList() }
                     4 -> {
                         val i = Intent(Intent.ACTION_SEND).apply {
@@ -1223,14 +1393,443 @@ class OnlineStreamManager(
         dlg.show()
     }
 
-    private fun openDownloadComingSoon() {
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("Download")
-            .setMessage("Downloader feature is coming soon!")
-            .setPositiveButton("OK", null)
-            .create()
+    private fun getDownloadsDir(): File {
+        val pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(pub, "AdvanceMediaPlayer")
+        if ((dir.exists() || dir.mkdirs()) && dir.canWrite()) return dir
+        val fallback = activity.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+        if (fallback != null && (fallback.exists() || fallback.mkdirs())) return fallback
+        pub.mkdirs()
+        return pub
+    }
+
+    private fun fmtBytes(bytes: Long): String {
+        if (bytes < 1024L) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024.0) return String.format(Locale.US, "%.2f MB", mb)
+        return String.format(Locale.US, "%.2f GB", mb / 1024.0)
+    }
+
+    private fun shareDownloadedFile(file: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+            val mime = if (config.getMediaTypeByExt(file.name) == "audio") "audio/*" else "video/*"
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+        }
+    }
+
+    fun openDownloaderScreen(prefillUrl: String = "") {
+        val d = activity.resources.displayMetrics.density
+        val pad = (12 * d).toInt()
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1017"))
+            setPadding(pad, pad, pad, pad)
+        }
+        val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
         dialogs.registerChildDialog(dlg)
+
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (8 * d).toInt())
+        }
+        val btnBack = Button(activity).apply {
+            text = "Navigate up"
+            isAllCaps = false
+            isSoundEffectsEnabled = false
+            setOnClickListener { config.playClickSound(null); dlg.dismiss() }
+        }
+        val tvHeading = TextView(activity).apply {
+            text = "Downloader"
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setPadding((10 * d).toInt(), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBar.addView(btnBack)
+        topBar.addView(tvHeading)
+        root.addView(topBar)
+
+        val urlEt = EditText(activity).apply {
+            hint = "Paste YouTube, Instagram, Facebook, TikTok, X, or direct link"
+            setText(prefillUrl)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#90A4AE"))
+            minLines = 2
+            maxLines = 4
+        }
+        root.addView(urlEt)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnPaste = Button(activity).apply {
+            text = "Paste"
+            isAllCaps = false
+            isSoundEffectsEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClear = Button(activity).apply {
+            text = "Clear"
+            isAllCaps = false
+            isSoundEffectsEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnFetch = Button(activity).apply {
+            text = "Fetch Info"
+            isAllCaps = false
+            isSoundEffectsEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnRow.addView(btnPaste); btnRow.addView(btnClear); btnRow.addView(btnFetch)
+        root.addView(btnRow)
+
+        val optRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, (6 * d).toInt(), 0, (4 * d).toInt())
+        }
+        val modeSpinner = Spinner(activity).apply {
+            val modes = listOf("Video (MP4)", "Audio (MP3/M4A)")
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, modes)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val qualSpinner = Spinner(activity).apply {
+            val quals = listOf("720p", "360p", "144p")
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, quals)
+            setSelection(quals.indexOf(getVidQuality()).coerceAtLeast(0))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        optRow.addView(modeSpinner)
+        optRow.addView(qualSpinner)
+        root.addView(optRow)
+
+        val infoTv = TextView(activity).apply {
+            text = "Paste a social media video or audio link and tap Download."
+            setTextColor(Color.parseColor("#80CBC4"))
+            textSize = 13f
+            setPadding(4, (6 * d).toInt(), 4, (6 * d).toInt())
+        }
+        root.addView(infoTv)
+
+        val dlActionRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnDownload = Button(activity).apply {
+            text = "Download Now"
+            isAllCaps = false
+            textSize = 15f
+            isSoundEffectsEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnCancel = Button(activity).apply {
+            text = "Cancel"
+            isAllCaps = false
+            textSize = 15f
+            isSoundEffectsEnabled = false
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        dlActionRow.addView(btnDownload)
+        dlActionRow.addView(btnCancel)
+        root.addView(dlActionRow)
+
+        val progressTv = TextView(activity).apply {
+            text = ""
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(4, (6 * d).toInt(), 4, (4 * d).toInt())
+            visibility = View.GONE
+        }
+        root.addView(progressTv)
+
+        val histHeader = TextView(activity).apply {
+            text = "Downloaded Files (Downloads/AdvanceMediaPlayer)"
+            setTextColor(Color.parseColor("#80CBC4"))
+            textSize = 14f
+            setPadding(4, (12 * d).toInt(), 4, (6 * d).toInt())
+        }
+        root.addView(histHeader)
+
+        val histList = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val histScroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(histList)
+        }
+        root.addView(histScroll)
+
+        var lastInfo: ResolvedStreamInfo? = null
+        var cancelFlag: AtomicBoolean? = null
+
+        fun refreshHistory() {
+            histList.removeAllViews()
+            val dir = getDownloadsDir()
+            val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }
+                ?.sortedByDescending { it.lastModified() } ?: emptyList()
+            if (files.isEmpty()) {
+                histList.addView(TextView(activity).apply {
+                    text = "No downloads yet."
+                    setTextColor(Color.GRAY)
+                    setPadding(8, 16, 8, 16)
+                })
+                return
+            }
+            val sdf = SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault())
+            for (f in files) {
+                val card = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setBackgroundColor(Color.parseColor("#181C24"))
+                    setPadding((10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt())
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = (6 * d).toInt()
+                    }
+                }
+                val titleTv = TextView(activity).apply {
+                    text = "${f.name}\n${fmtBytes(f.length())} • ${sdf.format(Date(f.lastModified()))}"
+                    setTextColor(Color.WHITE)
+                    textSize = 13f
+                }
+                val rowBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                val bPlay = Button(activity).apply {
+                    text = "Play"
+                    isAllCaps = false
+                    textSize = 12f
+                    isSoundEffectsEnabled = false
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        config.playClickSound(null)
+                        dlg.dismiss()
+                        onPlayLocalFile?.invoke(f.name, f.absolutePath)
+                    }
+                }
+                val bShare = Button(activity).apply {
+                    text = "Share"
+                    isAllCaps = false
+                    textSize = 12f
+                    isSoundEffectsEnabled = false
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        config.playClickSound(null)
+                        shareDownloadedFile(f)
+                    }
+                }
+                val bDel = Button(activity).apply {
+                    text = "Delete"
+                    isAllCaps = false
+                    textSize = 12f
+                    isSoundEffectsEnabled = false
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setOnClickListener {
+                        config.playClickSound(null)
+                        dialogs.showConfirmDeleteDialog("Delete ${f.name}?") {
+                            runCatching { f.delete() }
+                            config.clearFolderScanCache()
+                            refreshHistory()
+                        }
+                    }
+                }
+                rowBtns.addView(bPlay); rowBtns.addView(bShare); rowBtns.addView(bDel)
+                card.addView(titleTv); card.addView(rowBtns)
+                histList.addView(card)
+            }
+        }
+
+        fun fetchInfoAndOptionallyStart(urlRaw: String, startImmediately: Boolean) {
+            val trimmed = urlRaw.trim()
+            if (trimmed.isEmpty()) {
+                infoTv.text = "Please paste a link first."
+                return
+            }
+            val clean = if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://") && trimmed.contains(".")) "https://$trimmed" else trimmed
+            infoTv.text = "Fetching link info (${detectSite(clean)})..."
+            btnFetch.isEnabled = false
+            btnDownload.isEnabled = false
+            val wantVideo = modeSpinner.selectedItemPosition == 0
+            val wantQual = qualSpinner.selectedItem?.toString() ?: "720p"
+
+            executor.execute {
+                val site = detectSite(clean)
+                // Also try Cobalt audio-only directly if user chose Audio mode on social media
+                val extraCobalt = if (!wantVideo && site != "Direct Audio" && site != "Direct Video") {
+                    resolveViaCobalt(clean, audioOnly = true).first
+                } else null
+                handler.post {
+                    resolveUrl(clean, forceFresh = true) { info ->
+                        btnFetch.isEnabled = true
+                        btnDownload.isEnabled = true
+                        if (extraCobalt != null && info.audioUrl == null) {
+                            info.audioUrl = extraCobalt
+                            info.useWebEngine = false
+                        }
+                        lastInfo = info
+                        val durStr = if (info.durationMs > 0L) " • ${player.formatTime(info.durationMs.toInt())}" else ""
+                        val avail = if (!info.useWebEngine && (info.audioUrl != null || info.videoStreams.isNotEmpty())) {
+                            "Direct stream ready"
+                        } else {
+                            "No direct download URL returned for this link"
+                        }
+                        infoTv.text = "${info.title} (${info.site})$durStr\n$avail"
+                        if (startImmediately) {
+                            val chosenUrl = if (wantVideo) {
+                                info.videoStreams[wantQual] ?: info.videoStreams["720p"] ?: info.videoStreams["360p"] ?: info.audioUrl
+                            } else {
+                                extraCobalt ?: info.audioUrl ?: info.videoStreams["360p"] ?: info.videoStreams.values.firstOrNull()
+                            }
+                            if (chosenUrl.isNullOrBlank() || info.useWebEngine) {
+                                progressTv.visibility = View.VISIBLE
+                                progressTv.text = "Direct file link unavailable right now. Try playing it in Online Stream."
+                                return@resolveUrl
+                            }
+                            val flag = AtomicBoolean(false)
+                            cancelFlag = flag
+                            btnCancel.visibility = View.VISIBLE
+                            btnDownload.isEnabled = false
+                            progressTv.visibility = View.VISIBLE
+                            progressTv.text = "Starting download..."
+
+                            executor.execute {
+                                val safeBase = info.title.replace(Regex("[^a-zA-Z0-9_\\- ]"), "_").trim().take(48).ifEmpty { info.site.replace(" ", "_") }
+                                val ext = if (!wantVideo) {
+                                    when {
+                                        chosenUrl.lowercase(Locale.US).contains(".mp3") -> "mp3"
+                                        chosenUrl.lowercase(Locale.US).contains(".m4a") -> "m4a"
+                                        chosenUrl.lowercase(Locale.US).contains(".ogg") -> "ogg"
+                                        chosenUrl.lowercase(Locale.US).contains(".webm") -> "webm"
+                                        else -> "m4a"
+                                    }
+                                } else {
+                                    when {
+                                        chosenUrl.lowercase(Locale.US).contains(".webm") -> "webm"
+                                        chosenUrl.lowercase(Locale.US).contains(".mkv") -> "mkv"
+                                        else -> "mp4"
+                                    }
+                                }
+                                val dir = getDownloadsDir()
+                                val finalFile = File(dir, "${safeBase}_${System.currentTimeMillis()}.$ext")
+                                val partFile = File(dir, "${finalFile.name}.part")
+                                var dlOk = false
+                                var errMsg = "Download failed"
+                                var conn: HttpURLConnection? = null
+                                try {
+                                    var cur = chosenUrl
+                                    for (hop in 0 until 6) {
+                                        conn = (URL(cur).openConnection() as HttpURLConnection).apply {
+                                            instanceFollowRedirects = false
+                                            connectTimeout = 10000
+                                            readTimeout = 20000
+                                            setRequestProperty("User-Agent", info.headers["User-Agent"] ?: defaultBrowserUA)
+                                            for ((k, v) in info.headers) if (k != "User-Agent") setRequestProperty(k, v)
+                                        }
+                                        val code = conn.responseCode
+                                        if (code in 300..399) {
+                                            val loc = conn.getHeaderField("Location")
+                                            conn.disconnect()
+                                            if (loc.isNullOrBlank()) throw IllegalStateException("Broken redirect")
+                                            cur = URL(URL(cur), loc).toString()
+                                            continue
+                                        }
+                                        if (code !in 200..299) throw IllegalStateException("HTTP $code")
+                                        val ctype = (conn.contentType ?: "").lowercase(Locale.US)
+                                        if (ctype.contains("text/html") || ctype.contains("application/json")) {
+                                            throw IllegalStateException("Server returned web page instead of media")
+                                        }
+                                        val total = conn.contentLengthLong
+                                        var got = 0L
+                                        var lastUi = 0L
+                                        conn.inputStream.use { inp ->
+                                            partFile.outputStream().use { out ->
+                                                val buf = ByteArray(32 * 1024)
+                                                while (true) {
+                                                    if (flag.get()) throw IllegalStateException("Canceled")
+                                                    val n = inp.read(buf)
+                                                    if (n <= 0) break
+                                                    out.write(buf, 0, n)
+                                                    got += n
+                                                    val now = System.currentTimeMillis()
+                                                    if (now - lastUi >= 250L) {
+                                                        lastUi = now
+                                                        val msg = if (total > 0L) {
+                                                            val pct = ((got * 100L) / total).coerceIn(0L, 100L)
+                                                            "Downloading $pct% (${fmtBytes(got)} / ${fmtBytes(total)})"
+                                                        } else {
+                                                            "Downloading ${fmtBytes(got)}..."
+                                                        }
+                                                        handler.post { progressTv.text = msg }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (partFile.length() > 1024L && partFile.renameTo(finalFile)) {
+                                            dlOk = true
+                                            MediaScannerConnection.scanFile(activity, arrayOf(finalFile.absolutePath), null, null)
+                                            config.clearFolderScanCache()
+                                        } else {
+                                            errMsg = "Downloaded file was empty"
+                                        }
+                                        break
+                                    }
+                                } catch (e: Exception) {
+                                    errMsg = e.message ?: "Download failed"
+                                    runCatching { partFile.delete() }
+                                } finally {
+                                    runCatching { conn?.disconnect() }
+                                }
+                                handler.post {
+                                    btnCancel.visibility = View.GONE
+                                    btnDownload.isEnabled = true
+                                    if (dlOk) {
+                                        progressTv.text = "Saved: ${finalFile.name} (${fmtBytes(finalFile.length())})"
+                                        player.safeSpeak("Download complete")
+                                        refreshHistory()
+                                    } else {
+                                        progressTv.text = errMsg
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        btnPaste.setOnClickListener {
+            config.playClickSound(null)
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: ""
+            if (clip.isNotEmpty()) urlEt.setText(clip)
+        }
+        btnClear.setOnClickListener {
+            config.playClickSound(null)
+            urlEt.setText("")
+            lastInfo = null
+            infoTv.text = "Paste a social media video or audio link and tap Download."
+        }
+        btnFetch.setOnClickListener {
+            config.playClickSound(null)
+            fetchInfoAndOptionallyStart(urlEt.text.toString(), false)
+        }
+        btnDownload.setOnClickListener {
+            config.playClickSound(null)
+            fetchInfoAndOptionallyStart(urlEt.text.toString(), true)
+        }
+        btnCancel.setOnClickListener {
+            config.playClickSound(null)
+            cancelFlag?.set(true)
+            progressTv.text = "Canceling..."
+        }
+
+        refreshHistory()
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        if (prefillUrl.isNotBlank()) {
+            fetchInfoAndOptionallyStart(prefillUrl, false)
+        }
     }
 
     private fun openSettingsScreen(onChanged: () -> Unit) {
@@ -1327,7 +1926,7 @@ class OnlineStreamManager(
         startStream(bm.filePath, false, getVidQuality(), bm.startMs.toInt())
     }
 
-    fun startStream(url: String, videoMode: Boolean, quality: String = "360p", seekStartMs: Int = 0) {
+    fun startStream(url: String, videoMode: Boolean, quality: String = "360p", seekStartMs: Int = 0, forceFresh: Boolean = false) {
         if (player.isPlaying) player.stopPauseButtonClicked(true)
         isOnlineStreamActive = true
         isVideoMode = videoMode
@@ -1340,7 +1939,7 @@ class OnlineStreamManager(
         pDebugTv?.text = "Resolving..."
         pDebugTv?.visibility = View.VISIBLE
 
-        resolveUrl(url) { info ->
+        resolveUrl(url, forceFresh = forceFresh) { info ->
             currentResolved = info
             pTitleTv?.text = info.title
             if (isAutoSave()) {
@@ -1360,36 +1959,90 @@ class OnlineStreamManager(
                 startWebFallbackPlayer(info.webEmbedUrl ?: info.originalUrl, seekStartMs)
             } else {
                 val targetUrl = if (videoMode) {
-                    info.videoStreams[quality] ?: info.videoStreams["360p"] ?: info.audioUrl
+                    info.videoStreams[quality] ?: info.videoStreams["720p"] ?: info.videoStreams["360p"] ?: info.audioUrl
                 } else {
-                    info.audioUrl ?: info.audioFallbackUrl ?: info.videoStreams["360p"]
+                    info.audioUrl ?: info.audioFallbackUrl ?: info.videoStreams["360p"] ?: info.videoStreams.values.firstOrNull()
                 }
-                if (targetUrl != null) startNativeStream(targetUrl, info.headers, seekStartMs)
+                if (targetUrl != null) startNativeStream(targetUrl, info.headers, seekStartMs, allowFreshRetry = !forceFresh)
                 else startWebFallbackPlayer(info.webEmbedUrl ?: info.originalUrl, seekStartMs)
             }
         }
     }
 
-    private fun startNativeStream(streamUrl: String, headers: Map<String, String>, seekStartMs: Int) {
+    private var surfaceCallbackAdded = false
+
+    private fun startNativeStream(streamUrl: String, headers: Map<String, String>, seekStartMs: Int, allowFreshRetry: Boolean = true) {
         useWeb = false
         currentDirectStreamUrl = streamUrl
         pWebHost?.visibility = View.GONE
         pSurfaceView?.visibility = if (isVideoMode) View.VISIBLE else View.GONE
         pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
+        pAudioCover?.setBackgroundColor(Color.BLACK)
+        pDebugTv?.text = "Connecting..."
+        pDebugTv?.visibility = View.VISIBLE
+
+        if (!surfaceCallbackAdded && pSurfaceView != null) {
+            surfaceCallbackAdded = true
+            pSurfaceView?.holder?.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    if (!useWeb && isVideoMode) runCatching { mp?.setDisplay(holder) }
+                }
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    if (!useWeb && isVideoMode) runCatching { mp?.setDisplay(holder) }
+                }
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    runCatching { mp?.setDisplay(null) }
+                }
+            })
+        }
+
+        val effHeaders = HashMap<String, String>(headers)
+        if (!effHeaders.containsKey("User-Agent")) effHeaders["User-Agent"] = defaultBrowserUA
+
+        fun handleNativeFail(reason: String) {
+            val orig = currentResolved
+            if (orig == null) {
+                pDebugTv?.text = "Playback error: $reason"
+                pDebugTv?.visibility = View.VISIBLE
+                return
+            }
+            if (allowFreshRetry) {
+                cache.remove(orig.originalUrl)
+                pDebugTv?.text = "Retrying stream..."
+                pDebugTv?.visibility = View.VISIBLE
+                startStream(orig.originalUrl, isVideoMode, currentQuality, seekStartMs, forceFresh = true)
+            } else {
+                pDebugTv?.text = "Switching to web player..."
+                pDebugTv?.visibility = View.VISIBLE
+                startWebFallbackPlayer(orig.webEmbedUrl ?: orig.originalUrl, seekStartMs)
+            }
+        }
 
         runCatching { mp?.release() }
-        mp = MediaPlayer().apply {
+        val newMp = MediaPlayer()
+        mp = newMp
+        newMp.apply {
             setAudioAttributes(
                 android.media.AudioAttributes.Builder()
                     .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
                     .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
+            setOnInfoListener { _, what, _ ->
+                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) {
+                    pDebugTv?.text = "Buffering..."
+                    pDebugTv?.visibility = View.VISIBLE
+                } else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END || what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    pDebugTv?.visibility = View.GONE
+                }
+                false
+            }
             setOnPreparedListener {
+                if (mp !== this) return@setOnPreparedListener
                 pDebugTv?.visibility = View.GONE
                 val resDur = (currentResolved?.durationMs ?: 0L).toInt()
                 totalDurMs = if (duration > 1000) duration else resDur
-                if (seekStartMs > 0) seekTo(seekStartMs)
+                if (seekStartMs > 0) runCatching { seekTo(seekStartMs) }
                 dsp.getOnlineBaseSpeed = { curSpeed }
                 dsp.getOnlineBasePitch = { curPitch }
                 dsp.attachOnlineStream(
@@ -1428,6 +2081,9 @@ class OnlineStreamManager(
                     },
                     webEqCb = null
                 )
+                if (isVideoMode && pSurfaceView?.holder?.surface?.isValid == true) {
+                    runCatching { setDisplay(pSurfaceView!!.holder) }
+                }
                 start()
                 this@OnlineStreamManager.isPlaying = true
                 pPlayBtn?.text = "Pause"
@@ -1443,6 +2099,7 @@ class OnlineStreamManager(
                 handler.post(progressTicker)
             }
             setOnCompletionListener {
+                if (mp !== this) return@setOnCompletionListener
                 if (repeatOn) {
                     seekTo(0); start()
                 } else if (autoPlay && queue.size > 1) {
@@ -1452,15 +2109,21 @@ class OnlineStreamManager(
                     pPlayBtn?.text = "Play"
                 }
             }
-            setOnErrorListener { _, _, _ ->
-                currentResolved?.let { startWebFallbackPlayer(it.webEmbedUrl ?: it.originalUrl, seekStartMs) }
+            setOnErrorListener { _, what, extra ->
+                if (mp !== this) return@setOnErrorListener true
+                handleNativeFail("err $what/$extra")
                 true
             }
-            if (isVideoMode && pSurfaceView != null) {
+            if (isVideoMode && pSurfaceView?.holder?.surface?.isValid == true) {
                 runCatching { setDisplay(pSurfaceView!!.holder) }
             }
-            setDataSource(activity, android.net.Uri.parse(streamUrl), headers)
-            prepareAsync()
+            val prepOk = runCatching {
+                setDataSource(activity, android.net.Uri.parse(streamUrl), effHeaders)
+                prepareAsync()
+            }
+            if (prepOk.isFailure) {
+                handleNativeFail(prepOk.exceptionOrNull()?.message ?: "source error")
+            }
         }
     }
 
@@ -1542,17 +2205,13 @@ class OnlineStreamManager(
             webEqCb = { enabled, bands, gain -> applyWebEqJs(enabled, bands, gain) }
         )
         pSurfaceView?.visibility = View.GONE
-        pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         pWebHost?.visibility = View.VISIBLE
-        if (!isVideoMode) {
-            pWebHost?.layoutParams = FrameLayout.LayoutParams(1, 1)
-        } else {
-            pWebHost?.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        }
+        pWebHost?.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        pAudioCover?.setBackgroundColor(Color.BLACK)
+        pAudioCover?.visibility = if (isVideoMode) View.GONE else View.VISIBLE
         pDebugTv?.visibility = View.GONE
 
         val ytId = extractYouTubeId(embedUrl) ?: currentResolved?.originalUrl?.let { extractYouTubeId(it) }
-        var ytWatchFallbackTriggered = false
         fun injectCleanJs(wv: WebView?) {
             val seekSec = seekStartMs / 1000
             val effRate = if (abs(curPitch - 1.0f) < 0.02f) curSpeed.coerceIn(0.25f, 3.0f) else (curSpeed * curPitch).coerceIn(0.25f, 3.0f)
@@ -1578,14 +2237,10 @@ class OnlineStreamManager(
                       st.innerHTML = 'html,body{margin:0!important;padding:0!important;background:#000!important;overflow:hidden!important;} '
                         + 'ytm-mobile-topbar-renderer,header,.mobile-topbar-header,ytm-slim-video-metadata-section-renderer,'
                         + 'ytm-item-section-renderer,ytm-comment-section-renderer,ytm-single-column-watch-next-results-renderer > :not(.player-container),'
-                        + '.watch-below-the-player,#below,ytm-pivot-bar-renderer,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-pause-overlay,.player-controls-content{display:none!important;visibility:hidden!important;} '
+                        + '.watch-below-the-player,#below,ytm-pivot-bar-renderer,.ytp-chrome-top,.ytp-chrome-bottom,.ytp-pause-overlay,.player-controls-content,ytm-app-promo-banner-renderer{display:none!important;visibility:hidden!important;} '
                         + '#player-container-id,.player-container,.html5-video-player{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;background:#000!important;z-index:99999!important;} '
                         + 'video{position:fixed!important;top:0!important;left:0!important;width:100vw!important;height:100vh!important;object-fit:contain!important;background:#000!important;z-index:999999!important;}';
                       (document.head || document.documentElement).appendChild(st);
-                    }
-                    if (location.pathname.indexOf('/embed/') === 0) {
-                      var errEl = document.querySelector('.ytp-error');
-                      if (errEl && errEl.offsetHeight > 0) return 'YT_EMBED_ERR';
                     }
                     var v = document.querySelector('video,audio');
                     if (v) {
@@ -1598,17 +2253,15 @@ class OnlineStreamManager(
                       if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = $keepPitch;
                       if ($seekSec > 0 && v.currentTime < 2) { try { v.currentTime = $seekSec; } catch(e0){} }
                       if (v.paused && window._lpWantPlay) { v.play().catch(function(){}); }
+                    } else {
+                      var playBtn = document.querySelector('.ytp-large-play-button,.player-control-play-pause-icon,button[aria-label*="Play" i]');
+                      if (playBtn) playBtn.click();
                     }
                   } catch(e){}
                   return 'OK';
                 })();
             """.trimIndent()
-            wv?.evaluateJavascript(js) { res ->
-                if (res?.contains("YT_EMBED_ERR") == true && ytId != null && !ytWatchFallbackTriggered) {
-                    ytWatchFallbackTriggered = true
-                    wv.loadUrl("https://m.youtube.com/watch?v=$ytId")
-                }
-            }
+            wv?.evaluateJavascript(js, null)
             applyWebEqJs(dsp.state.enabled, dsp.state.bands, dsp.state.custom["vol"] ?: 0f)
         }
 
@@ -1617,7 +2270,11 @@ class OnlineStreamManager(
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
+                settings.allowContentAccess = true
+                settings.allowFileAccess = true
                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                settings.userAgentString = defaultBrowserUA
+                runCatching { CookieManager.getInstance().setAcceptThirdPartyCookies(this, true) }
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 accessibilityDelegate = object : View.AccessibilityDelegate() {
                     override fun getAccessibilityNodeProvider(host: View): android.view.accessibility.AccessibilityNodeProvider? = null
@@ -1632,21 +2289,30 @@ class OnlineStreamManager(
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val u = request?.url?.toString() ?: return false
-                        if (u.startsWith("vnd.youtube:") || u.startsWith("intent://")) {
-                            return true
-                        }
-                        if (!ytWatchFallbackTriggered && (u.contains("m.youtube.com/watch") || u.contains("www.youtube.com/watch"))) {
+                        if (u.startsWith("vnd.youtube:") || u.startsWith("intent://") || u.startsWith("market://")) {
                             return true
                         }
                         if (u.startsWith("http://") || u.startsWith("https://")) return false
                         return true
                     }
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: android.webkit.WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            handler.post {
+                                pDebugTv?.text = "Stream load error: ${error?.description ?: "network error"}"
+                                pDebugTv?.visibility = View.VISIBLE
+                            }
+                        }
+                    }
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         injectCleanJs(view)
-                        handler.postDelayed({ injectCleanJs(view) }, 900L)
-                        handler.postDelayed({ injectCleanJs(view) }, 2500L)
-                        handler.postDelayed({ injectCleanJs(view) }, 5000L)
+                        handler.postDelayed({ injectCleanJs(view) }, 800L)
+                        handler.postDelayed({ injectCleanJs(view) }, 2200L)
+                        handler.postDelayed({ injectCleanJs(view) }, 4500L)
                     }
                 }
             }
@@ -1655,12 +2321,10 @@ class OnlineStreamManager(
         webPlayer?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         pWebHost?.addView(webPlayer)
         if (ytId != null) {
-            val startParam = if (seekStartMs > 0) "&start=${seekStartMs / 1000}" else ""
-            val directEmbed = "https://www.youtube.com/embed/$ytId?autoplay=1&playsinline=1&controls=0&modestbranding=1&rel=0&fs=0&disablekb=1&iv_load_policy=3$startParam"
-            webPlayer?.loadUrl(directEmbed, mapOf("Referer" to "https://www.youtube.com/"))
+            val tParam = if (seekStartMs > 0) "&t=${seekStartMs / 1000}" else ""
+            webPlayer?.loadUrl("https://m.youtube.com/watch?v=$ytId$tParam")
         } else {
-            val hdrs = if (embedUrl.contains("youtube.com")) mapOf("Referer" to "https://www.youtube.com/") else emptyMap()
-            webPlayer?.loadUrl(embedUrl, hdrs)
+            webPlayer?.loadUrl(embedUrl)
         }
         isPlaying = true
         pPlayBtn?.text = "Pause"

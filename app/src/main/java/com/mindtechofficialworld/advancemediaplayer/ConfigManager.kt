@@ -3,14 +3,19 @@ package com.mindtechofficialworld.advancemediaplayer
 import android.content.Context
 import android.content.SharedPreferences
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Environment
 import android.os.SystemClock
 import android.os.Vibrator
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Base64
 import android.view.SoundEffectConstants
 import android.view.View
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.floor
 import kotlin.math.max
@@ -78,7 +83,9 @@ data class BackupOptions(
     val settings: Boolean = true,
     val favorites: Boolean = true,
     val pinned: Boolean = true,
-    val hidden: Boolean = true
+    val hidden: Boolean = true,
+    val aiSettings: Boolean = true,
+    val apiKeys: Boolean = true
 )
 
 class ConfigManager(private val context: Context) {
@@ -1451,17 +1458,87 @@ class ConfigManager(private val context: Context) {
     }
 
     // --- Backup, Restore & Full Reset ---
-    private fun getDefaultBackupFile(): File {
+    private fun getDefaultBackupDir(): File {
         val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dir = File(dl, "AdvanceMediaPlayer/Backups")
+        if (dir.exists() || dir.mkdirs()) return dir
+        val fallback = context.getExternalFilesDir("backups")
+        if (fallback != null && (fallback.exists() || fallback.mkdirs())) return fallback
         dl.mkdirs()
-        return File(dl, "AdvanceMediaPlayer_Backup.txt")
+        return dl
+    }
+
+    private fun getDefaultBackupFile(apiKeysOnly: Boolean = false): File {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val prefix = if (apiKeysOnly) "AdvanceMediaPlayer_APIKeys" else "AdvanceMediaPlayer_Backup"
+        val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        if ((dl.exists() || dl.mkdirs()) && dl.canWrite()) {
+            return File(dl, "${prefix}_${stamp}.txt")
+        }
+        return File(getDefaultBackupDir(), "${prefix}_${stamp}.txt")
+    }
+
+    fun listBackupFiles(): List<File> {
+        val seen = HashSet<String>()
+        val found = mutableListOf<File>()
+        val dirs = listOfNotNull(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "AdvanceMediaPlayer/Backups"),
+            context.getExternalFilesDir("backups")
+        )
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            dir.listFiles()?.forEach { f ->
+                if (!f.isFile) return@forEach
+                val low = f.name.lowercase(Locale.US)
+                val looksLikeBackup = low.contains("advancemediaplayer") ||
+                    low.contains("backup") ||
+                    low.contains("apikey") ||
+                    low.endsWith(".amp") ||
+                    low.endsWith(".bak")
+                if (looksLikeBackup) {
+                    val canon = runCatching { f.canonicalPath }.getOrDefault(f.absolutePath)
+                    if (seen.add(canon)) found.add(f)
+                }
+            }
+        }
+        return found.sortedByDescending { it.lastModified() }
+    }
+
+    private fun isAiApiKeyPref(key: String): Boolean = key.startsWith("key_")
+
+    private fun isTransientAiPref(key: String): Boolean {
+        return key.startsWith("dead_") ||
+            key.startsWith("fast_ts_") ||
+            key.startsWith("models_sync_") ||
+            key.startsWith("ai_day_") ||
+            key.startsWith("ai_today_req_") ||
+            key.startsWith("ai_total_") ||
+            key.startsWith("ai_last_tok_") ||
+            key.startsWith("cached_models_")
+    }
+
+    private fun encodePrefEntry(prefix: String, key: String, value: Any?): String? {
+        if (value == null) return null
+        val (t, raw) = when (value) {
+            is Boolean -> "B" to value.toString()
+            is Int -> "I" to value.toString()
+            is Long -> "L" to value.toString()
+            is Float -> "F" to value.toString()
+            is String -> "S" to value
+            else -> return null
+        }
+        val b64 = Base64.encodeToString(raw.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return "$prefix=$key=$t:$b64\n"
     }
 
     fun exportBackupData(opts: BackupOptions = BackupOptions()): Pair<Boolean, String> {
         return runCatching {
-            val outFile = getDefaultBackupFile()
+            val apiKeysOnly = opts.apiKeys && !opts.playlists && !opts.settings && !opts.favorites && !opts.pinned && !opts.hidden && !opts.aiSettings
+            val outFile = getDefaultBackupFile(apiKeysOnly)
             val sb = StringBuilder()
-            sb.append("# AdvanceMediaPlayer Backup\n")
+            sb.append(if (apiKeysOnly) "# AdvanceMediaPlayer API Keys Backup\n" else "# AdvanceMediaPlayer Backup\n")
+            sb.append("# Created: ${SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())}\n")
             if (opts.settings) {
                 val (rwVal, rwUnit) = getRewindConfig()
                 val (fwVal, fwUnit) = getForwardConfig()
@@ -1507,66 +1584,128 @@ class ConfigManager(private val context: Context) {
             if (opts.hidden) {
                 sb.append("HIDDEN=${sp.getString("hidden_folders_list", "") ?: ""}\n")
             }
-            outFile.writeText(sb.toString())
+            if (opts.aiSettings || opts.apiKeys) {
+                val aiSp = context.getSharedPreferences("AiAssistantToolPrefs", Context.MODE_PRIVATE)
+                val all = aiSp.all
+                for ((k, v) in all) {
+                    if (isAiApiKeyPref(k)) {
+                        if (opts.apiKeys) encodePrefEntry("AI_KEY_B64", k, v)?.let { sb.append(it) }
+                    } else if (!isTransientAiPref(k)) {
+                        if (opts.aiSettings) encodePrefEntry("AI_SETTING_B64", k, v)?.let { sb.append(it) }
+                    }
+                }
+            }
+            outFile.writeText(sb.toString(), Charsets.UTF_8)
             true to outFile.absolutePath
         }.getOrElse { false to (it.message ?: "Export failed") }
     }
 
+    private fun applyPrefEntry(edit: SharedPreferences.Editor, payload: String) {
+        val eqIdx = payload.indexOf('=')
+        if (eqIdx <= 0) return
+        val key = payload.substring(0, eqIdx)
+        val rest = payload.substring(eqIdx + 1)
+        val colonIdx = rest.indexOf(':')
+        if (colonIdx <= 0) return
+        val type = rest.substring(0, colonIdx)
+        val b64 = rest.substring(colonIdx + 1)
+        val raw = runCatching {
+            String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8)
+        }.getOrNull() ?: return
+        when (type) {
+            "B" -> edit.putBoolean(key, raw == "true")
+            "I" -> raw.toIntOrNull()?.let { edit.putInt(key, it) }
+            "L" -> raw.toLongOrNull()?.let { edit.putLong(key, it) }
+            "F" -> raw.toFloatOrNull()?.let { edit.putFloat(key, it) }
+            "S" -> edit.putString(key, raw)
+        }
+    }
+
+    private fun applyBackupText(rawText: String, opts: BackupOptions, sourceLabel: String): Pair<Boolean, String> {
+        val edit = sp.edit()
+        val aiSp = context.getSharedPreferences("AiAssistantToolPrefs", Context.MODE_PRIVATE)
+        val aiEdit = aiSp.edit()
+        var aiChanged = false
+        for (line in rawText.lineSequence()) {
+            if (line.isBlank() || line.startsWith("#")) continue
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) continue
+            val k = line.substring(0, eqIdx).trim()
+            val v = line.substring(eqIdx + 1).trim()
+            if (k == "AI_SETTING_B64") {
+                if (opts.aiSettings) {
+                    applyPrefEntry(aiEdit, v)
+                    aiChanged = true
+                }
+                continue
+            }
+            if (k == "AI_KEY_B64") {
+                if (opts.apiKeys) {
+                    applyPrefEntry(aiEdit, v)
+                    aiChanged = true
+                }
+                continue
+            }
+            if (opts.settings) {
+                when (k) {
+                    "BG_PLAY" -> edit.putBoolean("bg_play_enabled", v == "true")
+                    "AUTO_PLAY" -> edit.putBoolean("auto_play_enabled", v == "true")
+                    "SLIDE_SEEK_MODE" -> edit.putString("slide_seek_mode", v).putBoolean("slide_seek_enabled", v != "off")
+                    "AUTO_HIDE_SEC" -> edit.putInt("video_auto_hide_sec", v.toIntOrNull() ?: 3)
+                    "PLAYBACK_START" -> edit.putString("playback_start_mode", v)
+                    "REWIND_VAL" -> edit.putInt("rewind_val", v.toIntOrNull() ?: 10)
+                    "REWIND_UNIT" -> edit.putString("rewind_unit", v)
+                    "FORWARD_VAL" -> edit.putInt("forward_val", v.toIntOrNull() ?: 10)
+                    "FORWARD_UNIT" -> edit.putString("forward_unit", v)
+                    "FOLDER_END" -> edit.putString("folder_end_behavior", v)
+                    "AUDIO_DUCKING" -> edit.putBoolean("audio_ducking_enabled", v == "true")
+                    "HEADPHONE_CTRL" -> edit.putBoolean("headphone_ctrl_enabled", v == "true")
+                    "SLEEP_MINS" -> edit.putInt("global_sleep_minutes", v.toIntOrNull() ?: 0)
+                    "KEEP_SCREEN" -> edit.putBoolean("video_keep_screen_on", v == "true")
+                    "MUTE_VIDEO_START" -> edit.putBoolean("video_mute_on_start", v == "true")
+                    "DOUBLE_BACK" -> edit.putBoolean("double_back_player_close", v == "true")
+                    "STARTUP_TAB" -> edit.putString("default_startup_tab", v)
+                    "FOLDER_SORT" -> edit.putString("folder_sort", v)
+                    "FILE_SORT" -> edit.putString("file_sort", v)
+                    "ORIENTATION" -> edit.putString("video_orientation_mode", v)
+                    "DEFAULT_SPEED" -> edit.putFloat("default_playback_speed", v.toFloatOrNull() ?: 1.0f)
+                    "DEFAULT_PITCH" -> edit.putFloat("default_playback_pitch", v.toFloatOrNull() ?: 1.0f)
+                    "GESTURE_ON" -> edit.putBoolean("gesture_controls_enabled", v == "true")
+                    "G_UP" -> edit.putString("gesture_action_swipe_up", v)
+                    "G_DOWN" -> edit.putString("gesture_action_swipe_down", v)
+                    "G_LEFT" -> edit.putString("gesture_action_swipe_left", v)
+                    "G_RIGHT" -> edit.putString("gesture_action_swipe_right", v)
+                    "G_SHAKE" -> edit.putString("gesture_action_shake", v)
+                    "CACHE_MODE" -> edit.putString("cache_auto_clear_mode", v)
+                }
+            }
+            if (opts.playlists && k == "PLAYLISTS") edit.putString("playlists_data", v)
+            if (opts.favorites && k == "FAVORITES") edit.putString("favorites_list", v)
+            if (opts.pinned && k == "PINNED") edit.putString("pinned_items_list", v)
+            if (opts.hidden && k == "HIDDEN") edit.putString("hidden_folders_list", v)
+        }
+        edit.apply()
+        if (aiChanged) aiEdit.apply()
+        cachedHiddenMap = null
+        folderSortMode = getSavedFolderSort()
+        fileSortMode = getSavedFileSort()
+        clearFolderScanCache()
+        return true to sourceLabel
+    }
+
     fun importBackupData(customFilePath: String? = null, opts: BackupOptions = BackupOptions()): Pair<Boolean, String> {
         return runCatching {
-            val f = if (customFilePath != null) File(customFilePath) else getDefaultBackupFile()
-            if (!f.exists()) return false to "Backup file not found"
-            val edit = sp.edit()
-            for (line in f.readLines()) {
-                if (line.isBlank() || line.startsWith("#")) continue
-                val eqIdx = line.indexOf('=')
-                if (eqIdx <= 0) continue
-                val k = line.substring(0, eqIdx).trim()
-                val v = line.substring(eqIdx + 1).trim()
-                if (opts.settings) {
-                    when (k) {
-                        "BG_PLAY" -> edit.putBoolean("bg_play_enabled", v == "true")
-                        "AUTO_PLAY" -> edit.putBoolean("auto_play_enabled", v == "true")
-                        "SLIDE_SEEK_MODE" -> edit.putString("slide_seek_mode", v).putBoolean("slide_seek_enabled", v != "off")
-                        "AUTO_HIDE_SEC" -> edit.putInt("video_auto_hide_sec", v.toIntOrNull() ?: 3)
-                        "PLAYBACK_START" -> edit.putString("playback_start_mode", v)
-                        "REWIND_VAL" -> edit.putInt("rewind_val", v.toIntOrNull() ?: 10)
-                        "REWIND_UNIT" -> edit.putString("rewind_unit", v)
-                        "FORWARD_VAL" -> edit.putInt("forward_val", v.toIntOrNull() ?: 10)
-                        "FORWARD_UNIT" -> edit.putString("forward_unit", v)
-                        "FOLDER_END" -> edit.putString("folder_end_behavior", v)
-                        "AUDIO_DUCKING" -> edit.putBoolean("audio_ducking_enabled", v == "true")
-                        "HEADPHONE_CTRL" -> edit.putBoolean("headphone_ctrl_enabled", v == "true")
-                        "SLEEP_MINS" -> edit.putInt("global_sleep_minutes", v.toIntOrNull() ?: 0)
-                        "KEEP_SCREEN" -> edit.putBoolean("video_keep_screen_on", v == "true")
-                        "MUTE_VIDEO_START" -> edit.putBoolean("video_mute_on_start", v == "true")
-                        "DOUBLE_BACK" -> edit.putBoolean("double_back_player_close", v == "true")
-                        "STARTUP_TAB" -> edit.putString("default_startup_tab", v)
-                        "FOLDER_SORT" -> edit.putString("folder_sort", v)
-                        "FILE_SORT" -> edit.putString("file_sort", v)
-                        "ORIENTATION" -> edit.putString("video_orientation_mode", v)
-                        "DEFAULT_SPEED" -> edit.putFloat("default_playback_speed", v.toFloatOrNull() ?: 1.0f)
-                        "DEFAULT_PITCH" -> edit.putFloat("default_playback_pitch", v.toFloatOrNull() ?: 1.0f)
-                        "GESTURE_ON" -> edit.putBoolean("gesture_controls_enabled", v == "true")
-                        "G_UP" -> edit.putString("gesture_action_swipe_up", v)
-                        "G_DOWN" -> edit.putString("gesture_action_swipe_down", v)
-                        "G_LEFT" -> edit.putString("gesture_action_swipe_left", v)
-                        "G_RIGHT" -> edit.putString("gesture_action_swipe_right", v)
-                        "G_SHAKE" -> edit.putString("gesture_action_shake", v)
-                        "CACHE_MODE" -> edit.putString("cache_auto_clear_mode", v)
-                    }
-                }
-                if (opts.playlists && k == "PLAYLISTS") edit.putString("playlists_data", v)
-                if (opts.favorites && k == "FAVORITES") edit.putString("favorites_list", v)
-                if (opts.pinned && k == "PINNED") edit.putString("pinned_items_list", v)
-                if (opts.hidden && k == "HIDDEN") edit.putString("hidden_folders_list", v)
-            }
-            edit.apply()
-            cachedHiddenMap = null
-            folderSortMode = getSavedFolderSort()
-            fileSortMode = getSavedFileSort()
-            clearFolderScanCache()
-            true to f.absolutePath
+            val f = if (customFilePath != null) File(customFilePath) else listBackupFiles().firstOrNull()
+            if (f == null || !f.exists()) return false to "Backup file not found"
+            applyBackupText(f.readText(Charsets.UTF_8), opts, f.absolutePath)
+        }.getOrElse { false to (it.message ?: "Restore failed") }
+    }
+
+    fun importBackupFromUri(uri: Uri, opts: BackupOptions = BackupOptions()): Pair<Boolean, String> {
+        return runCatching {
+            val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                ?: return false to "Could not read selected file"
+            applyBackupText(text, opts, uri.lastPathSegment ?: uri.toString())
         }.getOrElse { false to (it.message ?: "Restore failed") }
     }
 

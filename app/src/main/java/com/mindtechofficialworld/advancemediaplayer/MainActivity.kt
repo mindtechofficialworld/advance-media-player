@@ -198,6 +198,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val backupFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            settings.handlePickedBackupUri(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         config = ConfigManager(this)
@@ -329,6 +338,12 @@ class MainActivity : AppCompatActivity() {
         aiAssistant = AiAssistantManager(this, config, player, dsp, dialogs, onlineStream)
 
         // Wire cross-module callbacks
+        settings.onPickBackupFile = {
+            runCatching { backupFileLauncher.launch(arrayOf("*/*")) }
+        }
+        onlineStream.onPlayLocalFile = { name, path ->
+            openDedicatedPlayerScreen(TrackQueueItem(name, path, "folder"), false)
+        }
         dsp.onEqualizerGesture = { key ->
             val handled = config.isGestureControlsEnabled() && config.getGestureAction(key) != "none"
             if (handled) executeConfiguredGestureAction(key)
@@ -768,7 +783,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupHomeQuickButtonsGrid() {
-        val items = listOf("Favorites", "Playlists", "Bookmarks", "Editor", "AI", "Online Stream")
+        val items = listOf("Favorites", "Playlists", "Bookmarks", "Editor", "AI", "Online Stream", "Downloader")
         homeQuickButtonsGrid.adapter = object : BaseAdapter() {
             override fun getCount() = items.size
             override fun getItem(p: Int) = items[p]
@@ -789,6 +804,7 @@ class MainActivity : AppCompatActivity() {
                 3 -> showEditorPlaceholderDialog()
                 4 -> showAiPlaceholderDialog()
                 5 -> onlineStream.openOnlineStream()
+                6 -> onlineStream.openDownloaderScreen()
             }
         }
     }

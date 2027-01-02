@@ -2,20 +2,28 @@ package com.mindtechofficialworld.advancemediaplayer
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Environment
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
+import androidx.core.content.FileProvider
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
@@ -874,7 +882,7 @@ class SettingsManager(
             setPadding(30, 20, 30, 20)
         }
         val modes = listOf(
-            "When Closing Tool" to "on_close",
+            "When Closing app" to "on_close",
             "1 Hour" to "1h",
             "24 Hours" to "24h",
             "2 Days" to "2d",
@@ -919,81 +927,401 @@ class SettingsManager(
         dlg.show()
     }
 
-    private fun showBackupRestoreDialog() {
-        val dlg = createTrackedDialog()
-            .setTitle("Backup & Restore")
-            .setItems(arrayOf("Export Backup", "Restore Backup")) { _, w ->
-                if (w == 0) showExportSelectionDialog() else showRestoreFileBrowserDialog()
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
+    var onPickBackupFile: (() -> Unit)? = null
+
+    fun handlePickedBackupUri(uri: Uri) {
+        val label = uri.lastPathSegment?.substringAfterLast('/') ?: "Selected backup file"
+        showRestoreConfirmDialog(backupFilePath = null, backupUri = uri, displayTitle = label)
+    }
+
+    private fun makeFullscreenSettingsDialog(title: String, bodyBuilder: (LinearLayout, Dialog) -> Unit): Dialog {
+        val d = activity.resources.displayMetrics.density
+        val pad = (14 * d).toInt()
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0D1017"))
+            setPadding(pad, pad, pad, pad)
+        }
+        val dlg = Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, (10 * d).toInt())
+        }
+        val btnUp = Button(activity).apply {
+            text = "Navigate up"
+            isAllCaps = false
+            isSoundEffectsEnabled = false
+            setOnClickListener { config.playClickSound(null); dlg.dismiss() }
+        }
+        val tvHeading = TextView(activity).apply {
+            text = title
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setPadding((12 * d).toInt(), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topBar.addView(btnUp)
+        topBar.addView(tvHeading)
+        root.addView(topBar)
+
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        bodyBuilder(content, dlg)
+        root.addView(content)
+
+        dlg.setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         dialogs.registerChildDialog(dlg)
         dlg.show()
+        dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        return dlg
+    }
+
+    private fun shareBackupFile(filePath: String) {
+        runCatching {
+            val file = File(filePath)
+            if (!file.exists()) return
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, file.name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Share Backup"))
+        }
+    }
+
+    private fun showBackupRestoreDialog() {
+        val d = activity.resources.displayMetrics.density
+        makeFullscreenSettingsDialog("Backup & Restore") { content, _ ->
+            val infoTv = TextView(activity).apply {
+                text = "Export or restore your app settings, library data, AI instructions/settings, or shareable API keys only."
+                setTextColor(Color.parseColor("#B0BEC5"))
+                textSize = 13f
+                setPadding(0, (4 * d).toInt(), 0, (14 * d).toInt())
+            }
+            val btnExport = Button(activity).apply {
+                text = "Export Backup"
+                isAllCaps = false
+                textSize = 16f
+                isSoundEffectsEnabled = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding((16 * d).toInt(), (16 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+                setOnClickListener {
+                    config.playClickSound(null)
+                    showExportSelectionDialog()
+                }
+            }
+            val btnRestore = Button(activity).apply {
+                text = "Restore Backup"
+                isAllCaps = false
+                textSize = 16f
+                isSoundEffectsEnabled = false
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                setPadding((16 * d).toInt(), (16 * d).toInt(), (16 * d).toInt(), (16 * d).toInt())
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = (10 * d).toInt()
+                }
+                setOnClickListener {
+                    config.playClickSound(null)
+                    showRestoreFileBrowserDialog()
+                }
+            }
+            val count = config.listBackupFiles().size
+            val hintTv = TextView(activity).apply {
+                text = "Saved backups found: $count"
+                setTextColor(Color.parseColor("#80CBC4"))
+                textSize = 13f
+                setPadding((4 * d).toInt(), (16 * d).toInt(), 0, 0)
+            }
+            content.addView(infoTv)
+            content.addView(btnExport)
+            content.addView(btnRestore)
+            content.addView(hintTv)
+        }
+    }
+
+    private fun buildBackupCheckboxes(container: LinearLayout): MutableList<CheckBox> {
+        val labels = listOf(
+            "Playlists",
+            "Settings",
+            "Favorites",
+            "Pinned Items",
+            "Hidden Folders",
+            "AI Settings (Instructions & Config)",
+            "API Keys Only (Shareable)"
+        )
+        val boxes = mutableListOf<CheckBox>()
+        for (lbl in labels) {
+            val cb = CheckBox(activity).apply {
+                text = lbl
+                isChecked = true
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                setPadding(12, 16, 12, 16)
+            }
+            boxes.add(cb)
+            container.addView(cb)
+        }
+        return boxes
     }
 
     private fun showExportSelectionDialog() {
-        var pl = true; var st = true; var fv = true; var pn = true; var hd = true
-        val labels = arrayOf("Playlists", "Settings", "Favorites", "Pinned Items", "Hidden Folders")
-        val checked = booleanArrayOf(pl, st, fv, pn, hd)
-        val dlg = createTrackedDialog()
-            .setTitle("Export Backup")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                when (which) { 0 -> pl = isChecked; 1 -> st = isChecked; 2 -> fv = isChecked; 3 -> pn = isChecked; 4 -> hd = isChecked }
+        val d = activity.resources.displayMetrics.density
+        makeFullscreenSettingsDialog("Export Backup") { content, dlg ->
+            val btnToggleAll = Button(activity).apply {
+                text = "Deselect All"
+                isAllCaps = false
+                isSoundEffectsEnabled = false
             }
-            .setPositiveButton("Export") { _, _ ->
-                val (ok, msg) = config.exportBackupData(BackupOptions(pl, st, fv, pn, hd))
-                val resDlg = createTrackedDialog()
-                    .setTitle(if (ok) "Backup Saved" else "Export Failed")
-                    .setMessage(msg)
-                    .setPositiveButton("OK", null)
-                    .create()
-                dialogs.registerChildDialog(resDlg)
-                resDlg.show()
+            content.addView(btnToggleAll)
+
+            val listHolder = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            val boxes = buildBackupCheckboxes(listHolder)
+            val scroll = ScrollView(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                addView(listHolder)
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialogs.registerChildDialog(dlg)
-        dlg.show()
+            content.addView(scroll)
+
+            fun updateToggleLbl() {
+                val allOn = boxes.all { it.isChecked }
+                btnToggleAll.text = if (allOn) "Deselect All" else "Select All"
+            }
+            boxes.forEach { cb -> cb.setOnCheckedChangeListener { _, _ -> updateToggleLbl() } }
+            btnToggleAll.setOnClickListener {
+                config.playClickSound(null)
+                val target = !boxes.all { it.isChecked }
+                boxes.forEach { it.isChecked = target }
+                updateToggleLbl()
+            }
+
+            val noteTv = TextView(activity).apply {
+                text = "Tip: Uncheck everything except \"API Keys Only\" if you want to share only your API keys."
+                setTextColor(Color.parseColor("#90A4AE"))
+                textSize = 12f
+                setPadding(4, (8 * d).toInt(), 4, (8 * d).toInt())
+            }
+            val btnExportNow = Button(activity).apply {
+                text = "Export Now"
+                isAllCaps = false
+                textSize = 16f
+                isSoundEffectsEnabled = false
+                setOnClickListener {
+                    config.playClickSound(null)
+                    val opts = BackupOptions(
+                        playlists = boxes[0].isChecked,
+                        settings = boxes[1].isChecked,
+                        favorites = boxes[2].isChecked,
+                        pinned = boxes[3].isChecked,
+                        hidden = boxes[4].isChecked,
+                        aiSettings = boxes[5].isChecked,
+                        apiKeys = boxes[6].isChecked
+                    )
+                    if (!opts.playlists && !opts.settings && !opts.favorites && !opts.pinned && !opts.hidden && !opts.aiSettings && !opts.apiKeys) {
+                        player.safeSpeak("Please select at least one item")
+                        return@setOnClickListener
+                    }
+                    val (ok, msg) = config.exportBackupData(opts)
+                    if (ok) dlg.dismiss()
+                    val resDlg = createTrackedDialog()
+                        .setTitle(if (ok) "Backup Saved" else "Export Failed")
+                        .setMessage(msg)
+                        .setPositiveButton("OK", null)
+                    if (ok) {
+                        resDlg.setNeutralButton("Share File") { _, _ -> shareBackupFile(msg) }
+                    }
+                    val created = resDlg.create()
+                    dialogs.registerChildDialog(created)
+                    created.show()
+                }
+            }
+            content.addView(noteTv)
+            content.addView(btnExportNow)
+        }
     }
 
     private fun showRestoreFileBrowserDialog() {
-        val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val files = dl.listFiles()?.filter {
-            it.isFile && (it.name.lowercase().contains("backup") || it.name.endsWith(".txt") || it.name.endsWith(".json"))
-        }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        if (files.isEmpty()) {
-            player.safeSpeak("No backup files found in Downloads")
-            return
-        }
-        val dlg = createTrackedDialog()
-            .setTitle("Select Backup File")
-            .setItems(files.map { it.name }.toTypedArray()) { _, w ->
-                showRestoreConfirmDialog(files[w].absolutePath)
+        val d = activity.resources.displayMetrics.density
+        makeFullscreenSettingsDialog("Restore Backup") { content, dlg ->
+            val btnPick = Button(activity).apply {
+                text = "Choose from File"
+                isAllCaps = false
+                textSize = 15f
+                isSoundEffectsEnabled = false
+                setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
+                setOnClickListener {
+                    config.playClickSound(null)
+                    val picker = onPickBackupFile
+                    if (picker != null) {
+                        picker.invoke()
+                    } else {
+                        player.safeSpeak("File picker unavailable")
+                    }
+                }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialogs.registerChildDialog(dlg)
-        dlg.show()
+            content.addView(btnPick)
+
+            val listHeading = TextView(activity).apply {
+                text = "Previous Backups"
+                setTextColor(Color.parseColor("#80CBC4"))
+                textSize = 14f
+                setPadding(4, (14 * d).toInt(), 4, (6 * d).toInt())
+            }
+            content.addView(listHeading)
+
+            val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            val scroll = ScrollView(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                addView(listBox)
+            }
+            content.addView(scroll)
+
+            fun populate() {
+                listBox.removeAllViews()
+                val files = config.listBackupFiles()
+                if (files.isEmpty()) {
+                    listBox.addView(TextView(activity).apply {
+                        text = "No previous backup files found. Use \"Choose from File\" above to select one."
+                        setTextColor(Color.parseColor("#B0BEC5"))
+                        textSize = 14f
+                        setPadding(8, 24, 8, 24)
+                    })
+                    return
+                }
+                val sdf = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+                for (f in files) {
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
+                    }
+                    val meta = "${f.name}\n${dialogs.getReadableFileSize(f.length())} • ${sdf.format(Date(f.lastModified()))}"
+                    val btnFile = Button(activity).apply {
+                        text = meta
+                        isAllCaps = false
+                        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                        isSoundEffectsEnabled = false
+                        textSize = 13f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        setOnClickListener {
+                            config.playClickSound(null)
+                            showRestoreConfirmDialog(f.absolutePath, null, f.name)
+                        }
+                    }
+                    val btnShare = Button(activity).apply {
+                        text = "Share"
+                        isAllCaps = false
+                        textSize = 11f
+                        isSoundEffectsEnabled = false
+                        setOnClickListener {
+                            config.playClickSound(null)
+                            shareBackupFile(f.absolutePath)
+                        }
+                    }
+                    row.addView(btnFile)
+                    row.addView(btnShare)
+                    listBox.addView(row)
+                }
+            }
+            populate()
+
+            val btnRefresh = Button(activity).apply {
+                text = "Refresh List"
+                isAllCaps = false
+                isSoundEffectsEnabled = false
+                setOnClickListener {
+                    config.playClickSound(null)
+                    populate()
+                }
+            }
+            content.addView(btnRefresh)
+            dlg.setOnDismissListener { }
+        }
     }
 
-    private fun showRestoreConfirmDialog(backupFilePath: String) {
-        var pl = true; var st = true; var fv = true; var pn = true; var hd = true
-        val labels = arrayOf("Playlists", "Settings", "Favorites", "Pinned Items", "Hidden Folders")
-        val checked = booleanArrayOf(pl, st, fv, pn, hd)
-        val dlg = createTrackedDialog()
-            .setTitle("Restore Backup")
-            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                when (which) { 0 -> pl = isChecked; 1 -> st = isChecked; 2 -> fv = isChecked; 3 -> pn = isChecked; 4 -> hd = isChecked }
+    private fun showRestoreConfirmDialog(
+        backupFilePath: String?,
+        backupUri: Uri? = null,
+        displayTitle: String = backupFilePath?.let { File(it).name } ?: "Backup"
+    ) {
+        val d = activity.resources.displayMetrics.density
+        makeFullscreenSettingsDialog("Restore Options") { content, dlg ->
+            val tvFile = TextView(activity).apply {
+                text = "File: $displayTitle"
+                setTextColor(Color.parseColor("#80CBC4"))
+                textSize = 14f
+                setPadding(4, (4 * d).toInt(), 4, (8 * d).toInt())
             }
-            .setPositiveButton("Restore Now") { _, _ ->
-                val (ok, msg) = config.importBackupData(backupFilePath, BackupOptions(pl, st, fv, pn, hd))
-                player.safeSpeak(if (ok) "Backup restored" else msg)
-                openSettingsSection("library")
+            content.addView(tvFile)
+
+            val btnToggleAll = Button(activity).apply {
+                text = "Deselect All"
+                isAllCaps = false
+                isSoundEffectsEnabled = false
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        dialogs.registerChildDialog(dlg)
-        dlg.show()
+            content.addView(btnToggleAll)
+
+            val listHolder = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            val boxes = buildBackupCheckboxes(listHolder)
+            val scroll = ScrollView(activity).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                addView(listHolder)
+            }
+            content.addView(scroll)
+
+            fun updateToggleLbl() {
+                btnToggleAll.text = if (boxes.all { it.isChecked }) "Deselect All" else "Select All"
+            }
+            boxes.forEach { cb -> cb.setOnCheckedChangeListener { _, _ -> updateToggleLbl() } }
+            btnToggleAll.setOnClickListener {
+                config.playClickSound(null)
+                val target = !boxes.all { it.isChecked }
+                boxes.forEach { it.isChecked = target }
+                updateToggleLbl()
+            }
+
+            val btnRestoreNow = Button(activity).apply {
+                text = "Restore Now"
+                isAllCaps = false
+                textSize = 16f
+                isSoundEffectsEnabled = false
+                setOnClickListener {
+                    config.playClickSound(null)
+                    val opts = BackupOptions(
+                        playlists = boxes[0].isChecked,
+                        settings = boxes[1].isChecked,
+                        favorites = boxes[2].isChecked,
+                        pinned = boxes[3].isChecked,
+                        hidden = boxes[4].isChecked,
+                        aiSettings = boxes[5].isChecked,
+                        apiKeys = boxes[6].isChecked
+                    )
+                    val (ok, msg) = if (backupUri != null) {
+                        config.importBackupFromUri(backupUri, opts)
+                    } else {
+                        config.importBackupData(backupFilePath, opts)
+                    }
+                    player.safeSpeak(if (ok) "Backup restored" else msg)
+                    val resDlg = createTrackedDialog()
+                        .setTitle(if (ok) "Backup Restored" else "Restore Failed")
+                        .setMessage(if (ok) "Selected items restored from $displayTitle" else msg)
+                        .setPositiveButton("OK") { _, _ ->
+                            if (ok) {
+                                dlg.dismiss()
+                                openSettingsSection("library")
+                            }
+                        }
+                        .create()
+                    dialogs.registerChildDialog(resDlg)
+                    resDlg.show()
+                }
+            }
+            content.addView(btnRestoreNow)
+        }
     }
 
     private fun showResetAllSettingsConfirmDialog() {

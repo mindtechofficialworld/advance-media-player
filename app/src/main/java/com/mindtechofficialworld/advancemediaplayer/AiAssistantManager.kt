@@ -2552,7 +2552,7 @@ class AiAssistantManager(
             AiChatMessage(
                 role = "assistant",
                 text = "",
-                providerInfo = "Processing $activeProvName ($activeModelLbl)...",
+                providerInfo = if (willUploadLarge) "" else "Processing $activeProvName ($activeModelLbl)...",
                 isPlaceholder = true
             )
         )
@@ -2564,7 +2564,7 @@ class AiAssistantManager(
 
         val historySnapshot = chatMessages.dropLast(2).filter { !it.isPlaceholder && it.text.isNotBlank() }
         val startedAtMs = System.currentTimeMillis()
-        var uploadNotified = false
+        var uploadNotified = !willUploadLarge
 
         executor.execute {
             val sysPrompt = buildSystemPrompt(fullPrompt)
@@ -2597,6 +2597,7 @@ class AiAssistantManager(
                         if (reqToken != activeGenToken) return@post
                         liveProvName = pName
                         liveModelLbl = mName
+                        if (!uploadNotified) return@post
                         if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
                             val txt = "Processing $pName ($mName)..."
                             chatMessages[waitIdx] = chatMessages[waitIdx].copy(providerInfo = txt)
