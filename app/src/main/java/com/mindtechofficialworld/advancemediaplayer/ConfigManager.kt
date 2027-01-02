@@ -40,7 +40,8 @@ data class BookmarkItem(
     val startMs: Long,
     val endMs: Long,
     val createdAt: Long,
-    var clipPath: String = ""
+    var clipPath: String = "",
+    var kind: String = "bookmark"
 )
 
 data class SettingsEqProfile(
@@ -100,6 +101,11 @@ class ConfigManager(private val context: Context) {
     fun clearFolderScanCache() {
         cachedFolderScan.clear()
     }
+
+    fun isHomeShowAllFolders(): Boolean = sp.getBoolean("home_show_all_folders", false)
+    fun setHomeShowAllFolders(show: Boolean) { sp.edit().putBoolean("home_show_all_folders", show).apply() }
+    fun getHomeFoldersFilter(): String = sp.getString("home_folders_filter", "all_folders") ?: "all_folders"
+    fun setHomeFoldersFilter(filter: String) { sp.edit().putString("home_folders_filter", filter).apply() }
 
     // --- Sorting & Navigation & Theme ---
     fun getSavedFolderSort(): String = sp.getString("folder_sort", "a_to_z") ?: "a_to_z"
@@ -1270,7 +1276,8 @@ class ConfigManager(private val context: Context) {
                         startMs = parts[3].toLongOrNull() ?: 0L,
                         endMs = parts[4].toLongOrNull() ?: 0L,
                         createdAt = parts[5].toLongOrNull() ?: 0L,
-                        clipPath = parts.getOrNull(6) ?: ""
+                        clipPath = parts.getOrNull(6) ?: "",
+                        kind = parts.getOrNull(7)?.takeIf { it.isNotBlank() } ?: "bookmark"
                     )
                 )
             }
@@ -1280,19 +1287,42 @@ class ConfigManager(private val context: Context) {
 
     fun saveBookmarksList(list: List<BookmarkItem>) {
         val raw = list.joinToString("\n") {
-            "${it.id}|::|${it.name.replace("\n", " ")}|::|${it.filePath}|::|${it.startMs}|::|${it.endMs}|::|${it.createdAt}|::|${it.clipPath}"
+            "${it.id}|::|${it.name.replace("\n", " ")}|::|${it.filePath}|::|${it.startMs}|::|${it.endMs}|::|${it.createdAt}|::|${it.clipPath}|::|${it.kind}"
         }
         sp.edit().putString("bookmarks_data_v1", raw).apply()
     }
 
     fun addBookmark(name: String, filePath: String, startMs: Long, endMs: Long, clipPath: String = ""): BookmarkItem {
         val id = "${System.currentTimeMillis() / 1000}_${Random.nextInt(1000, 9999)}"
-        val item = BookmarkItem(id, name, filePath, startMs, endMs, System.currentTimeMillis() / 1000L, clipPath)
+        val item = BookmarkItem(id, name, filePath, startMs, endMs, System.currentTimeMillis() / 1000L, clipPath, "bookmark")
         val list = loadBookmarksList()
         list.add(0, item)
         saveBookmarksList(list)
         return item
     }
+
+    fun addTimestampNote(name: String, filePath: String, atMs: Long): BookmarkItem {
+        val id = "note_${System.currentTimeMillis() / 1000}_${Random.nextInt(1000, 9999)}"
+        val safeAt = atMs.coerceAtLeast(0L)
+        val item = BookmarkItem(id, name, filePath, safeAt, safeAt, System.currentTimeMillis() / 1000L, "", "note")
+        val list = loadBookmarksList()
+        list.add(0, item)
+        saveBookmarksList(list)
+        return item
+    }
+
+    fun updateBookmarkNote(bmId: String, newName: String) {
+        val list = loadBookmarksList()
+        list.firstOrNull { it.id == bmId }?.let {
+            it.name = newName
+            saveBookmarksList(list)
+        }
+    }
+
+    fun getNotesForFile(filePath: String): List<BookmarkItem> =
+        loadBookmarksList()
+            .filter { it.kind == "note" && it.filePath == filePath }
+            .sortedBy { it.startMs }
 
     fun updateBookmarkClipPath(bmId: String, newClipPath: String) {
         val list = loadBookmarksList()

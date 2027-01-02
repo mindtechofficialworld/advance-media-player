@@ -147,6 +147,10 @@ class EqualizerDspEngine(
         private set
     @Volatile
     private var livePlan: ReverbPlan? = null
+    @Volatile
+    private var liveEffPitch = 1.0f
+    @Volatile
+    private var liveEffSpeed = 1.0f
     private var lastAppliedSpd = -1f
     private var lastAppliedPtc = -1f
 
@@ -422,6 +426,30 @@ class EqualizerDspEngine(
         return spd.coerceIn(0.25f, 3.0f) to ptc.coerceIn(0.25f, 3.0f)
     }
 
+    fun computeRateForOnline(baseSpd: Float, basePtc: Float): Pair<Float, Float> {
+        var spd = baseSpd
+        var ptc = basePtc
+        if (state.enabled) {
+            val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+            if (vp != null) {
+                spd *= vp.speed
+                ptc *= vp.pitch
+            }
+            val custSpd = state.custom["speed"] ?: 1.0f
+            val custPtc = state.custom["pitch"] ?: 1.0f
+            val tempoPct = state.custom["tempo"] ?: 0f
+            spd *= custSpd * (1f + tempoPct / 100f)
+            ptc *= custPtc
+        }
+        return spd.coerceIn(0.25f, 3.0f) to ptc.coerceIn(0.25f, 3.0f)
+    }
+
+    fun needsLocalPcmEngine(): Boolean {
+        if (onlineSessionId != 0 || isCurrentVideo()) return false
+        val (_, ptc) = computeEffectiveRate()
+        return computeReverbPlan() != null || abs(ptc - 1.0f) > 0.03f
+    }
+
     private fun applyParamsSafely(applyFn: (PlaybackParams) -> Unit, spd: Float, ptc: Float) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val ok = runCatching {
@@ -442,30 +470,72 @@ class EqualizerDspEngine(
         }
     }
 
+    fun updateRateLoudnessMakeup(sessionId: Int, spd: Float, ptc: Float) {
+        if (sessionId <= 0) return
+        val devPtc = abs(ptc - 1.0f)
+        val devSpd = abs(spd - 1.0f)
+        val makeupMb = if (!isEngineMode && (devPtc > 0.04f || devSpd > 0.04f)) {
+            ((devPtc * 340f + devSpd * 200f).toInt()).coerceIn(0, 750)
+        } else 0
+        val vp = voicePresets.firstOrNull { it.id == state.voiceId }
+        val activeFxList = state.effects.mapNotNull { id -> audioEffects.firstOrNull { it.id == id } }
+        var baseGain = if (state.enabled) ((state.custom["vol"] ?: 0f) * 25f).toInt() + (vp?.loud ?: 0) else 0
+        if (state.enabled) {
+            for (fx in activeFxList) baseGain += fx.loud
+        }
+        val totalGain = (baseGain + makeupMb).coerceIn(0, 3200)
+        if (attachedSessionId != sessionId || fxLe == null) {
+            if (totalGain <= 0) return
+            runCatching { fxLe?.release() }
+            runCatching { fxLe = LoudnessEnhancer(sessionId); attachedSessionId = sessionId }
+        }
+        runCatching {
+            fxLe?.let { le ->
+                le.enabled = totalGain > 0
+                if (totalGain > 0) le.setTargetGain(totalGain)
+            }
+        }
+    }
+
     fun applyRateToActiveTarget() {
         val (spd, ptc) = computeEffectiveRate()
+        liveEffSpeed = spd
+        liveEffPitch = ptc
         if (onlineRateCb != null) {
             onlineRateCb?.invoke(spd, ptc)
+            if (onlineSessionId > 0) {
+                applyAudioFxToSession(onlineSessionId)
+            }
             return
         }
         if (isEngineMode && engineTrack != null) {
-            if (abs(lastAppliedSpd - spd) > 0.002f || abs(lastAppliedPtc - ptc) > 0.002f) {
-                lastAppliedSpd = spd; lastAppliedPtc = ptc
-                applyParamsSafely({ pp -> engineTrack?.playbackParams = pp }, spd, ptc)
+            // Keep AudioTrack hardware Pitch at 1.0f: clean OLA pitch shifter handles pitch without Sonic buzz
+            if (abs(lastAppliedSpd - spd) > 0.002f || abs(lastAppliedPtc - 1.0f) > 0.002f) {
+                lastAppliedSpd = spd
+                lastAppliedPtc = 1.0f
+                applyParamsSafely({ pp -> engineTrack?.playbackParams = pp }, spd, 1.0f)
             }
             val mp = getMediaPlayer()
-            if (mp != null && isCurrentVideo()) {
-                if (mp.isPlaying) {
-                    applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, 1.0f)
-                }
+            if (mp != null && isCurrentVideo() && mp.isPlaying) {
+                applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, 1.0f)
+            }
+            if (!needsLocalPcmEngine()) {
+                toMediaPlayer()
             }
             return
         }
         val mp = getMediaPlayer() ?: return
+        val curPath = getCurrentFilePath()
+        if (!isCurrentVideo() && curPath != null && runCatching { mp.isPlaying }.getOrDefault(false) && needsLocalPcmEngine()) {
+            val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(0L)
+            syncEngineState(curPath, pos, true)
+            return
+        }
         runCatching {
             val wasPlaying = mp.isPlaying
             applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, ptc)
             if (!wasPlaying && mp.isPlaying) mp.pause()
+            applyAudioFxToSession(mp.audioSessionId)
         }
     }
 
@@ -479,6 +549,11 @@ class EqualizerDspEngine(
         val vp = voicePresets.firstOrNull { it.id == state.voiceId }
         val activeFxList = state.effects.mapNotNull { id -> audioEffects.firstOrNull { it.id == id } }
         val revPlan = computeReverbPlan()
+        val (effSpd, effPtc) = computeEffectiveRate()
+        val highPitchDeHarsh = if (!isEngineMode && effPtc > 1.45f) ((effPtc - 1.45f) * 350f).toInt().coerceIn(0, 650) else 0
+        val rateMakeupMb = if (!isEngineMode && (abs(effPtc - 1.0f) > 0.04f || abs(effSpd - 1.0f) > 0.04f)) {
+            ((abs(effPtc - 1.0f) * 340f + abs(effSpd - 1.0f) * 200f).toInt()).coerceIn(0, 750)
+        } else 0
 
         val effBands = IntArray(5) { bIdx ->
             val bassCust = if (bIdx == 0) ((state.custom["bass"] ?: 0f) * 10f).toInt() else 0
@@ -506,23 +581,27 @@ class EqualizerDspEngine(
 
         runCatching {
             fxEq?.let { eq ->
-                eq.enabled = active
-                if (active) {
+                val needEqForPitch = highPitchDeHarsh > 0
+                eq.enabled = active || needEqForPitch
+                if (active || needEqForPitch) {
                     val numBands = eq.numberOfBands.toInt().coerceIn(1, 16)
                     val range = eq.bandLevelRange
                     val minLvl = range[0].toInt()
                     val maxLvl = range[1].toInt()
-                    val bassCust = ((state.custom["bass"] ?: 0f) * 10f).toInt()
-                    val trebCust = ((state.custom["treble"] ?: 0f) * 10f).toInt()
+                    val bassCust = if (active) ((state.custom["bass"] ?: 0f) * 10f).toInt() else 0
+                    val trebCust = if (active) ((state.custom["treble"] ?: 0f) * 10f).toInt() else 0
                     for (i in 0 until numBands) {
-                        val bIdx = min(i, state.bands.size - 1)
-                        var lvl = state.bands.getOrElse(bIdx) { 0 }
-                        if (vp?.eq != null) lvl += vp.eq.getOrElse(bIdx) { 0 }
-                        for (fx in activeFxList) {
-                            if (fx.eq != null) lvl += fx.eq.getOrElse(bIdx) { 0 }
-                        }
+                        var lvl = if (active) {
+                            val bIdx = min(i, state.bands.size - 1)
+                            var v = state.bands.getOrElse(bIdx) { 0 }
+                            if (vp?.eq != null) v += vp.eq.getOrElse(bIdx) { 0 }
+                            for (fx in activeFxList) {
+                                if (fx.eq != null) v += fx.eq.getOrElse(bIdx) { 0 }
+                            }
+                            v
+                        } else 0
                         if (i == 0) lvl += bassCust
-                        if (i == numBands - 1) lvl += trebCust
+                        if (i == numBands - 1) lvl += trebCust - highPitchDeHarsh
                         eq.setBandLevel(i.toShort(), lvl.coerceIn(minLvl, maxLvl).toShort())
                     }
                 }
@@ -546,10 +625,13 @@ class EqualizerDspEngine(
         }
         runCatching {
             fxLe?.let { le ->
-                var gain = ((state.custom["vol"] ?: 0f) * 25f).toInt() + (vp?.loud ?: 0)
-                for (fx in activeFxList) gain += fx.loud
-                le.enabled = active && gain > 0
-                if (active && gain > 0) le.setTargetGain(gain.coerceIn(0, 3000))
+                var gain = if (active) ((state.custom["vol"] ?: 0f) * 25f).toInt() + (vp?.loud ?: 0) else 0
+                if (active) {
+                    for (fx in activeFxList) gain += fx.loud
+                }
+                val finalGain = (gain + rateMakeupMb).coerceIn(0, 3200)
+                le.enabled = finalGain > 0
+                if (finalGain > 0) le.setTargetGain(finalGain)
             }
         }
         runCatching {
@@ -783,11 +865,15 @@ class EqualizerDspEngine(
         bgPlayers.clear()
     }
 
-    // --- Hybrid PCM DSP Engine (AudioTrack + Schroeder Reverb/Echo/Chorus/Compressor/Exciter) ---
+    // --- Hybrid PCM DSP Engine (AudioTrack + OLA Pitch Shifter + Schroeder Reverb/Echo/Chorus/Compressor/Exciter) ---
     fun syncEngineState(filePath: String?, startPosMs: Long, isMainPlaying: Boolean) {
-        val plan = computeReverbPlan()
-        livePlan = plan
-        if (plan == null || filePath.isNullOrEmpty() || onlineSessionId != 0) {
+        val revPlan = computeReverbPlan()
+        val (_, effPtc) = computeEffectiveRate()
+        val needEngine = onlineSessionId == 0 && !filePath.isNullOrEmpty() &&
+            (revPlan != null || (!isCurrentVideo() && abs(effPtc - 1.0f) > 0.03f))
+        val effectivePlan = if (needEngine) (revPlan ?: ReverbPlan()) else null
+        livePlan = effectivePlan
+        if (effectivePlan == null || filePath.isNullOrEmpty()) {
             if (isEngineMode) toMediaPlayer()
             return
         }
@@ -795,7 +881,7 @@ class EqualizerDspEngine(
         if (isEngineMode && engineTrack != null && engineGenThread?.isAlive == true) {
             return
         }
-        startEnginePlayback(filePath, startPosMs, plan)
+        startEnginePlayback(filePath, startPosMs, effectivePlan)
     }
 
     fun pauseEngine() {
@@ -810,7 +896,11 @@ class EqualizerDspEngine(
 
     fun seekEngine(posMs: Long) {
         val path = getCurrentFilePath() ?: return
-        val plan = computeReverbPlan() ?: return
+        val revPlan = computeReverbPlan()
+        val (_, effPtc) = computeEffectiveRate()
+        val needEngine = onlineSessionId == 0 && (revPlan != null || (!isCurrentVideo() && abs(effPtc - 1.0f) > 0.03f))
+        if (!needEngine) return
+        val plan = revPlan ?: ReverbPlan()
         livePlan = plan
         if (isEngineMode) {
             startEnginePlayback(path, posMs, plan)
@@ -819,13 +909,21 @@ class EqualizerDspEngine(
 
     fun toMediaPlayer() {
         val resumeMs = enginePosMs
+        enginePaused = true
+        runCatching { engineTrack?.setVolume(0f) }
+        val mp = getMediaPlayer()
+        if (mp != null) {
+            runCatching {
+                mp.seekTo(resumeMs.toInt())
+                val (spd, ptc) = computeEffectiveRate()
+                applyParamsSafely({ pp -> mp.playbackParams = pp }, spd, ptc)
+                mp.start()
+            }
+        }
         stopEngineInternal()
-        val mp = getMediaPlayer() ?: return
-        runCatching {
-            mp.seekTo(resumeMs.toInt())
+        if (mp != null) {
             onVolumeUpdateNeeded?.invoke()
-            mp.start()
-            applyRateToActiveTarget()
+            applyAudioFxToSession(mp.audioSessionId)
         }
     }
 
@@ -853,9 +951,27 @@ class EqualizerDspEngine(
         }
     }
 
+    private fun sampleRingCubic(buf: FloatArray, wIdx: Int, cap: Int, delay: Double): Float {
+        var pos = wIdx.toDouble() - delay
+        while (pos < 0.0) pos += cap
+        while (pos >= cap) pos -= cap
+        val i1 = pos.toInt()
+        val t = (pos - i1).toFloat()
+        val i0 = (i1 - 1 + cap) % cap
+        val i2 = (i1 + 1) % cap
+        val i3 = (i1 + 2) % cap
+        val y0 = buf[i0]; val y1 = buf[i1]; val y2 = buf[i2]; val y3 = buf[i3]
+        val c0 = y1
+        val c1 = 0.5f * (y2 - y0)
+        val c2 = y0 - 2.5f * y1 + 2f * y2 - 0.5f * y3
+        val c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2)
+        return ((c3 * t + c2) * t + c1) * t + c0
+    }
+
     private fun startEnginePlayback(filePath: String, startPosMs: Long, plan: ReverbPlan) {
         stopEngineInternal()
         val myGen: Int
+        val handoffWallMs = System.currentTimeMillis()
         synchronized(engineLock) {
             engineCancelled = false
             livePlan = plan
@@ -865,17 +981,13 @@ class EqualizerDspEngine(
             enginePaused = false
         }
 
+        // Keep MediaPlayer playing continuously while MediaExtractor/MediaCodec/AudioTrack warm up
         val mp = getMediaPlayer()
-        if (mp != null) {
+        if (mp != null && isCurrentVideo()) {
             runCatching {
-                if (isCurrentVideo()) {
-                    mp.setVolume(0f, 0f)
-                    mp.seekTo(startPosMs.toInt())
-                    if (!mp.isPlaying) mp.start()
-                } else {
-                    mp.setVolume(0f, 0f)
-                    if (mp.isPlaying) mp.pause()
-                }
+                mp.setVolume(0f, 0f)
+                mp.seekTo(startPosMs.toInt())
+                if (!mp.isPlaying) mp.start()
             }
         }
 
@@ -901,7 +1013,6 @@ class EqualizerDspEngine(
                     return@Thread
                 }
                 extractor.selectTrack(audioTrackIdx)
-                if (startPosMs > 0) extractor.seekTo(startPosMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 val mime = format.getString(MediaFormat.KEY_MIME)!!
                 var sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 192000)
                 var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 8)
@@ -910,12 +1021,21 @@ class EqualizerDspEngine(
                 codec.configure(format, null, null, 0)
                 codec.start()
 
+                val (initSpd, initPtc) = computeEffectiveRate()
+                liveEffSpeed = initSpd
+                liveEffPitch = initPtc
+                val prepElapsed = (System.currentTimeMillis() - handoffWallMs).coerceIn(0L, 450L)
+                val syncedStartMs = if (startPosMs > 0) startPosMs + (prepElapsed * initSpd).toLong() else 0L
+                if (syncedStartMs > 0) {
+                    extractor.seekTo(syncedStartMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                }
+
                 val minSysBuf = AudioTrack.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT
                 )
-                val targetBuf = max(minSysBuf * 4, (sampleRate * 0.22f).toInt() * 4).let { it - (it % 4) }.coerceAtLeast(32768)
+                val targetBuf = max(minSysBuf * 6, (sampleRate * 0.45f).toInt() * 4).let { it - (it % 4) }.coerceAtLeast(49152)
                 synchronized(engineLock) {
                     if (engineCancelled || myGen != engineGenId) return@Thread
                     runCatching { activeEngineTrackRef?.pause(); activeEngineTrackRef?.flush(); activeEngineTrackRef?.release() }
@@ -938,12 +1058,20 @@ class EqualizerDspEngine(
                 }
                 val localTrack = track!!
                 applyAudioFxToSession(localTrack.audioSessionId)
-                val (spd, ptc) = computeEffectiveRate()
-                lastAppliedSpd = spd; lastAppliedPtc = ptc
-                applyParamsSafely({ pp -> localTrack.playbackParams = pp }, spd, ptc)
+                lastAppliedSpd = initSpd
+                lastAppliedPtc = 1.0f
+                applyParamsSafely({ pp -> localTrack.playbackParams = pp }, initSpd, 1.0f)
                 if (engineCancelled || myGen != engineGenId) return@Thread
-                onVolumeUpdateNeeded?.invoke()
-                localTrack.play()
+
+                // Dual-Tap Sine-Windowed Cubic OLA Pitch Shifter buffers (zero Sonic buzz, zero volume drop)
+                val pRingCap = 8192
+                val pRingL = FloatArray(pRingCap)
+                val pRingR = FloatArray(pRingCap)
+                var pWrite = 0
+                var pPhase = 0.0
+                var pLpL = 0f
+                var pLpR = 0f
+                var pPrevPtc = 1.0f
 
                 // Schroeder Reverb (RT60 room-scaled combs + pre-delay + unit-gain allpass) + Echo + Chorus + Exciter + Compressor
                 val baseCombL = intArrayOf(1116, 1277, 1422, 1557)
@@ -984,10 +1112,21 @@ class EqualizerDspEngine(
                 var prevL = 0f
                 var prevR = 0f
 
+                // Preallocated caches to avoid per-frame allocations & pow() calls
+                var reusableOutBytes = ByteArray(16384)
+                var cachedRoom = -1f
+                var cachedSr = -1
+                val combLenL = IntArray(4) { 1024 }
+                val combLenR = IntArray(4) { 1024 }
+                val combGainL = FloatArray(4) { 0.5f }
+                val combGainR = FloatArray(4) { 0.5f }
+                var cachedNorm = 1f
+
                 val info = MediaCodec.BufferInfo()
                 var sawInputEos = false
                 var sawOutputEos = false
                 var samplesPlayed = 0L
+                var engineTrackStarted = false
 
                 while (!engineCancelled && myGen == engineGenId && !sawOutputEos) {
                     if (enginePaused) {
@@ -1027,38 +1166,78 @@ class EqualizerDspEngine(
                             val shortBuf = outBuf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
                             val nShorts = info.size / 2
                             val nFrames = nShorts / max(1, channels)
-                            val outBytes = ByteArray(nFrames * 4)
-                            val outSb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                            val neededBytes = nFrames * 4
+                            if (reusableOutBytes.size < neededBytes) {
+                                reusableOutBytes = ByteArray(neededBytes)
+                            }
+                            val outSb = ByteBuffer.wrap(reusableOutBytes, 0, neededBytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
 
                             val curPlan = livePlan ?: plan
-                            val sz = (0.55f + curPlan.room * 0.85f).coerceIn(0.45f, 1.55f)
-                            val srRatio = sampleRate / 44100f
-                            val rtSec = (0.55f + curPlan.room * 4.4f).coerceIn(0.4f, 5.2f)
+                            if (cachedRoom != curPlan.room || cachedSr != sampleRate) {
+                                cachedRoom = curPlan.room
+                                cachedSr = sampleRate
+                                val sz = (0.55f + curPlan.room * 0.85f).coerceIn(0.45f, 1.55f)
+                                val srRatio = sampleRate / 44100f
+                                val rtSec = (0.55f + curPlan.room * 4.4f).coerceIn(0.4f, 5.2f)
+                                var gSum = 0f
+                                for (k in 0 until 4) {
+                                    combLenL[k] = ((baseCombL[k] * srRatio * sz).toInt()).coerceIn(64, combMaxCap)
+                                    combLenR[k] = ((baseCombR[k] * srRatio * sz).toInt()).coerceIn(64, combMaxCap)
+                                    val gl = 10.0.pow((-3.0 * (combLenL[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
+                                    val gr = 10.0.pow((-3.0 * (combLenR[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
+                                    combGainL[k] = gl
+                                    combGainR[k] = gr
+                                    gSum += gl + gr
+                                }
+                                val avgG = (gSum / 8f).coerceIn(0f, 0.97f)
+                                cachedNorm = sqrt((1f - avgG * avgG).coerceAtLeast(0.06f))
+                            }
+                            val norm = cachedNorm
                             val damp1 = (curPlan.damp * 0.48f).coerceIn(0.05f, 0.55f)
                             val damp2 = 1f - damp1
-                            val combLenL = IntArray(4) { ((baseCombL[it] * srRatio * sz).toInt()).coerceIn(64, combMaxCap) }
-                            val combLenR = IntArray(4) { ((baseCombR[it] * srRatio * sz).toInt()).coerceIn(64, combMaxCap) }
-                            var gSum = 0f
-                            val combGainL = FloatArray(4) { k ->
-                                val g = 10.0.pow((-3.0 * (combLenL[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
-                                gSum += g
-                                g
-                            }
-                            val combGainR = FloatArray(4) { k ->
-                                val g = 10.0.pow((-3.0 * (combLenR[k].toDouble() / sampleRate)) / rtSec).toFloat().coerceIn(0.1f, 0.96f)
-                                gSum += g
-                                g
-                            }
-                            val avgG = (gSum / 8f).coerceIn(0f, 0.97f)
-                            val norm = sqrt((1f - avgG * avgG).coerceAtLeast(0.06f))
                             val preLen = (sampleRate * (curPlan.predelayMs / 1000f)).toInt().coerceIn(1, preMax)
                             val curEchoLen = (sampleRate * (curPlan.echoDelayMs / 1000f)).toInt().coerceIn(1, echoBufCap)
                             val dryGain = (1f - 0.30f * curPlan.wet).coerceIn(0.55f, 1.0f)
                             val wetGain = (curPlan.wet * 1.45f).coerceIn(0f, 1.85f)
 
+                            val curPtc = liveEffPitch.coerceIn(0.25f, 3.0f)
+                            val doPitchShift = abs(curPtc - 1.0f) > 0.02f
+                            val winLen = (sampleRate * 0.060).coerceIn(512.0, 3600.0)
+                            val dStep = (1.0 - curPtc.toDouble()) / winLen
+                            val lpAlpha = if (curPtc > 1.35f) (1.0f / curPtc).coerceIn(0.30f, 0.90f) else 1.0f
+
                             for (f in 0 until nFrames) {
                                 var l = shortBuf.get(f * channels) / 32768f
                                 var r = if (channels > 1) shortBuf.get(f * channels + 1) / 32768f else l
+
+                                if (curPtc > 1.35f) {
+                                    pLpL += lpAlpha * (l - pLpL)
+                                    pLpR += lpAlpha * (r - pLpR)
+                                    pRingL[pWrite] = pLpL
+                                    pRingR[pWrite] = pLpR
+                                } else {
+                                    pLpL = l
+                                    pLpR = r
+                                    pRingL[pWrite] = l
+                                    pRingR[pWrite] = r
+                                }
+                                if (doPitchShift) {
+                                    pPhase += dStep
+                                    pPhase -= kotlin.math.floor(pPhase)
+                                    val p1 = pPhase
+                                    val p2 = if (p1 >= 0.5) p1 - 0.5 else p1 + 0.5
+                                    val w1 = sin(PI * p1).toFloat()
+                                    val w2 = sin(PI * p2).toFloat()
+
+                                    val d1 = p1 * winLen
+                                    val d2 = p2 * winLen
+                                    l = sampleRingCubic(pRingL, pWrite, pRingCap, d1) * w1 + sampleRingCubic(pRingL, pWrite, pRingCap, d2) * w2
+                                    r = sampleRingCubic(pRingR, pWrite, pRingCap, d1) * w1 + sampleRingCubic(pRingR, pWrite, pRingCap, d2) * w2
+                                } else if (abs(pPrevPtc - 1.0f) > 0.02f) {
+                                    pPhase = 0.0
+                                }
+                                pPrevPtc = curPtc
+                                pWrite = (pWrite + 1) % pRingCap
 
                                 if (curPlan.cmp > 0.01f) {
                                     val pk = max(abs(l), abs(r))
@@ -1172,9 +1351,26 @@ class EqualizerDspEngine(
                                 outSb.put(softKneePcm(outR))
                             }
                             if (!engineCancelled && myGen == engineGenId) {
-                                localTrack.write(outBytes, 0, outBytes.size)
+                                localTrack.write(reusableOutBytes, 0, neededBytes)
+                                if (!engineTrackStarted) {
+                                    engineTrackStarted = true
+                                    onVolumeUpdateNeeded?.invoke()
+                                    localTrack.play()
+                                    mainHandler.post {
+                                        if (myGen == engineGenId && isEngineMode) {
+                                            val curMp = getMediaPlayer()
+                                            if (curMp != null && !isCurrentVideo()) {
+                                                runCatching {
+                                                    curMp.setVolume(0f, 0f)
+                                                    if (curMp.isPlaying) curMp.pause()
+                                                }
+                                            }
+                                            onVolumeUpdateNeeded?.invoke()
+                                        }
+                                    }
+                                }
                                 samplesPlayed += nFrames
-                                enginePosMs = startPosMs + (samplesPlayed * 1000L) / max(1, sampleRate)
+                                enginePosMs = syncedStartMs + (samplesPlayed * 1000L) / max(1, sampleRate)
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
@@ -1422,9 +1618,11 @@ class EqualizerDspEngine(
             }
             if (!isOnline && playing && curPath != null) {
                 val pos = if (isEngineMode) enginePosMs else (getMediaPlayer()?.currentPosition?.toLong() ?: 0L)
-                val needEngine = livePlan != null
+                val needEngine = needsLocalPcmEngine()
                 if (needEngine != isEngineMode) {
-                    syncEngineState(curPath, pos, true)
+                    if (!updateLiveOnly || needEngine) {
+                        syncEngineState(curPath, pos, true)
+                    }
                 }
             }
         }

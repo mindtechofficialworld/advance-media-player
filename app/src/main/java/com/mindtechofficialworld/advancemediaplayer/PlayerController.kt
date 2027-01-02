@@ -205,6 +205,8 @@ class PlayerController(
     var speedToggleButton: Button? = null
     var loopToggleButton: Button? = null
     var btnPlayerBgPlay: Button? = null
+    var btnUnlockScreen: Button? = null
+    var isPlayerScreenLocked = false
     var btnPlayerBookmark: Button? = null
     var btnChangeOrientation: Button? = null
     var favToggleButton: Button? = null
@@ -384,8 +386,62 @@ class PlayerController(
     }
 
     fun updatePlayerBgPlayButtonUI() {
-        val on = isBackgroundAllowedNow()
-        btnPlayerBgPlay?.text = if (on) "Background Play: ON" else "Background Play: OFF"
+        btnPlayerBgPlay?.text = "Lock Screen"
+        btnPlayerBgPlay?.contentDescription = if (isPlayerScreenLocked) "Screen Locked" else "Lock Screen"
+    }
+
+    fun togglePlayerScreenLock(): Boolean {
+        setPlayerScreenLocked(!isPlayerScreenLocked)
+        return isPlayerScreenLocked
+    }
+
+    fun setPlayerScreenLocked(locked: Boolean, silent: Boolean = false) {
+        isPlayerScreenLocked = locked
+        if (locked) {
+            handler.removeCallbacks(autoHideRunnable)
+            holdRunnable?.let { handler.removeCallbacks(it) }
+            if (holdActive) {
+                holdActive = false
+                applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
+            }
+            controlsHidden = true
+            playerTopControlsGroup?.visibility = View.GONE
+            playerBottomControlsGroup?.visibility = View.GONE
+            idPlayerEmptyPlayingArea?.apply {
+                isClickable = false
+                isFocusable = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            applyPlayerFullscreenMode(isDedicatedPlayerVisible())
+            btnUnlockScreen?.apply {
+                visibility = View.VISIBLE
+                text = "Unlock Screen (Hold)"
+                contentDescription = "Unlock Screen. Long press to unlock."
+                bringToFront()
+                post {
+                    requestFocus()
+                    sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                }
+            }
+            if (!silent) safeVibrate(30L)
+        } else {
+            btnUnlockScreen?.visibility = View.GONE
+            idPlayerEmptyPlayingArea?.apply {
+                isClickable = true
+                isFocusable = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                contentDescription = "Playing"
+            }
+            controlsHidden = false
+            playerTopControlsGroup?.visibility = View.VISIBLE
+            playerBottomControlsGroup?.visibility = View.VISIBLE
+            applyPlayerFullscreenMode(false)
+            if (isCurrentTrackVideo && isDedicatedPlayerVisible()) {
+                scheduleAutoHideControlsTimer()
+            }
+            if (!silent) safeVibrate(30L)
+        }
+        updatePlayerBgPlayButtonUI()
     }
 
     fun resetShuffleHistory() {
@@ -573,10 +629,47 @@ class PlayerController(
         safeSpeak(if (next == "landscape") "Landscape" else "Portrait")
     }
 
+    fun applyPlayerFullscreenMode(fullscreen: Boolean) {
+        val win = activity.window ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctrl = win.insetsController ?: return
+            if (fullscreen) {
+                ctrl.hide(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+                ctrl.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                ctrl.show(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            win.decorView.systemUiVisibility = if (fullscreen) {
+                (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    or View.SYSTEM_UI_FLAG_FULLSCREEN
+                    or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+    }
+
+    fun togglePlayerControlsHidden() {
+        setPlayerControlsHidden(!controlsHidden)
+    }
+
     fun setPlayerControlsHidden(hide: Boolean) {
+        if (isPlayerScreenLocked) {
+            controlsHidden = true
+            playerTopControlsGroup?.visibility = View.GONE
+            playerBottomControlsGroup?.visibility = View.GONE
+            applyPlayerFullscreenMode(isDedicatedPlayerVisible())
+            return
+        }
         controlsHidden = hide
         playerTopControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
         playerBottomControlsGroup?.visibility = if (hide) View.GONE else View.VISIBLE
+        applyPlayerFullscreenMode(hide && isDedicatedPlayerVisible())
         if (!hide && isCurrentTrackVideo) scheduleAutoHideControlsTimer()
     }
 
@@ -1091,6 +1184,13 @@ class PlayerController(
     fun applyPlaybackSpeed(newSpeed: Float) {
         playbackSpeed = newSpeed.coerceIn(0.25f, 3.0f)
         currentSoundFilePath?.let { config.saveTrackSpeed(it, playbackSpeed) }
+        dsp.applyRateToActiveTarget()
+        updateSpeedAndPitchButtonText()
+    }
+
+    fun applyPlaybackPitch(newPitch: Float) {
+        playbackPitch = newPitch.coerceIn(0.25f, 3.0f)
+        currentSoundFilePath?.let { config.saveTrackPitch(it, playbackPitch) }
         dsp.applyRateToActiveTarget()
         updateSpeedAndPitchButtonText()
     }
@@ -1665,6 +1765,7 @@ class PlayerController(
     private var cDownAt = 0L
     private var cIgnoreSwipe = false
     private var lastPlayerGestureAtMs = 0L
+    private var activeHoldCancelFn: (() -> Unit)? = null
 
     private fun fireGestureOnce(key: String): Boolean {
         if (!config.isGestureControlsEnabled()) return false
@@ -1677,6 +1778,22 @@ class PlayerController(
     }
 
     fun handlePlayerDispatchTouch(ev: MotionEvent): Boolean {
+        if (isDedicatedPlayerVisible() && isPlayerScreenLocked) {
+            g2Active = false
+            g2Done = false
+            btnUnlockScreen?.let { ub ->
+                if (ub.visibility == View.VISIBLE) {
+                    val loc = IntArray(2)
+                    ub.getLocationOnScreen(loc)
+                    if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + ub.width &&
+                        ev.rawY >= loc[1] && ev.rawY <= loc[1] + ub.height
+                    ) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
         if (detectContinuousCompoundGesture(ev)) return true
         if (!isDedicatedPlayerVisible() || isAnyChildDialogShowing() || !config.isGestureControlsEnabled()) {
             g2Active = false
@@ -1707,7 +1824,7 @@ class PlayerController(
                     g2Active = true
                     g2Done = false
                     cIgnoreSwipe = true
-                    holdActive = false
+                    activeHoldCancelFn?.invoke()
                     g2StartX = (ev.getX(0) + ev.getX(1)) / 2f
                     g2StartY = (ev.getY(0) + ev.getY(1)) / 2f
                     g2LastX = g2StartX
@@ -1803,26 +1920,13 @@ class PlayerController(
             }
 
             fun applyImmediatePresetRate(spd: Float, ptc: Float, forceApply: Boolean = false) {
-                playbackSpeed = spd
-                playbackPitch = ptc
-                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val ok = runCatching {
-                        mediaPlayer?.playbackParams = PlaybackParams()
-                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                            .setSpeed(playbackSpeed)
-                            .setPitch(playbackPitch)
-                    }.isSuccess
-                    if (!ok) {
-                        runCatching {
-                            mediaPlayer?.playbackParams = PlaybackParams()
-                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
-                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
-                        }
-                    }
-                } else if (forceApply || dsp.isEngineMode) {
-                    dsp.applyRateToActiveTarget()
-                }
+                val spdChanged = abs(playbackSpeed - spd) > 0.004f
+                val ptcChanged = abs(playbackPitch - ptc) > 0.004f
+                if (!forceApply && !spdChanged && !ptcChanged) return
+                playbackSpeed = spd.coerceIn(0.25f, 3.0f)
+                playbackPitch = ptc.coerceIn(0.25f, 3.0f)
+                dsp.applyRateToActiveTarget()
+                applyEffectiveMediaVolume()
                 updateSpeedAndPitchButtonText()
             }
 
@@ -1850,6 +1954,16 @@ class PlayerController(
             var twoFingerLastY = 0f
             var twoFingerHandled = false
             var playingLastUpMs = 0L
+
+            activeHoldCancelFn = {
+                holdRunnable?.let { handler.removeCallbacks(it) }
+                if (holdActive) {
+                    holdActive = false
+                    applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
+                    playingArea.contentDescription = "Playing"
+                    safeVibrate(25L)
+                }
+            }
 
             playingArea.setOnClickListener {
                 if (System.currentTimeMillis() - playingLastUpMs > 250L) {
@@ -1894,6 +2008,12 @@ class PlayerController(
                             twoFingerActive = true
                             twoFingerHandled = false
                             holdRunnable?.let { handler.removeCallbacks(it) }
+                            if (holdActive) {
+                                holdActive = false
+                                applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
+                                playingArea.contentDescription = "Playing"
+                                safeVibrate(25L)
+                            }
                             twoFingerStartX = (ev.getX(0) + ev.getX(1)) / 2f
                             twoFingerStartY = (ev.getY(0) + ev.getY(1)) / 2f
                             twoFingerLastX = twoFingerStartX
@@ -1998,6 +2118,11 @@ class PlayerController(
                                 }
                             }
                             twoFingerActive = false
+                            if (holdActive) {
+                                holdActive = false
+                                applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
+                                playingArea.contentDescription = "Playing"
+                            }
                             return@setOnTouchListener true
                         }
                         if (holdActive) {
@@ -2083,6 +2208,7 @@ class PlayerController(
                     }
                 }
                 override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                    if (isPlayerScreenLocked) return false
                     when (action) {
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
                             return fireGestureOnce("swipe_up")
@@ -2093,8 +2219,8 @@ class PlayerController(
                         else -> {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                 when (action) {
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> return fireGestureOnce("swipe_up")
-                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_down")
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> return fireGestureOnce("swipe_down")
+                                    android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> return fireGestureOnce("swipe_up")
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> return fireGestureOnce("swipe_left")
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.id -> return fireGestureOnce("swipe_right")
                                 }
@@ -2151,24 +2277,8 @@ class PlayerController(
             var sHoldRun: Runnable? = null
 
             fun applyPermPresetRate() {
-                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val ok = runCatching {
-                        mediaPlayer?.playbackParams = PlaybackParams()
-                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                            .setSpeed(playbackSpeed)
-                            .setPitch(playbackPitch)
-                    }.isSuccess
-                    if (!ok) {
-                        runCatching {
-                            mediaPlayer?.playbackParams = PlaybackParams()
-                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
-                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
-                        }
-                    }
-                } else {
-                    dsp.applyRateToActiveTarget()
-                }
+                dsp.applyRateToActiveTarget()
+                applyEffectiveMediaVolume()
                 currentSoundFilePath?.let { p ->
                     config.saveTrackSpeed(p, playbackSpeed)
                     config.saveTrackPitch(p, playbackPitch)
@@ -2260,109 +2370,78 @@ class PlayerController(
             true
         }
 
-        // Hold & drag Play/Pause button for real-time preset Speed (L/R) and Pitch (U/D) with 25ms haptic feedback
+        // Long press Play/Pause button toggles Background Play ON/OFF; quick tap plays/pauses
         playPauseButton?.let { btn ->
-            val densityB = activity.resources.displayMetrics.density
-            var bDownX = 0f; var bDownY = 0f
-            var bAnchorX = 0f; var bAnchorY = 0f
-            var bLastX = 0f; var bLastY = 0f
-            var bHold = false
-            var bBaseSpd = 1.0f; var bBasePtc = 1.0f
-            var bHoldSpd = 2.0f; var bHoldPtc = 1.0f
-            var bHoldRun: Runnable? = null
-
-            fun applyImmediatePresetRate(spd: Float, ptc: Float) {
-                playbackSpeed = spd; playbackPitch = ptc
-                if (!dsp.isEngineMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    val ok = runCatching {
-                        mediaPlayer?.playbackParams = PlaybackParams()
-                            .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                            .setSpeed(playbackSpeed)
-                            .setPitch(playbackPitch)
-                    }.isSuccess
-                    if (!ok) {
-                        runCatching {
-                            mediaPlayer?.playbackParams = PlaybackParams()
-                                .setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_DEFAULT)
-                                .setSpeed(playbackSpeed.coerceIn(0.5f, 2.5f))
-                                .setPitch(playbackPitch.coerceIn(0.5f, 2.0f))
-                        }
-                    }
-                } else {
-                    dsp.applyRateToActiveTarget()
-                }
-                updateSpeedAndPitchButtonText()
+            btn.setOnTouchListener(null)
+            btn.isLongClickable = true
+            btn.setOnClickListener {
+                if (isPlayerScreenLocked) return@setOnClickListener
+                stopPauseButtonClicked()
             }
+            btn.setOnLongClickListener {
+                if (isPlayerScreenLocked) return@setOnLongClickListener true
+                togglePlayerBackgroundPlay()
+                safeVibrate(35L)
+                true
+            }
+        }
 
-            btn.setOnClickListener { stopPauseButtonClicked() }
-            btn.setOnTouchListener { v, ev ->
+        // Unlock Screen requires a deliberate long press (650ms hold or accessibility long click)
+        btnUnlockScreen?.let { ub ->
+            val uDensity = activity.resources.displayMetrics.density
+            var uDownX = 0f
+            var uDownY = 0f
+            var uUnlockedThisHold = false
+            var uHoldRun: Runnable? = null
+
+            ub.isLongClickable = true
+            ub.setOnClickListener {
+                if (uUnlockedThisHold) {
+                    uUnlockedThisHold = false
+                    return@setOnClickListener
+                }
+                ub.announceForAccessibility("Hold Unlock Screen button to unlock")
+                safeVibrate(15L)
+            }
+            ub.setOnLongClickListener {
+                uHoldRun?.let { handler.removeCallbacks(it) }
+                uUnlockedThisHold = true
+                setPlayerScreenLocked(false)
+                true
+            }
+            ub.setOnTouchListener { _, ev ->
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                val srOn = am?.isTouchExplorationEnabled == true
+                if (srOn) return@setOnTouchListener false
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        v.parent?.requestDisallowInterceptTouchEvent(true)
-                        bDownX = ev.rawX; bDownY = ev.rawY
-                        bLastX = bDownX; bLastY = bDownY
-                        bAnchorX = bDownX; bAnchorY = bDownY
-                        bHold = false
-                        val hr = Runnable {
-                            bHold = true
-                            holdActive = true
-                            bAnchorX = bLastX; bAnchorY = bLastY
-                            bBaseSpd = playbackSpeed; bBasePtc = playbackPitch
-                            bHoldSpd = unifiedRatePresets[pickPresetClosest(config.sp.getFloat("playing_hold_speed", 2.0f))]
-                            bHoldPtc = unifiedRatePresets[pickPresetClosest(config.sp.getFloat("playing_hold_pitch", 1.0f))]
-                            applyImmediatePresetRate(bHoldSpd, bHoldPtc)
-                            safeVibrate(25L)
+                        uDownX = ev.rawX
+                        uDownY = ev.rawY
+                        uUnlockedThisHold = false
+                        uHoldRun?.let { handler.removeCallbacks(it) }
+                        val r = Runnable {
+                            uUnlockedThisHold = true
+                            setPlayerScreenLocked(false)
                         }
-                        bHoldRun = hr
-                        handler.postDelayed(hr, 280L)
+                        uHoldRun = r
+                        handler.postDelayed(r, 650L)
                         false
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val cx = ev.rawX; val cy = ev.rawY
-                        bLastX = cx; bLastY = cy
-                        val totalDist = sqrt((cx - bDownX) * (cx - bDownX) + (cy - bDownY) * (cy - bDownY)) / densityB
-                        if (!bHold && totalDist > 26f) {
-                            bHoldRun?.let { handler.removeCallbacks(it) }
-                        } else if (bHold) {
-                            val dx = cx - bAnchorX; val dy = cy - bAnchorY
-                            val step = 24f * densityB
-                            if (abs(dx) >= step && abs(dx) > abs(dy) * 1.35f) {
-                                bAnchorX = cx; bAnchorY = cy
-                                val curIdx = pickPresetClosest(bHoldSpd)
-                                val nextIdx = if (dx > 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
-                                val targetSpd = unifiedRatePresets[nextIdx]
-                                if (targetSpd != bHoldSpd) {
-                                    bHoldSpd = targetSpd
-                                    config.sp.edit().putFloat("playing_hold_speed", bHoldSpd).apply()
-                                    applyImmediatePresetRate(bHoldSpd, bHoldPtc)
-                                    safeVibrate(25L)
-                                }
-                            } else if (abs(dy) >= step && abs(dy) > abs(dx) * 1.35f) {
-                                bAnchorX = cx; bAnchorY = cy
-                                val curIdx = pickPresetClosest(bHoldPtc)
-                                val nextIdx = if (dy < 0) min(unifiedRatePresets.lastIndex, curIdx + 1) else max(0, curIdx - 1)
-                                val targetPtc = unifiedRatePresets[nextIdx]
-                                if (targetPtc != bHoldPtc) {
-                                    bHoldPtc = targetPtc
-                                    config.sp.edit().putFloat("playing_hold_pitch", bHoldPtc).apply()
-                                    applyImmediatePresetRate(bHoldSpd, bHoldPtc)
-                                    safeVibrate(25L)
-                                }
-                            }
-                            return@setOnTouchListener true
+                        val dist = sqrt((ev.rawX - uDownX) * (ev.rawX - uDownX) + (ev.rawY - uDownY) * (ev.rawY - uDownY))
+                        if (dist > 28f * uDensity) {
+                            uHoldRun?.let { handler.removeCallbacks(it) }
                         }
                         false
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        bHoldRun?.let { handler.removeCallbacks(it) }
-                        if (bHold) {
-                            bHold = false
-                            holdActive = false
-                            applyImmediatePresetRate(bBaseSpd, bBasePtc)
-                            safeVibrate(25L)
-                            return@setOnTouchListener true
+                        uHoldRun?.let { handler.removeCallbacks(it) }
+                        if (uUnlockedThisHold) {
+                            uUnlockedThisHold = false
+                            true
+                        } else {
+                            false
                         }
-                        false
                     }
                     else -> false
                 }
@@ -2373,6 +2452,10 @@ class PlayerController(
     private var traceHadMultiTouch = false
 
     fun detectContinuousCompoundGesture(ev: MotionEvent): Boolean {
+        if (isPlayerScreenLocked && isDedicatedPlayerVisible()) {
+            tracePoints.clear()
+            return false
+        }
         if (!config.isGestureControlsEnabled()) return false
         if (holdActive) {
             traceHadMultiTouch = true

@@ -736,11 +736,12 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
+                    android:contentDescription="Lock Screen"
                     android:paddingLeft="3dp"
                     android:paddingTop="3dp"
                     android:paddingRight="3dp"
                     android:paddingBottom="3dp"
-                    android:text="Background Play: OFF"
+                    android:text="Lock Screen"
                     android:textAllCaps="false"
                     android:textSize="11sp" />
 
@@ -904,6 +905,27 @@
             android:focusable="true"
             android:longClickable="false"
             android:text="" />
+
+        <Button
+            android:id="@+id/btn_unlockScreen"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_centerInParent="true"
+            android:backgroundTint="#CC1A1A2E"
+            android:contentDescription="Unlock Screen. Long press to unlock."
+            android:elevation="12dp"
+            android:longClickable="true"
+            android:minWidth="160dp"
+            android:minHeight="56dp"
+            android:paddingLeft="20dp"
+            android:paddingTop="12dp"
+            android:paddingRight="20dp"
+            android:paddingBottom="12dp"
+            android:text="Unlock Screen (Hold)"
+            android:textAllCaps="false"
+            android:textColor="#FFFFFF"
+            android:textSize="14sp"
+            android:visibility="gone" />
     </RelativeLayout>
 
     <!-- 20. Undo Delete Bar -->

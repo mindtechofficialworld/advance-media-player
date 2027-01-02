@@ -76,6 +76,8 @@ class MainActivity : AppCompatActivity() {
     private var currentTab = "home"
     private var isInsideFolder = false
     private var openedFolderFromHome = false
+    private var isVirtualMediaSwitcherActive = false
+    private var homeFolderMediaFilter = "all"
     private var currentFolderPath = ""
     private var currentActivePlaylist: PlaylistData? = null
     private var currentPlaylistFilter = "all"
@@ -301,6 +303,7 @@ class MainActivity : AppCompatActivity() {
             speedToggleButton = findViewById(R.id.speedToggleButton)
             loopToggleButton = findViewById(R.id.loopToggleButton)
             btnPlayerBgPlay = findViewById(R.id.btn_playerBgPlay)
+            btnUnlockScreen = findViewById(R.id.btn_unlockScreen)
             btnPlayerBookmark = findViewById(R.id.btn_playerBookmark)
             btnChangeOrientation = findViewById(R.id.btn_changeOrientation)
             favToggleButton = findViewById(R.id.favToggleButton)
@@ -664,7 +667,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_openEqualizer).setOnClickListener { dsp.showEqualizerDialog("player") }
         findViewById<Button>(R.id.loopToggleButton).setOnClickListener { player.toggleLoopMode() }
         findViewById<Button>(R.id.btn_playerBookmark).setOnClickListener { player.toggleBookmarkRecording() }
-        findViewById<Button>(R.id.btn_playerBgPlay).setOnClickListener { player.togglePlayerBackgroundPlay() }
+        findViewById<Button>(R.id.btn_playerBgPlay).setOnClickListener { player.togglePlayerScreenLock() }
         findViewById<Button>(R.id.btn_playerAi).setOnClickListener { showAiPlaceholderDialog() }
         findViewById<Button>(R.id.btn_playerVoiceCmd).setOnClickListener { aiAssistant.startOneShotVoiceCommand() }
         findViewById<Button>(R.id.btn_changeOrientation).setOnClickListener { player.toggleVideoOrientation() }
@@ -839,6 +842,7 @@ class MainActivity : AppCompatActivity() {
         currentTab = "home"
         isInsideFolder = false
         openedFolderFromHome = false
+        isVirtualMediaSwitcherActive = false
         config.saveLastOpenedTab("home")
         safeClearSearch()
         hideKeyboard()
@@ -846,9 +850,9 @@ class MainActivity : AppCompatActivity() {
         btnGoBack.visibility = View.GONE
         appTitleHeading.text = "Advance Media Player"
         layoutSubHeading.visibility = View.VISIBLE
-        layoutSubHeading.text = "Recently Played"
+        layoutNoResultsHeading.visibility = View.GONE
         btnSortBy.visibility = View.GONE
-        btnTopMoreOptions.visibility = View.GONE
+        btnTopMoreOptions.visibility = View.VISIBLE
         searchEditText.visibility = View.VISIBLE
         homeQuickButtonsGrid.visibility = View.VISIBLE
         pinnedDividerTop.visibility = View.VISIBLE
@@ -865,10 +869,56 @@ class MainActivity : AppCompatActivity() {
         updateTabButtonsUI()
         player.updateHomeMiniPlayerUI()
 
-        val recs = config.loadRecentList().filter { File(it).exists() && !config.isPathPendingDelete(it) }
-        currentFileListItems = recs.map { TrackQueueItem(File(it).name, it, "recent") }.toMutableList()
-        displayItems = currentFileListItems.map { DisplayRowItem(it.displayName, isFile = true, filePath = it.filePath, contextMode = "recent") }.toMutableList()
-        bindMainListView()
+        if (config.isHomeShowAllFolders()) {
+            val fMode = config.getHomeFoldersFilter()
+            homeFolderMediaFilter = fMode
+            val hidden = config.loadHiddenFoldersMap()
+            when (fMode) {
+                "audio_folders", "video_folders", "all_folders" -> {
+                    val mediaType = when (fMode) {
+                        "audio_folders" -> "audio"
+                        "video_folders" -> "video"
+                        else -> "all"
+                    }
+                    val scanned = config.scanAllDeviceMediaFolders(mediaType, true)
+                        .filter { !hidden.contains(it.path) && !config.isPathPendingDelete(it.path) }
+                        .toMutableList()
+                    folderListItems = scanned
+                    val prefix = when (fMode) {
+                        "audio_folders" -> "Audio Folders"
+                        "video_folders" -> "Video Folders"
+                        else -> "All Folders"
+                    }
+                    layoutSubHeading.text = "$prefix (${scanned.size} items)"
+                    applyFolderSorting(config.folderSortMode)
+                }
+                "only_audio", "only_video" -> {
+                    val vPath = if (fMode == "only_audio") "__ALL_AUDIO__" else "__ALL_VIDEO__"
+                    val files = player.scanFolderMedia(vPath)
+                    currentFileListItems = files.toMutableList()
+                    val prefix = if (fMode == "only_audio") "All Audio" else "All Video"
+                    layoutSubHeading.text = "$prefix (${currentFileListItems.size} items)"
+                    applyFileSorting(config.fileSortMode)
+                }
+                else -> {
+                    config.setHomeFoldersFilter("all_folders")
+                    homeFolderMediaFilter = "all_folders"
+                    val scanned = config.scanAllDeviceMediaFolders("all", true)
+                        .filter { !hidden.contains(it.path) && !config.isPathPendingDelete(it.path) }
+                        .toMutableList()
+                    folderListItems = scanned
+                    layoutSubHeading.text = "All Folders (${scanned.size} items)"
+                    applyFolderSorting(config.folderSortMode)
+                }
+            }
+        } else {
+            homeFolderMediaFilter = "all"
+            layoutSubHeading.text = "Recently Played"
+            val recs = config.loadRecentList().filter { File(it).exists() && !config.isPathPendingDelete(it) }
+            currentFileListItems = recs.map { TrackQueueItem(File(it).name, it, "recent") }.toMutableList()
+            displayItems = currentFileListItems.map { DisplayRowItem(it.displayName, isFile = true, filePath = it.filePath, contextMode = "recent") }.toMutableList()
+            bindMainListView()
+        }
     }
 
     fun loadAudioFolders() = loadMediaFolders("audio")
@@ -956,9 +1006,10 @@ class MainActivity : AppCompatActivity() {
         bindMainListView()
     }
 
-    fun openFolderFiles(folderPath: String) {
+    fun openFolderFiles(folderPath: String, keepVirtualSwitcher: Boolean = false) {
         isInsideFolder = true
         currentFolderPath = folderPath
+        isVirtualMediaSwitcherActive = (folderPath == "__ALL_MEDIA__") || (keepVirtualSwitcher && isVirtualMediaSwitcherActive)
         safeClearSearch()
         hideKeyboard()
 
@@ -978,16 +1029,21 @@ class MainActivity : AppCompatActivity() {
         val name = when (folderPath) {
             "__ALL_AUDIO__" -> "All Audio"
             "__ALL_VIDEO__" -> "All Video"
-            "__ALL_MEDIA__" -> "All Media"
+            "__ALL_MEDIA__" -> "All (Audio & Video)"
             else -> File(folderPath).name
         }
 
         val items = player.scanFolderMedia(folderPath)
-        val filtered = if (currentTab == "video") {
-            items.filter { config.getMediaTypeByExt(it.displayName) == "video" }
-        } else if (currentTab == "audio") {
-            items.filter { config.getMediaTypeByExt(it.displayName) == "audio" }
-        } else items
+        val filtered = when {
+            folderPath == "__ALL_AUDIO__" -> items.filter { config.getMediaTypeByExt(it.displayName) == "audio" }
+            folderPath == "__ALL_VIDEO__" -> items.filter { config.getMediaTypeByExt(it.displayName) == "video" }
+            folderPath == "__ALL_MEDIA__" -> items
+            currentTab == "video" -> items.filter { config.getMediaTypeByExt(it.displayName) == "video" }
+            currentTab == "audio" -> items.filter { config.getMediaTypeByExt(it.displayName) == "audio" }
+            currentTab == "home" && homeFolderMediaFilter == "audio_folders" -> items.filter { config.getMediaTypeByExt(it.displayName) == "audio" }
+            currentTab == "home" && homeFolderMediaFilter == "video_folders" -> items.filter { config.getMediaTypeByExt(it.displayName) == "video" }
+            else -> items
+        }
 
         currentFileListItems = filtered.toMutableList()
         appTitleHeading.text = "$name (${currentFileListItems.size})"
@@ -1244,7 +1300,9 @@ class MainActivity : AppCompatActivity() {
         fun refresh() {
             listBox.removeAllViews()
             val rawBms = config.loadBookmarksList()
-            val filtered = if (bmSearchQ.isBlank()) rawBms else rawBms.filter { it.name.contains(bmSearchQ, true) }
+            val filtered = if (bmSearchQ.isBlank()) rawBms else rawBms.filter {
+                it.name.contains(bmSearchQ, true) || File(it.filePath).name.contains(bmSearchQ, true)
+            }
             val bms = when (bmSortMode) {
                 "oldest" -> filtered.reversed()
                 "a_to_z" -> filtered.sortedBy { it.name.lowercase() }
@@ -1256,6 +1314,7 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             for (bm in bms) {
+                val isNote = bm.kind == "note"
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1276,23 +1335,53 @@ class MainActivity : AppCompatActivity() {
                             val p = if (it.clipPath.isNotEmpty() && File(it.clipPath).exists()) it.clipPath else it.filePath
                             TrackQueueItem(it.name, p, "bookmarks")
                         }.toMutableList()
-                        openDedicatedPlayerScreen(TrackQueueItem(bm.name, playPath, "bookmarks"), false)
-                        if (bm.clipPath.isEmpty() && bm.startMs > 0) {
-                            handler.postDelayed({ player.seekToPosition(bm.startMs.toInt()) }, 300L)
-                        }
+                        val seekStart = if (bm.clipPath.isEmpty() && bm.startMs > 0) bm.startMs.toInt() else null
+                        openDedicatedPlayerScreen(TrackQueueItem(bm.name, playPath, "bookmarks"), false, seekStart)
                     }
                 }
                 val showBmActionMenu = {
-                    val opts = arrayOf("Save to Device", "Remove Bookmark")
-                    AlertDialog.Builder(this@MainActivity).setTitle(bm.name).setItems(opts) { _, w ->
-                        when (w) {
-                            0 -> dialogs.saveBookmarkFileToDevice(bm)
-                            1 -> { config.removeBookmarkById(bm.id); refresh() }
-                        }
-                    }.show()
+                    if (isNote) {
+                        val tStr = player.formatTime(bm.startMs.toInt())
+                        val opts = arrayOf("Jump to $tStr", "Edit Note", "Remove Note")
+                        AlertDialog.Builder(this@MainActivity).setTitle(bm.name).setItems(opts) { _, w ->
+                            when (w) {
+                                0 -> openAction()
+                                1 -> {
+                                    val et = EditText(this@MainActivity).apply { setText(bm.name) }
+                                    AlertDialog.Builder(this@MainActivity)
+                                        .setTitle("Edit Note ($tStr)")
+                                        .setView(et)
+                                        .setPositiveButton("Save") { _, _ ->
+                                            val nv = et.text?.toString()?.trim()?.replace("|::|", " ")
+                                            if (!nv.isNullOrEmpty()) {
+                                                config.updateBookmarkNote(bm.id, nv)
+                                                refresh()
+                                            }
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .show()
+                                }
+                                2 -> { config.removeBookmarkById(bm.id); refresh() }
+                            }
+                        }.show()
+                    } else {
+                        val opts = arrayOf("Save to Device", "Remove Bookmark")
+                        AlertDialog.Builder(this@MainActivity).setTitle(bm.name).setItems(opts) { _, w ->
+                            when (w) {
+                                0 -> dialogs.saveBookmarkFileToDevice(bm)
+                                1 -> { config.removeBookmarkById(bm.id); refresh() }
+                            }
+                        }.show()
+                    }
+                }
+                val rowText = if (isNote) {
+                    val srcName = if (bm.filePath.startsWith("http")) bm.filePath else File(bm.filePath).name
+                    "[Note] ${bm.name} (${player.formatTime(bm.startMs.toInt())}) - $srcName"
+                } else {
+                    "${bm.name} (${player.formatTime(bm.startMs.toInt())} - ${player.formatTime(bm.endMs.toInt())})"
                 }
                 row.addView(Button(this).apply {
-                    text = "${bm.name} (${player.formatTime(bm.startMs.toInt())} - ${player.formatTime(bm.endMs.toInt())})"
+                    text = rowText
                     isAllCaps = false
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1408,6 +1497,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (item.isFolder) {
+            if (currentTab == "home") openedFolderFromHome = true
             openFolderFiles(item.folderPath)
             return
         }
@@ -1584,7 +1674,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // --- Dedicated Player Open/Close ---
-    fun openDedicatedPlayerScreen(fileItem: TrackQueueItem, fromMiniPlayer: Boolean) {
+    fun openDedicatedPlayerScreen(fileItem: TrackQueueItem, fromMiniPlayer: Boolean, startAtMs: Int? = null) {
         if (!fromMiniPlayer) {
             val queueSrc = activeSearchQueueItems ?: currentFileListItems
             if (queueSrc.isNotEmpty()) {
@@ -1608,14 +1698,20 @@ class MainActivity : AppCompatActivity() {
 
         layoutPlayerView.visibility = View.VISIBLE
         if (!fromMiniPlayer || player.currentSoundFilePath != fileItem.filePath) {
-            handler.postDelayed({ player.playSound(fileItem.filePath) }, 16L)
+            handler.postDelayed({ player.playSound(fileItem.filePath, startAtMs) }, 16L)
         } else {
+            if (startAtMs != null) player.seekToPosition(startAtMs)
             player.configureMediaVisualForTrack(fileItem.filePath)
             player.updatePlayerUIAll()
         }
     }
 
     fun closeDedicatedPlayerScreen(fromBackButton: Boolean) {
+        if (player.isPlayerScreenLocked) {
+            player.btnUnlockScreen?.announceForAccessibility("Screen is locked. Long press Unlock Screen button to unlock.")
+            player.safeVibrate(25L)
+            return
+        }
         if (fromBackButton && config.isDoubleBackPlayerCloseEnabled()) {
             val now = System.currentTimeMillis()
             if (now - lastBackPlayerAtMs > 650L) {
@@ -1624,6 +1720,8 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
+        player.setPlayerScreenLocked(false, true)
+        player.applyPlayerFullscreenMode(false)
         player.detachVideoDisplay()
         player.resetOrientationToSystem()
         layoutPlayerView.visibility = View.GONE
@@ -1640,6 +1738,11 @@ class MainActivity : AppCompatActivity() {
     fun handleGoBack() {
         val prevFocus = currentFocus
         when {
+            player.isDedicatedPlayerVisible() && player.isPlayerScreenLocked -> {
+                player.btnUnlockScreen?.announceForAccessibility("Screen is locked. Long press Unlock Screen button to unlock.")
+                player.safeVibrate(25L)
+                return
+            }
             player.isDedicatedPlayerVisible() -> closeDedicatedPlayerScreen(true)
             isFileSelectionMode -> exitFileSelectionMode()
             currentTab == "settings" && settings.handleSettingsBack() -> {}
@@ -1703,10 +1806,29 @@ class MainActivity : AppCompatActivity() {
         if (q.isEmpty()) {
             activeSearchQueueItems = null
             if (currentTab == "home" && !isInsideFolder) {
-                layoutSubHeading.text = "Recently Played"
+                if (!config.isHomeShowAllFolders()) layoutSubHeading.text = "Recently Played"
                 layoutNoResultsHeading.visibility = View.GONE
             }
             refreshCurrentActiveListView()
+            return
+        }
+        if (currentTab == "home" && !isInsideFolder && config.isHomeShowAllFolders()) {
+            if (homeFolderMediaFilter == "only_audio" || homeFolderMediaFilter == "only_video") {
+                val matched = currentFileListItems.filter { it.displayName.lowercase().contains(q) }
+                activeSearchQueueItems = matched
+                displayItems = matched.map { DisplayRowItem(it.displayName, isFile = true, filePath = it.filePath, contextMode = it.contextMode) }.toMutableList()
+                layoutSubHeading.text = "Search result ${matched.size} ${if (matched.size == 1) "item" else "items"}"
+                layoutNoResultsHeading.text = "No search results found"
+                layoutNoResultsHeading.visibility = if (matched.isEmpty()) View.VISIBLE else View.GONE
+                bindMainListView()
+            } else {
+                val matched = folderListItems.filter { it.name.lowercase().contains(q) }
+                displayItems = matched.map { DisplayRowItem("${it.name} (${it.count})", isFolder = true, folderPath = it.path, isVirtualAll = it.isVirtualAll) }.toMutableList()
+                layoutSubHeading.text = "Search result ${matched.size} ${if (matched.size == 1) "folder" else "folders"}"
+                layoutNoResultsHeading.text = "No search results found"
+                layoutNoResultsHeading.visibility = if (matched.isEmpty()) View.VISIBLE else View.GONE
+                bindMainListView()
+            }
             return
         }
         if (currentTab == "home" && !isInsideFolder) {
@@ -1766,15 +1888,78 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showHomeFoldersFilterDialog() {
+        val cur = config.getHomeFoldersFilter()
+        val pairs = listOf(
+            "All Folders" to "all_folders",
+            "Show Only Audio Folders" to "audio_folders",
+            "Show Only Video Folders" to "video_folders",
+            "Show Only Audio" to "only_audio",
+            "Show All Videos" to "only_video"
+        )
+        val labels = pairs.map { (l, k) -> if (k == cur) "$l selected" else l }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Filter")
+            .setItems(labels) { _, which ->
+                config.setHomeShowAllFolders(true)
+                config.setHomeFoldersFilter(pairs[which].second)
+                loadHomeScreen()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun showTopMoreOptionsDialog() {
-        val opts = when {
-            isInsideFolder -> arrayOf("Play All", "Shuffle All", "Sort By", "Reset Positions (This Folder)")
-            currentTab == "favorites" -> arrayOf("Sort By", "Reset Positions (Favorites)", "Clear All")
-            else -> arrayOf("Sort By", "Clear All")
+        val optsList = mutableListOf<String>()
+        when {
+            currentTab == "home" && !isInsideFolder -> {
+                if (config.isHomeShowAllFolders()) {
+                    optsList.addAll(listOf("Hide Folders", "Sort By", "Filter", "Share App"))
+                } else {
+                    optsList.addAll(listOf("Show All Folders", "Share App"))
+                }
+            }
+            isInsideFolder -> {
+                when {
+                    currentFolderPath == "__ALL_MEDIA__" -> {
+                        optsList.add("Switch to Audio")
+                        optsList.add("Switch to Video")
+                    }
+                    isVirtualMediaSwitcherActive && currentFolderPath == "__ALL_AUDIO__" -> {
+                        optsList.add("Switch to Video")
+                        optsList.add("Switch to All (Audio & Video)")
+                    }
+                    isVirtualMediaSwitcherActive && currentFolderPath == "__ALL_VIDEO__" -> {
+                        optsList.add("Switch to Audio")
+                        optsList.add("Switch to All (Audio & Video)")
+                    }
+                }
+                optsList.addAll(listOf("Play All", "Shuffle All", "Sort By", "Reset Positions (This Folder)"))
+            }
+            currentTab == "favorites" -> {
+                optsList.addAll(listOf("Sort By", "Reset Positions (Favorites)", "Clear All"))
+            }
+            else -> {
+                optsList.addAll(listOf("Sort By", "Clear All"))
+            }
         }
+        val opts = optsList.toTypedArray()
         AlertDialog.Builder(this)
             .setItems(opts) { _, w ->
                 when (opts[w]) {
+                    "Show All Folders" -> {
+                        config.setHomeShowAllFolders(true)
+                        loadHomeScreen()
+                    }
+                    "Hide Folders" -> {
+                        config.setHomeShowAllFolders(false)
+                        loadHomeScreen()
+                    }
+                    "Filter" -> showHomeFoldersFilterDialog()
+                    "Share App" -> dialogs.shareInstalledApk()
+                    "Switch to Audio" -> openFolderFiles("__ALL_AUDIO__", keepVirtualSwitcher = true)
+                    "Switch to Video" -> openFolderFiles("__ALL_VIDEO__", keepVirtualSwitcher = true)
+                    "Switch to All (Audio & Video)" -> openFolderFiles("__ALL_MEDIA__", keepVirtualSwitcher = true)
                     "Play All" -> {
                         if (currentFileListItems.isNotEmpty()) {
                             player.isShuffleActivated = false
@@ -1894,18 +2079,43 @@ class MainActivity : AppCompatActivity() {
             "rewind" -> player.rewind10Seconds()
             "vol_up" -> (getSystemService(Context.AUDIO_SERVICE) as AudioManager).adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
             "vol_down" -> (getSystemService(Context.AUDIO_SERVICE) as AudioManager).adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            "lock_screen" -> player.togglePlayerScreenLock()
+            "hide_controls" -> player.togglePlayerControlsHidden()
             "bg_play" -> player.togglePlayerBackgroundPlay()
             "auto_play" -> player.toggleSessionAutoPlay()
             "repeat" -> player.toggleRepeatMode()
             "shuffle" -> player.toggleShuffleMode()
             "ab_loop" -> player.toggleLoopMode()
+            "playback_queue" -> dialogs.showPlaybackQueueDialog()
+            "add_note" -> dialogs.showAddNoteDialog(player.currentSoundFilePath, player.currentPosition.toLong())
+            "view_notes" -> dialogs.showNotesForTrackDialog(player.currentSoundFilePath, player.currentPosition.toLong()) { ms ->
+                player.seekToPosition(ms.toInt())
+            }
+            "bookmark_toggle" -> player.toggleBookmarkRecording()
             "favorite" -> toggleFavoriteCurrentTrack()
+            "speed_dialog" -> dialogs.showSpeedSelectorDialog()
             "speed_up" -> player.applyPlaybackSpeed(player.playbackSpeed + 0.25f)
             "speed_down" -> player.applyPlaybackSpeed(player.playbackSpeed - 0.25f)
+            "pitch_up" -> player.applyPlaybackPitch(player.playbackPitch + 0.25f)
+            "pitch_down" -> player.applyPlaybackPitch(player.playbackPitch - 0.25f)
             "equalizer" -> dsp.showEqualizerDialog("player")
             "orientation" -> player.toggleVideoOrientation()
+            "mute_video" -> {
+                val next = !config.isVideoMuteOnStartEnabled()
+                config.setVideoMuteOnStartEnabled(next)
+                player.videoUnmutedManually = !next
+                player.applyEffectiveMediaVolume()
+            }
+            "audio_ducking" -> {
+                config.setAudioDuckingEnabled(!config.isAudioDuckingEnabled())
+                player.updateDuckingState()
+            }
+            "sleep_timer" -> dialogs.showSleepTimerDialog()
+            "more_options" -> dialogs.showMoreOptionsDialog()
+            "ask_ai" -> showAiPlaceholderDialog()
             "live_mode" -> aiAssistant.toggleLiveModeFromOutside()
             "voice_command" -> aiAssistant.startOneShotVoiceCommand()
+            "close_player" -> closeDedicatedPlayerScreen(false)
             "open_favorites" -> loadFavoritesScreen()
             "open_playlists" -> loadPlaylistsScreen()
             "open_editor" -> showEditorPlaceholderDialog()

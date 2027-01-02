@@ -695,7 +695,10 @@ class DialogsManager(
     // --- Sort, Speed/Pitch, Sleep Timer, More Options ---
     fun showSortDialog() {
         val tab = currentTabProvider()
-        val isFolderContext = (tab == "audio" || tab == "video") && !player.isInsideFolderProvider()
+        val isHomeAllFolders = tab == "home" && !player.isInsideFolderProvider() && config.isHomeShowAllFolders()
+        val homeFilter = if (isHomeAllFolders) config.getHomeFoldersFilter() else ""
+        val isFolderContext = ((tab == "audio" || tab == "video") && !player.isInsideFolderProvider()) ||
+            (isHomeAllFolders && (homeFilter == "all_folders" || homeFilter == "audio_folders" || homeFilter == "video_folders"))
         val currentMode = if (isFolderContext) config.folderSortMode else config.fileSortMode
         val opts = listOf(
             "A to Z" to "a_to_z",
@@ -878,6 +881,18 @@ class DialogsManager(
             })
         }
 
+        addBtn(if (player.isBackgroundAllowedNow()) "Background Play: ON" else "Background Play: OFF") {
+            player.togglePlayerBackgroundPlay()
+        }
+        addBtn("Playback Queue (${player.playbackQueueItems.size})") { showPlaybackQueueDialog() }
+        addBtn("Add Note / Chapter") {
+            showAddNoteDialog(curPath, player.currentPosition.toLong())
+        }
+        addBtn("View Notes / Chapters") {
+            showNotesForTrackDialog(curPath, player.currentPosition.toLong()) { ms ->
+                player.seekToPosition(ms.toInt())
+            }
+        }
         addBtn(if (player.isRepeatActivated) "Repeat: ON" else "Repeat: OFF") { player.toggleRepeatMode() }
         addBtn(if (player.isShuffleActivated) "Shuffle: ON" else "Shuffle: OFF") { player.toggleShuffleMode() }
 
@@ -1490,5 +1505,428 @@ class DialogsManager(
                 }
             }
         }.start()
+    }
+
+    fun shareInstalledApk() {
+        runCatching {
+            val appInfo = activity.packageManager.getApplicationInfo(activity.packageName, 0)
+            val apkSrc = File(appInfo.sourceDir)
+            @Suppress("DEPRECATION")
+            val verName = runCatching { activity.packageManager.getPackageInfo(activity.packageName, 0).versionName }.getOrNull()?.takeIf { it.isNotBlank() } ?: "release"
+            val shareDir = File(activity.cacheDir, "shared_apk").apply { mkdirs() }
+            val outApk = File(shareDir, "AdvanceMediaPlayer-v$verName.apk")
+            if (!outApk.exists() || outApk.length() != apkSrc.length()) {
+                apkSrc.copyTo(outApk, overwrite = true)
+            }
+            val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", outApk)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, "Advance Media Player")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activity.startActivity(Intent.createChooser(intent, "Share App"))
+        }.onFailure {
+            player.safeSpeak("Unable to share app")
+        }
+    }
+
+    fun showAddNoteDialog(filePath: String?, atMs: Long, onSaved: (() -> Unit)? = null) {
+        if (filePath.isNullOrBlank()) {
+            player.safeSpeak("No active media")
+            return
+        }
+        val safeMs = atMs.coerceAtLeast(0L)
+        val timeLabel = player.formatTime(safeMs.toInt())
+        val input = EditText(activity).apply {
+            hint = "Enter note or chapter title"
+            setSingleLine(false)
+            maxLines = 3
+        }
+        val dlg = AlertDialog.Builder(activity)
+            .setTitle("Add Note at $timeLabel")
+            .setView(input)
+            .setPositiveButton("Save Note") { _, _ ->
+                val txt = input.text?.toString()?.trim()?.replace("|::|", " ")?.ifEmpty { "Note at $timeLabel" }
+                    ?: "Note at $timeLabel"
+                config.addTimestampNote(txt, filePath, safeMs)
+                player.safeSpeak("Note saved at $timeLabel")
+                onSaved?.invoke()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    fun showNotesForTrackDialog(filePath: String?, curPosMs: Long, onJumpToMs: (Long) -> Unit) {
+        if (filePath.isNullOrBlank()) {
+            player.safeSpeak("No active media")
+            return
+        }
+        val d = activity.resources.displayMetrics.density
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
+        }
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        lateinit var dlg: android.app.Dialog
+        val btnClose = Button(activity).apply {
+            text = "Close"; isAllCaps = false; textSize = 12f
+            setOnClickListener { dlg.dismiss() }
+        }
+        val tvTitle = TextView(activity).apply {
+            text = "Notes & Chapters"
+            setTextColor(Color.WHITE); textSize = 16f
+            setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnAddNow = Button(activity).apply {
+            text = "Add Note"; isAllCaps = false; textSize = 12f
+        }
+        topRow.addView(btnClose); topRow.addView(tvTitle); topRow.addView(btnAddNow)
+        root.addView(topRow)
+
+        val listView = ListView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            dividerHeight = 2
+        }
+        val emptyTv = TextView(activity).apply {
+            text = "No notes saved for this track yet."
+            setTextColor(Color.LTGRAY); textSize = 15f
+            gravity = android.view.Gravity.CENTER
+            setPadding(16, 40, 16, 40)
+            visibility = View.GONE
+        }
+        root.addView(emptyTv)
+        root.addView(listView)
+
+        val notesList = mutableListOf<BookmarkItem>()
+        lateinit var adapter: android.widget.BaseAdapter
+        fun reloadNotes() {
+            notesList.clear()
+            notesList.addAll(config.getNotesForFile(filePath))
+            tvTitle.text = "Notes (${notesList.size})"
+            emptyTv.visibility = if (notesList.isEmpty()) View.VISIBLE else View.GONE
+            listView.visibility = if (notesList.isEmpty()) View.GONE else View.VISIBLE
+            adapter.notifyDataSetChanged()
+        }
+
+        adapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = notesList.size
+            override fun getItem(p: Int) = notesList[p]
+            override fun getItemId(p: Int) = p.toLong()
+            override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
+                val note = notesList[p]
+                val tStr = player.formatTime(note.startMs.toInt())
+                val row = (cv as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding((8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt())
+                    setBackgroundColor(Color.parseColor("#181A20"))
+                    val tv = TextView(activity).apply {
+                        id = android.R.id.text1
+                        setTextColor(Color.WHITE)
+                        textSize = 15f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val optBtn = Button(activity).apply {
+                        id = android.R.id.button1
+                        text = "Options"; isAllCaps = false; textSize = 11f
+                        minWidth = 0; minimumWidth = 0
+                        isFocusable = false
+                    }
+                    addView(tv); addView(optBtn)
+                }
+                row.findViewById<TextView>(android.R.id.text1).text = "[$tStr] ${note.name}"
+                row.findViewById<Button>(android.R.id.button1).setOnClickListener {
+                    val acts = arrayOf("Jump to $tStr", "Edit Note", "Remove Note")
+                    val actDlg = AlertDialog.Builder(activity)
+                        .setTitle(note.name)
+                        .setItems(acts) { _, which ->
+                            when (which) {
+                                0 -> { onJumpToMs(note.startMs); dlg.dismiss() }
+                                1 -> {
+                                    val et = EditText(activity).apply { setText(note.name) }
+                                    val edDlg = AlertDialog.Builder(activity)
+                                        .setTitle("Edit Note ($tStr)")
+                                        .setView(et)
+                                        .setPositiveButton("Save") { _, _ ->
+                                            val nv = et.text?.toString()?.trim()?.replace("|::|", " ")
+                                            if (!nv.isNullOrEmpty()) {
+                                                config.updateBookmarkNote(note.id, nv)
+                                                reloadNotes()
+                                            }
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .create()
+                                    registerChildDialog(edDlg)
+                                    edDlg.show()
+                                }
+                                2 -> {
+                                    config.removeBookmarkById(note.id)
+                                    reloadNotes()
+                                }
+                            }
+                        }.create()
+                    registerChildDialog(actDlg)
+                    actDlg.show()
+                }
+                return row
+            }
+        }
+        listView.adapter = adapter
+        listView.setOnItemClickListener { _, _, pos, _ ->
+            if (pos in notesList.indices) {
+                onJumpToMs(notesList[pos].startMs)
+                dlg.dismiss()
+            }
+        }
+        btnAddNow.setOnClickListener {
+            showAddNoteDialog(filePath, curPosMs) { reloadNotes() }
+        }
+        reloadNotes()
+        dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        registerChildDialog(dlg)
+        dlg.show()
+    }
+
+    fun showPlaybackQueueDialog() {
+        player.ensurePlaybackQueueLoaded()
+        val d = activity.resources.displayMetrics.density
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
+        }
+        lateinit var dlg: android.app.Dialog
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        val btnClose = Button(activity).apply {
+            text = "Close"; isAllCaps = false; textSize = 12f
+            setOnClickListener { dlg.dismiss() }
+        }
+        val tvTitle = TextView(activity).apply {
+            text = "Playback Queue (${player.playbackQueueItems.size})"
+            setTextColor(Color.WHITE); textSize = 16f
+            setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnAddFolder = Button(activity).apply {
+            text = "Add from Folder"; isAllCaps = false; textSize = 12f
+        }
+        topRow.addView(btnClose); topRow.addView(tvTitle); topRow.addView(btnAddFolder)
+        root.addView(topRow)
+
+        val listView = ListView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            dividerHeight = 2
+        }
+        root.addView(listView)
+
+        lateinit var adapter: android.widget.BaseAdapter
+        fun syncQueueUi() {
+            player.rebuildPlaybackQueueCache(player.cachedQueueFolderPath)
+            tvTitle.text = "Playback Queue (${player.playbackQueueItems.size})"
+            adapter.notifyDataSetChanged()
+        }
+
+        fun showQueueItemActions(idx: Int) {
+            if (idx !in player.playbackQueueItems.indices) return
+            val qItem = player.playbackQueueItems[idx]
+            val opts = mutableListOf("Play Now")
+            if (idx > 0) opts.add("Move Up")
+            if (idx < player.playbackQueueItems.lastIndex) opts.add("Move Down")
+            if (idx > 0) opts.add("Move to Top")
+            if (idx < player.playbackQueueItems.lastIndex) opts.add("Move to Bottom")
+            opts.add("Remove from Queue")
+            val actDlg = AlertDialog.Builder(activity)
+                .setTitle(qItem.displayName)
+                .setItems(opts.toTypedArray()) { _, which ->
+                    val chosen = opts[which]
+                    val curPath = player.currentSoundFilePath
+                    when (chosen) {
+                        "Play Now" -> {
+                            player.playSound(qItem.filePath, null)
+                            syncQueueUi()
+                            dlg.dismiss()
+                        }
+                        "Move Up" -> if (idx > 0) {
+                            val item = player.playbackQueueItems.removeAt(idx)
+                            player.playbackQueueItems.add(idx - 1, item)
+                            if (curPath != null) player.currentSoundIndex = player.playbackQueueItems.indexOfFirst { it.filePath == curPath }
+                            syncQueueUi()
+                        }
+                        "Move Down" -> if (idx < player.playbackQueueItems.lastIndex) {
+                            val item = player.playbackQueueItems.removeAt(idx)
+                            player.playbackQueueItems.add(idx + 1, item)
+                            if (curPath != null) player.currentSoundIndex = player.playbackQueueItems.indexOfFirst { it.filePath == curPath }
+                            syncQueueUi()
+                        }
+                        "Move to Top" -> if (idx > 0) {
+                            val item = player.playbackQueueItems.removeAt(idx)
+                            player.playbackQueueItems.add(0, item)
+                            if (curPath != null) player.currentSoundIndex = player.playbackQueueItems.indexOfFirst { it.filePath == curPath }
+                            syncQueueUi()
+                        }
+                        "Move to Bottom" -> if (idx < player.playbackQueueItems.lastIndex) {
+                            val item = player.playbackQueueItems.removeAt(idx)
+                            player.playbackQueueItems.add(item)
+                            if (curPath != null) player.currentSoundIndex = player.playbackQueueItems.indexOfFirst { it.filePath == curPath }
+                            syncQueueUi()
+                        }
+                        "Remove from Queue" -> {
+                            player.playbackQueueItems.removeAt(idx)
+                            if (curPath != null) player.currentSoundIndex = player.playbackQueueItems.indexOfFirst { it.filePath == curPath }
+                            syncQueueUi()
+                        }
+                    }
+                }.create()
+            registerChildDialog(actDlg)
+            actDlg.show()
+        }
+
+        adapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = player.playbackQueueItems.size
+            override fun getItem(p: Int) = player.playbackQueueItems[p]
+            override fun getItemId(p: Int) = p.toLong()
+            override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
+                val item = player.playbackQueueItems[p]
+                val isPlayingThis = item.filePath == player.currentSoundFilePath
+                val row = (cv as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding((8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt())
+                    setBackgroundColor(Color.parseColor("#181A20"))
+                    val tv = TextView(activity).apply {
+                        id = android.R.id.text1
+                        setTextColor(Color.WHITE)
+                        textSize = 14f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val btnAct = Button(activity).apply {
+                        id = android.R.id.button1
+                        text = "Move / Actions"; isAllCaps = false; textSize = 11f
+                        minWidth = 0; minimumWidth = 0
+                        isFocusable = false
+                    }
+                    addView(tv); addView(btnAct)
+                }
+                val prefix = if (isPlayingThis) "[Playing] " else "${p + 1}. "
+                row.findViewById<TextView>(android.R.id.text1).apply {
+                    text = "$prefix${item.displayName}"
+                    setTextColor(if (isPlayingThis) Color.parseColor("#80CBC4") else Color.WHITE)
+                }
+                row.findViewById<Button>(android.R.id.button1).setOnClickListener {
+                    showQueueItemActions(p)
+                }
+                return row
+            }
+        }
+        listView.adapter = adapter
+        listView.setOnItemClickListener { _, _, pos, _ ->
+            if (pos in player.playbackQueueItems.indices) {
+                player.playSound(player.playbackQueueItems[pos].filePath, null)
+                syncQueueUi()
+                dlg.dismiss()
+            }
+        }
+        listView.setOnItemLongClickListener { _, _, pos, _ ->
+            showQueueItemActions(pos)
+            true
+        }
+
+        btnAddFolder.setOnClickListener {
+            val hidden = config.loadHiddenFoldersMap()
+            val folders = config.scanAllDeviceMediaFolders("all", true)
+                .filter { !hidden.contains(it.path) && !config.isPathPendingDelete(it.path) }
+            if (folders.isEmpty()) {
+                player.safeSpeak("No folders found")
+                return@setOnClickListener
+            }
+            val fLabels = folders.map { "${it.name} (${it.count})" }.toTypedArray()
+            val fDlg = AlertDialog.Builder(activity)
+                .setTitle("Select Folder")
+                .setItems(fLabels) { _, fi ->
+                    val chosenFld = folders[fi]
+                    val tracks = player.scanFolderMedia(chosenFld.path).sortedBy { it.displayName.lowercase() }
+                    if (tracks.isEmpty()) return@setItems
+                    val tRoot = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setBackgroundColor(Color.BLACK)
+                        setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
+                    }
+                    lateinit var tDlg: android.app.Dialog
+                    val tTop = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
+                    tTop.addView(Button(activity).apply { text = "Back"; isAllCaps = false; setOnClickListener { tDlg.dismiss() } })
+                    tTop.addView(TextView(activity).apply {
+                        text = chosenFld.name; setTextColor(Color.WHITE); textSize = 15f; setPadding(12, 0, 12, 0)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    tTop.addView(Button(activity).apply {
+                        text = "Add All (${tracks.size})"; isAllCaps = false
+                        setOnClickListener {
+                            var added = 0
+                            for (tr in tracks) {
+                                if (player.playbackQueueItems.none { it.filePath == tr.filePath }) {
+                                    player.playbackQueueItems.add(tr)
+                                    added++
+                                }
+                            }
+                            syncQueueUi()
+                            player.safeSpeak("Added $added tracks to queue")
+                            tDlg.dismiss()
+                        }
+                    })
+                    tRoot.addView(tTop)
+                    val tList = ListView(activity).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+                    lateinit var tAdp: android.widget.BaseAdapter
+                    tAdp = object : android.widget.BaseAdapter() {
+                        override fun getCount() = tracks.size
+                        override fun getItem(p: Int) = tracks[p]
+                        override fun getItemId(p: Int) = p.toLong()
+                        override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
+                            val tr = tracks[p]
+                            val inQ = player.playbackQueueItems.any { it.filePath == tr.filePath }
+                            return (cv as? TextView ?: TextView(activity).apply {
+                                setTextColor(Color.WHITE); textSize = 15f; setPadding(14, 18, 14, 18)
+                            }).apply {
+                                text = if (inQ) "[In Queue] ${tr.displayName}" else tr.displayName
+                            }
+                        }
+                    }
+                    tList.adapter = tAdp
+                    tList.setOnItemClickListener { _, _, ti, _ ->
+                        val tr = tracks[ti]
+                        if (player.playbackQueueItems.none { it.filePath == tr.filePath }) {
+                            player.playbackQueueItems.add(tr)
+                            syncQueueUi()
+                            tAdp.notifyDataSetChanged()
+                        }
+                    }
+                    tRoot.addView(tList)
+                    tDlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+                        setContentView(tRoot, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    }
+                    registerChildDialog(tDlg)
+                    tDlg.show()
+                }.create()
+            registerChildDialog(fDlg)
+            fDlg.show()
+        }
+
+        dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        registerChildDialog(dlg)
+        dlg.show()
     }
 }

@@ -122,6 +122,8 @@ class OnlineStreamManager(
     private var currentResolved: ResolvedStreamInfo? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastOnlineGestureAtMs = 0L
+    private var onlineScreenLocked = false
+    private var pUnlockBtn: Button? = null
 
     // Bookmark recording in online stream
     private var bmRecording = false
@@ -1514,6 +1516,22 @@ class OnlineStreamManager(
             private var r2LastY = 0f
 
             override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (onlineScreenLocked) {
+                    r2Active = false
+                    r2Handled = false
+                    pUnlockBtn?.let { ub ->
+                        if (ub.visibility == View.VISIBLE) {
+                            val loc = IntArray(2)
+                            ub.getLocationOnScreen(loc)
+                            if (ev.rawX >= loc[0] && ev.rawX <= loc[0] + ub.width &&
+                                ev.rawY >= loc[1] && ev.rawY <= loc[1] + ub.height
+                            ) {
+                                return super.dispatchTouchEvent(ev)
+                            }
+                        }
+                    }
+                    return true
+                }
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         r2Active = false
@@ -1609,7 +1627,7 @@ class OnlineStreamManager(
         topGroup.addView(android.widget.HorizontalScrollView(activity).apply { isHorizontalScrollBarEnabled = false; addView(r1) })
 
         val r2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnBg = compactBtn("Background Play: ${if (bgPlay) "ON" else "OFF"}", weighted = false, tSize = 11f)
+        val btnBg = compactBtn("Lock Screen", weighted = false, tSize = 11f)
         pBgBtn = btnBg
         val btnAi = compactBtn("Ask AI", weighted = false, tSize = 11f)
         val btnVoice = compactBtn("Voice Command", weighted = false, tSize = 11f)
@@ -1684,17 +1702,97 @@ class OnlineStreamManager(
             setTextColor(Color.WHITE)
             isClickable = true
             isFocusable = true
-            isLongClickable = true
+            isLongClickable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
             contentDescription = "Playing"
         }
+        val btnUnlock = Button(activity).apply {
+            text = "Unlock Screen (Hold)"
+            contentDescription = "Unlock Screen. Long press to unlock."
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#CC1A1A2E"))
+            elevation = 12f
+            isLongClickable = true
+            visibility = View.GONE
+            setPadding((20 * d).toInt(), (12 * d).toInt(), (20 * d).toInt(), (12 * d).toInt())
+            layoutParams = RelativeLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                addRule(RelativeLayout.CENTER_IN_PARENT)
+            }
+        }
+        pUnlockBtn = btnUnlock
+        fun applyOnlineFullscreen(hideBars: Boolean) {
+            val win = playerDlg?.window ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val ctrl = win.insetsController ?: return
+                if (hideBars) {
+                    ctrl.hide(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+                    ctrl.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    ctrl.show(android.view.WindowInsets.Type.statusBars() or android.view.WindowInsets.Type.navigationBars())
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                win.decorView.systemUiVisibility = if (hideBars) {
+                    (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN)
+                } else {
+                    View.SYSTEM_UI_FLAG_VISIBLE
+                }
+            }
+        }
+        fun setOnlineScreenLocked(locked: Boolean) {
+            onlineScreenLocked = locked
+            if (locked) {
+                onlineControlsHidden = true
+                topGroup.visibility = View.GONE
+                botGroup.visibility = View.GONE
+                touchOverlay.isClickable = false
+                touchOverlay.isFocusable = false
+                touchOverlay.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                applyOnlineFullscreen(true)
+                btnUnlock.visibility = View.VISIBLE
+                btnUnlock.bringToFront()
+                btnUnlock.post {
+                    btnUnlock.requestFocus()
+                    btnUnlock.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_FOCUSED)
+                }
+                player.safeVibrate(30L)
+            } else {
+                btnUnlock.visibility = View.GONE
+                touchOverlay.isClickable = true
+                touchOverlay.isFocusable = true
+                touchOverlay.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                onlineControlsHidden = false
+                topGroup.visibility = View.VISIBLE
+                botGroup.visibility = View.VISIBLE
+                applyOnlineFullscreen(false)
+                player.safeVibrate(30L)
+            }
+        }
+        fun toggleOnlineBgPlay() {
+            bgPlay = !bgPlay
+            if (bgPlay) {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkPlayer:BgPlayWakeLock")?.apply { acquire(60 * 60 * 1000L) }
+            } else {
+                runCatching { wakeLock?.release() }; wakeLock = null
+            }
+            btnBg.announceForAccessibility(if (bgPlay) "Background Play ON" else "Background Play OFF")
+        }
         fun toggleControlsVis() {
+            if (onlineScreenLocked) return
             onlineControlsHidden = !onlineControlsHidden
             topGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
             botGroup.visibility = if (onlineControlsHidden) View.GONE else View.VISIBLE
+            applyOnlineFullscreen(onlineControlsHidden)
         }
         fun executeOnlineGesture(gestureKey: String): Boolean {
-            if (!config.isGestureControlsEnabled()) return false
+            if (onlineScreenLocked || !config.isGestureControlsEnabled()) return false
             val action = config.getGestureAction(gestureKey)
             if (action == "none") return false
             val now = System.currentTimeMillis()
@@ -1707,12 +1805,38 @@ class OnlineStreamManager(
                 "rewind" -> { seekBy(-config.getRewindIntervalMs().toInt()); true }
                 "vol_up" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_RAISE, android.media.AudioManager.FLAG_SHOW_UI); true }
                 "vol_down" -> { (activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_LOWER, android.media.AudioManager.FLAG_SHOW_UI); true }
-                "bg_play" -> { btnBg.performClick(); true }
+                "lock_screen" -> { setOnlineScreenLocked(true); true }
+                "hide_controls" -> { toggleControlsVis(); true }
+                "bg_play" -> { toggleOnlineBgPlay(); true }
                 "auto_play" -> { autoPlay = !autoPlay; true }
                 "repeat" -> { repeatOn = !repeatOn; true }
                 "ab_loop" -> { btnLoop.performClick(); true }
                 "equalizer" -> { dsp.showEqualizerDialog("online"); true }
                 "orientation" -> { btnRot.performClick(); true }
+                "speed_dialog" -> { openSpeedPitchDialog(); true }
+                "speed_up" -> { curSpeed = (curSpeed + 0.25f).coerceIn(0.25f, 3.0f); applySpeedPitch(); true }
+                "speed_down" -> { curSpeed = (curSpeed - 0.25f).coerceIn(0.25f, 3.0f); applySpeedPitch(); true }
+                "pitch_up" -> { curPitch = (curPitch + 0.25f).coerceIn(0.25f, 3.0f); applySpeedPitch(); true }
+                "pitch_down" -> { curPitch = (curPitch - 0.25f).coerceIn(0.25f, 3.0f); applySpeedPitch(); true }
+                "bookmark_toggle" -> { toggleOnlineBookmark(); true }
+                "playback_queue" -> { showOnlinePlaybackQueueDialog(); true }
+                "add_note" -> { currentResolved?.let { dialogs.showAddNoteDialog(it.originalUrl, currentPosMs.toLong()) }; true }
+                "view_notes" -> {
+                    currentResolved?.let {
+                        dialogs.showNotesForTrackDialog(it.originalUrl, currentPosMs.toLong()) { ms ->
+                            val target = ms.toInt()
+                            currentPosMs = target
+                            if (!useWeb) runCatching { mp?.seekTo(target) }
+                            else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${target / 1000.0};", null)
+                        }
+                    }
+                    true
+                }
+                "more_options" -> { openMoreMenu(); true }
+                "ask_ai" -> { btnAi.performClick(); true }
+                "voice_command" -> { btnVoice.performClick(); true }
+                "switch_mode" -> { btnMode.performClick(); true }
+                "close_player" -> { playerDlg?.dismiss(); true }
                 else -> false
             }
             if (handled) lastOnlineGestureAtMs = now
@@ -1799,11 +1923,13 @@ class OnlineStreamManager(
 
             touchOverlay.setOnClickListener { toggleControlsVis() }
             touchOverlay.setOnTouchListener { v, ev ->
+                if (onlineScreenLocked) return@setOnTouchListener true
                 val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
                 val srOn = am?.isTouchExplorationEnabled == true
                 when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         v.parent?.requestDisallowInterceptTouchEvent(true)
+                        (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
                         mDownX = ev.rawX; mDownY = ev.rawY
                         mLastRawX = mDownX; mLastRawY = mDownY
                         mAnchorX = mDownX; mAnchorY = mDownY
@@ -1812,7 +1938,7 @@ class OnlineStreamManager(
                         mScrubStartMs = currentPosMs
                         mPts.clear(); mPts.add(mDownX to mDownY)
                         val hr = Runnable {
-                            if (mTwoFinger || mMoved || mScrub) return@Runnable
+                            if (onlineScreenLocked || mTwoFinger || mMoved || mScrub) return@Runnable
                             mHold = true
                             mAnchorX = mLastRawX; mAnchorY = mLastRawY
                             mBaseSpd = curSpeed; mBasePtc = curPitch
@@ -1832,6 +1958,13 @@ class OnlineStreamManager(
                             mTwoFinger = true
                             m2Handled = false
                             mHoldRun?.let { handler.removeCallbacks(it) }
+                            if (mHold) {
+                                mHold = false
+                                curSpeed = mBaseSpd; curPitch = mBasePtc
+                                applySpeedPitch()
+                                touchOverlay.contentDescription = "Playing"
+                                player.safeVibrate(25L)
+                            }
                             m2StartX = (ev.getX(0) + ev.getX(1)) / 2f
                             m2StartY = (ev.getY(0) + ev.getY(1)) / 2f
                             m2LastX = m2StartX; m2LastY = m2StartY
@@ -1851,7 +1984,7 @@ class OnlineStreamManager(
                             if (abs(cx - lx) + abs(cy - ly) >= 3f) mPts.add(cx to cy)
                         }
                         val totalDx = cx - mDownX; val totalDy = cy - mDownY
-                        if (!mHold && sqrt(totalDx * totalDx + totalDy * totalDy) > 20f * d) {
+                        if (!mHold && sqrt(totalDx * totalDx + totalDy * totalDy) > 26f * d) {
                             mMoved = true
                             mHoldRun?.let { handler.removeCallbacks(it) }
                             val slideMode = config.getSlideSeekMode()
@@ -1867,7 +2000,7 @@ class OnlineStreamManager(
                             }
                         } else if (mHold) {
                             val dx = cx - mAnchorX; val dy = cy - mAnchorY
-                            val moveStep = 24f * d
+                            val moveStep = 22f * d
                             if (abs(dx) >= moveStep && abs(dx) >= abs(dy)) {
                                 val steps = (dx / moveStep).toInt().coerceIn(-4, 4)
                                 if (steps != 0) {
@@ -1937,6 +2070,12 @@ class OnlineStreamManager(
                                 }
                             }
                             mTwoFinger = false
+                            if (mHold) {
+                                mHold = false
+                                curSpeed = mBaseSpd; curPitch = mBasePtc
+                                applySpeedPitch()
+                                touchOverlay.contentDescription = "Playing"
+                            }
                             return@setOnTouchListener true
                         }
                         if (mHold) {
@@ -2014,6 +2153,7 @@ class OnlineStreamManager(
                     }
                 }
                 override fun performAccessibilityAction(host: View, action: Int, args: android.os.Bundle?): Boolean {
+                    if (onlineScreenLocked) return false
                     when (action) {
                         android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD.id -> {
                             return executeOnlineGesture("swipe_up") || run { playNext(); true }
@@ -2025,10 +2165,10 @@ class OnlineStreamManager(
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                                 when (action) {
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.id -> {
-                                        return executeOnlineGesture("swipe_up") || run { playNext(); true }
+                                        return executeOnlineGesture("swipe_down") || run { playPrev(); true }
                                     }
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.id -> {
-                                        return executeOnlineGesture("swipe_down") || run { playPrev(); true }
+                                        return executeOnlineGesture("swipe_up") || run { playNext(); true }
                                     }
                                     android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.id -> {
                                         return executeOnlineGesture("swipe_left") || run { seekBy(-config.getRewindIntervalMs().toInt()); true }
@@ -2049,14 +2189,24 @@ class OnlineStreamManager(
         midBox.addView(sv); midBox.addView(wh); midBox.addView(cover); midBox.addView(dbg); midBox.addView(touchOverlay)
         touchOverlay.bringToFront()
 
-        root.addView(topGroup); root.addView(botGroup); root.addView(midBox)
+        root.addView(topGroup); root.addView(botGroup); root.addView(midBox); root.addView(btnUnlock)
 
         val dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
             setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         }
         playerDlg = dlg
         dialogs.registerChildDialog(dlg)
+        dlg.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN && onlineScreenLocked) {
+                btnUnlock.announceForAccessibility("Screen is locked. Long press Unlock Screen button to unlock.")
+                player.safeVibrate(25L)
+                return@setOnKeyListener true
+            }
+            false
+        }
         dlg.setOnDismissListener {
+            onlineScreenLocked = false
+            pUnlockBtn = null
             if (!bgPlay) closeOnlinePlayer()
         }
 
@@ -2076,14 +2226,43 @@ class OnlineStreamManager(
             }
         }
         btnBm.setOnClickListener { toggleOnlineBookmark() }
-        btnBg.setOnClickListener {
-            bgPlay = !bgPlay
-            btnBg.text = "Background Play: ${if (bgPlay) "ON" else "OFF"}"
-            if (bgPlay) {
-                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkPlayer:BgPlayWakeLock")?.apply { acquire(60 * 60 * 1000L) }
-            } else {
-                runCatching { wakeLock?.release() }; wakeLock = null
+        btnBg.setOnClickListener { setOnlineScreenLocked(true) }
+        run {
+            var uDownX = 0f; var uDownY = 0f
+            var uUnlocked = false
+            var uRun: Runnable? = null
+            btnUnlock.setOnClickListener {
+                if (uUnlocked) { uUnlocked = false; return@setOnClickListener }
+                btnUnlock.announceForAccessibility("Hold Unlock Screen button to unlock")
+                player.safeVibrate(15L)
+            }
+            btnUnlock.setOnLongClickListener {
+                uRun?.let { handler.removeCallbacks(it) }
+                uUnlocked = true
+                setOnlineScreenLocked(false)
+                true
+            }
+            btnUnlock.setOnTouchListener { _, ev ->
+                val am = activity.getSystemService(Context.ACCESSIBILITY_SERVICE) as? android.view.accessibility.AccessibilityManager
+                if (am?.isTouchExplorationEnabled == true) return@setOnTouchListener false
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        uDownX = ev.rawX; uDownY = ev.rawY; uUnlocked = false
+                        uRun?.let { handler.removeCallbacks(it) }
+                        val r = Runnable { uUnlocked = true; setOnlineScreenLocked(false) }
+                        uRun = r; handler.postDelayed(r, 650L); false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (sqrt((ev.rawX - uDownX) * (ev.rawX - uDownX) + (ev.rawY - uDownY) * (ev.rawY - uDownY)) > 28f * d) {
+                            uRun?.let { handler.removeCallbacks(it) }
+                        }; false
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        uRun?.let { handler.removeCallbacks(it) }
+                        if (uUnlocked) { uUnlocked = false; true } else false
+                    }
+                    else -> false
+                }
             }
         }
         btnAi.setOnClickListener {
@@ -2127,120 +2306,13 @@ class OnlineStreamManager(
         })
         bPrev.setOnClickListener { playPrev() }
         bRw.setOnClickListener { seekBy(-config.getRewindIntervalMs().toInt()) }
-        run {
-            val density = activity.resources.displayMetrics.density
-            var oDownX = 0f
-            var oDownY = 0f
-            var lastMoveX = 0f
-            var lastMoveY = 0f
-            var lastAnchorX = 0f
-            var lastAnchorY = 0f
-            var oHold = false
-            var oMoved = false
-            var oBaseSpd = 1.0f
-            var oBasePtc = 1.0f
-            var oStartSpd = 2.0f
-            var oStartPtc = 1.0f
-            var oHoldRun: Runnable? = null
-            val ratePresets = floatArrayOf(0.25f, 0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 1.75f, 2.0f, 2.5f, 3.0f)
-            fun nearestPreset(value: Float): Float {
-                var best = ratePresets[0]
-                var bestDiff = Float.MAX_VALUE
-                for (p in ratePresets) {
-                    val diff = abs(p - value)
-                    if (diff < bestDiff) { bestDiff = diff; best = p }
-                }
-                return best
-            }
-            fun stepPreset(cur: Float, deltaSteps: Int): Float {
-                var idx = 0
-                var best = Float.MAX_VALUE
-                for (i in ratePresets.indices) {
-                    val diff = abs(ratePresets[i] - cur)
-                    if (diff < best) { best = diff; idx = i }
-                }
-                return ratePresets[(idx + deltaSteps).coerceIn(0, ratePresets.lastIndex)]
-            }
-
-            bPP.setOnClickListener { togglePlayPause() }
-            bPP.setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        v.parent?.requestDisallowInterceptTouchEvent(true)
-                        (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
-                        oDownX = ev.rawX; oDownY = ev.rawY
-                        lastMoveX = ev.rawX; lastMoveY = ev.rawY
-                        lastAnchorX = ev.rawX; lastAnchorY = ev.rawY
-                        oHold = false; oMoved = false
-                        val hr = Runnable {
-                            oHold = true
-                            v.parent?.requestDisallowInterceptTouchEvent(true)
-                            (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
-                            oBaseSpd = curSpeed; oBasePtc = curPitch
-                            oStartSpd = nearestPreset(config.sp.getFloat("playing_hold_speed", 2.0f))
-                            oStartPtc = nearestPreset(config.sp.getFloat("playing_hold_pitch", 1.0f))
-                            lastAnchorX = lastMoveX; lastAnchorY = lastMoveY
-                            curSpeed = oStartSpd; curPitch = oStartPtc
-                            applySpeedPitch()
-                            player.safeVibrate(25L)
-                        }
-                        oHoldRun = hr
-                        handler.postDelayed(hr, 260L)
-                        false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        lastMoveX = ev.rawX; lastMoveY = ev.rawY
-                        val dx = ev.rawX - oDownX; val dy = ev.rawY - oDownY
-                        if (!oHold && sqrt(dx * dx + dy * dy) / density > 20f) {
-                            oMoved = true
-                            oHoldRun?.let { handler.removeCallbacks(it) }
-                        } else if (oHold) {
-                            v.parent?.requestDisallowInterceptTouchEvent(true)
-                            (v.parent?.parent as? ViewGroup)?.requestDisallowInterceptTouchEvent(true)
-                            val adx = ev.rawX - lastAnchorX
-                            val ady = ev.rawY - lastAnchorY
-                            val stepPx = 24f * density
-                            if (abs(adx) >= abs(ady) && abs(adx) >= stepPx) {
-                                val steps = (adx / stepPx).toInt().coerceIn(-4, 4)
-                                val targetSpd = stepPreset(curSpeed, steps)
-                                lastAnchorX += steps * stepPx
-                                lastAnchorY = ev.rawY
-                                if (targetSpd != curSpeed) {
-                                    curSpeed = targetSpd
-                                    config.sp.edit().putFloat("playing_hold_speed", curSpeed).apply()
-                                    applySpeedPitch()
-                                    player.safeVibrate(25L)
-                                }
-                            } else if (abs(ady) > abs(adx) && abs(ady) >= stepPx) {
-                                val steps = (-ady / stepPx).toInt().coerceIn(-4, 4)
-                                val targetPtc = stepPreset(curPitch, steps)
-                                lastAnchorY -= steps * stepPx
-                                lastAnchorX = ev.rawX
-                                if (targetPtc != curPitch) {
-                                    curPitch = targetPtc
-                                    config.sp.edit().putFloat("playing_hold_pitch", curPitch).apply()
-                                    applySpeedPitch()
-                                    player.safeVibrate(25L)
-                                }
-                            }
-                            return@setOnTouchListener true
-                        }
-                        false
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        oHoldRun?.let { handler.removeCallbacks(it) }
-                        if (oHold) {
-                            oHold = false
-                            curSpeed = oBaseSpd; curPitch = oBasePtc
-                            applySpeedPitch()
-                            player.safeVibrate(25L)
-                            return@setOnTouchListener true
-                        }
-                        false
-                    }
-                    else -> false
-                }
-            }
+        bPP.isLongClickable = true
+        bPP.setOnClickListener { if (!onlineScreenLocked) togglePlayPause() }
+        bPP.setOnLongClickListener {
+            if (onlineScreenLocked) return@setOnLongClickListener true
+            toggleOnlineBgPlay()
+            player.safeVibrate(35L)
+            true
         }
         bFw.setOnClickListener { seekBy(config.getForwardIntervalMs().toInt()) }
         bNext.setOnClickListener { playNext() }
@@ -2249,36 +2321,205 @@ class OnlineStreamManager(
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
     }
 
+    private fun showOnlinePlaybackQueueDialog() {
+        val d = activity.resources.displayMetrics.density
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding((14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt(), (14 * d).toInt())
+        }
+        lateinit var dlg: android.app.Dialog
+        val topRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val btnClose = Button(activity).apply { text = "Close"; isAllCaps = false; setOnClickListener { dlg.dismiss() } }
+        val tvTitle = TextView(activity).apply {
+            text = "Playback Queue (${queue.size})"
+            setTextColor(Color.WHITE); textSize = 16f; setPadding((10 * d).toInt(), 0, (10 * d).toInt(), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnAddSaved = Button(activity).apply { text = "Add Saved"; isAllCaps = false }
+        topRow.addView(btnClose); topRow.addView(tvTitle); topRow.addView(btnAddSaved)
+        root.addView(topRow)
+
+        val listView = android.widget.ListView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            dividerHeight = 2
+        }
+        root.addView(listView)
+        lateinit var adapter: android.widget.BaseAdapter
+        fun syncQueueUi() {
+            tvTitle.text = "Playback Queue (${queue.size})"
+            adapter.notifyDataSetChanged()
+        }
+        fun showActions(idx: Int) {
+            if (idx !in queue.indices) return
+            val qItem = queue[idx]
+            val opts = mutableListOf("Play Now")
+            if (idx > 0) opts.add("Move Up")
+            if (idx < queue.lastIndex) opts.add("Move Down")
+            if (idx > 0) opts.add("Move to Top")
+            if (idx < queue.lastIndex) opts.add("Move to Bottom")
+            opts.add("Remove from Queue")
+            val actDlg = AlertDialog.Builder(activity)
+                .setTitle(qItem.title.ifBlank { qItem.url })
+                .setItems(opts.toTypedArray()) { _, which ->
+                    val curUrl = queue.getOrNull(queueIdx)?.url
+                    when (opts[which]) {
+                        "Play Now" -> {
+                            queueIdx = idx
+                            startStream(qItem.url, isVideoMode, currentQuality)
+                            dlg.dismiss()
+                        }
+                        "Move Up" -> if (idx > 0) {
+                            val item = queue.removeAt(idx); queue.add(idx - 1, item)
+                            if (curUrl != null) queueIdx = queue.indexOfFirst { it.url == curUrl }.coerceAtLeast(0)
+                            syncQueueUi()
+                        }
+                        "Move Down" -> if (idx < queue.lastIndex) {
+                            val item = queue.removeAt(idx); queue.add(idx + 1, item)
+                            if (curUrl != null) queueIdx = queue.indexOfFirst { it.url == curUrl }.coerceAtLeast(0)
+                            syncQueueUi()
+                        }
+                        "Move to Top" -> if (idx > 0) {
+                            val item = queue.removeAt(idx); queue.add(0, item)
+                            if (curUrl != null) queueIdx = queue.indexOfFirst { it.url == curUrl }.coerceAtLeast(0)
+                            syncQueueUi()
+                        }
+                        "Move to Bottom" -> if (idx < queue.lastIndex) {
+                            val item = queue.removeAt(idx); queue.add(item)
+                            if (curUrl != null) queueIdx = queue.indexOfFirst { it.url == curUrl }.coerceAtLeast(0)
+                            syncQueueUi()
+                        }
+                        "Remove from Queue" -> {
+                            queue.removeAt(idx)
+                            queueIdx = if (curUrl != null) queue.indexOfFirst { it.url == curUrl }.coerceAtLeast(0) else 0
+                            syncQueueUi()
+                        }
+                    }
+                }.create()
+            dialogs.registerChildDialog(actDlg)
+            actDlg.show()
+        }
+        adapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = queue.size
+            override fun getItem(p: Int) = queue[p]
+            override fun getItemId(p: Int) = p.toLong()
+            override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
+                val item = queue[p]
+                val isCur = (p == queueIdx)
+                val row = (cv as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding((8 * d).toInt(), (10 * d).toInt(), (8 * d).toInt(), (10 * d).toInt())
+                    setBackgroundColor(Color.parseColor("#181A20"))
+                    val tv = TextView(activity).apply {
+                        id = android.R.id.text1; setTextColor(Color.WHITE); textSize = 14f
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val btnAct = Button(activity).apply {
+                        id = android.R.id.button1; text = "Move / Actions"; isAllCaps = false; textSize = 11f
+                        minWidth = 0; minimumWidth = 0; isFocusable = false
+                    }
+                    addView(tv); addView(btnAct)
+                }
+                row.findViewById<TextView>(android.R.id.text1).apply {
+                    text = "${if (isCur) "[Playing] " else "${p + 1}. "}${item.title.ifBlank { item.url }}"
+                    setTextColor(if (isCur) Color.parseColor("#80CBC4") else Color.WHITE)
+                }
+                row.findViewById<Button>(android.R.id.button1).setOnClickListener { showActions(p) }
+                return row
+            }
+        }
+        listView.adapter = adapter
+        listView.setOnItemClickListener { _, _, pos, _ ->
+            if (pos in queue.indices) {
+                queueIdx = pos
+                startStream(queue[pos].url, isVideoMode, currentQuality)
+                dlg.dismiss()
+            }
+        }
+        listView.setOnItemLongClickListener { _, _, pos, _ -> showActions(pos); true }
+        btnAddSaved.setOnClickListener {
+            val saved = loadSavedLinksList()
+            if (saved.isEmpty()) { player.safeSpeak("No saved links"); return@setOnClickListener }
+            val sLabels = saved.map { it.title.ifBlank { it.url } }.toTypedArray()
+            val sDlg = AlertDialog.Builder(activity).setTitle("Add Saved Link to Queue")
+                .setItems(sLabels) { _, si ->
+                    val sItem = saved[si]
+                    if (queue.none { it.url == sItem.url }) {
+                        queue.add(sItem)
+                        syncQueueUi()
+                    }
+                }.create()
+            dialogs.registerChildDialog(sDlg); sDlg.show()
+        }
+        dlg = android.app.Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen).apply {
+            setContentView(root, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        }
+        dialogs.registerChildDialog(dlg); dlg.show()
+    }
+
     private fun openMoreMenu() {
         val r = currentResolved ?: return
-        val items = mutableListOf("Choose Quality", "File Details", "Sleep Timer", "Auto Play: ${if (autoPlay) "ON" else "OFF"}", "Repeat: ${if (repeatOn) "ON" else "OFF"}", if (isLinkSaved(r.originalUrl)) "Remove from Saved" else "Save Link", "Download", "Copy Link", "Share")
+        val items = mutableListOf(
+            "Background Play: ${if (bgPlay) "ON" else "OFF"}",
+            "Playback Queue (${queue.size})",
+            "Add Note / Chapter",
+            "View Notes / Chapters",
+            "Choose Quality",
+            "File Details",
+            "Sleep Timer",
+            "Auto Play: ${if (autoPlay) "ON" else "OFF"}",
+            "Repeat: ${if (repeatOn) "ON" else "OFF"}",
+            if (isLinkSaved(r.originalUrl)) "Remove from Saved" else "Save Link",
+            "Download",
+            "Copy Link",
+            "Share"
+        )
         val dlg = AlertDialog.Builder(activity)
             .setItems(items.toTypedArray()) { _, w ->
-                when (items[w]) {
-                    "Choose Quality" -> {
+                val chosen = items[w]
+                when {
+                    chosen.startsWith("Background Play:") -> {
+                        bgPlay = !bgPlay
+                        if (bgPlay) {
+                            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LinkPlayer:BgPlayWakeLock")?.apply { acquire(60 * 60 * 1000L) }
+                        } else {
+                            runCatching { wakeLock?.release() }; wakeLock = null
+                        }
+                        player.safeSpeak(if (bgPlay) "Background Play ON" else "Background Play OFF")
+                    }
+                    chosen.startsWith("Playback Queue") -> showOnlinePlaybackQueueDialog()
+                    chosen == "Add Note / Chapter" -> dialogs.showAddNoteDialog(r.originalUrl, currentPosMs.toLong())
+                    chosen == "View Notes / Chapters" -> dialogs.showNotesForTrackDialog(r.originalUrl, currentPosMs.toLong()) { ms ->
+                        val target = ms.toInt()
+                        currentPosMs = target
+                        if (!useWeb) runCatching { mp?.seekTo(target) }
+                        else webPlayer?.evaluateJavascript("var v=document.querySelector('video,audio');if(v)v.currentTime=${target / 1000.0};", null)
+                    }
+                    chosen == "Choose Quality" -> {
                         val qs = arrayOf("144p", "360p", "720p")
                         AlertDialog.Builder(activity).setTitle("Quality").setItems(qs) { _, qi ->
                             startStream(r.originalUrl, true, qs[qi], currentPosMs)
                         }.show()
                     }
-                    "File Details" -> AlertDialog.Builder(activity).setTitle("Details").setMessage("Title: ${r.title}\nSite: ${r.site}\nURL: ${r.originalUrl}").setPositiveButton("OK", null).show()
-                    "Sleep Timer" -> {
+                    chosen == "File Details" -> AlertDialog.Builder(activity).setTitle("Details").setMessage("Title: ${r.title}\nSite: ${r.site}\nURL: ${r.originalUrl}").setPositiveButton("OK", null).show()
+                    chosen == "Sleep Timer" -> {
                         val mins = arrayOf("Off", "5m", "10m", "15m", "30m", "60m")
                         val vals = intArrayOf(0, 5, 10, 15, 30, 60)
                         AlertDialog.Builder(activity).setTitle("Sleep Timer").setItems(mins) { _, mi ->
                             if (vals[mi] > 0) handler.postDelayed({ if (isPlaying) togglePlayPause() }, vals[mi] * 60_000L)
                         }.show()
                     }
-                    "Auto Play: ON", "Auto Play: OFF" -> autoPlay = !autoPlay
-                    "Repeat: ON", "Repeat: OFF" -> repeatOn = !repeatOn
-                    "Save Link" -> { upsertSavedLink(SavedStreamLink(r.originalUrl, r.title, r.site, r.thumb)); refreshSavedList() }
-                    "Remove from Saved" -> { removeSavedLink(r.originalUrl); refreshSavedList() }
-                    "Download" -> openDownloadComingSoon()
-                    "Copy Link" -> {
+                    chosen == "Auto Play: ON" || chosen == "Auto Play: OFF" -> autoPlay = !autoPlay
+                    chosen == "Repeat: ON" || chosen == "Repeat: OFF" -> repeatOn = !repeatOn
+                    chosen == "Save Link" -> { upsertSavedLink(SavedStreamLink(r.originalUrl, r.title, r.site, r.thumb)); refreshSavedList() }
+                    chosen == "Remove from Saved" -> { removeSavedLink(r.originalUrl); refreshSavedList() }
+                    chosen == "Download" -> openDownloadComingSoon()
+                    chosen == "Copy Link" -> {
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("url", r.originalUrl))
                     }
-                    "Share" -> activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, r.originalUrl) }, "Share"))
+                    chosen == "Share" -> activity.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, r.originalUrl) }, "Share"))
                 }
             }.create()
         dialogs.registerChildDialog(dlg)
@@ -2367,7 +2608,7 @@ class OnlineStreamManager(
     }
 
     private fun applySpeedPitch() {
-        val (effSpd, effPtc) = dsp.computeEffectiveRate()
+        val (effSpd, effPtc) = dsp.computeRateForOnline(curSpeed, curPitch)
         val safeSpd = effSpd.coerceIn(0.25f, 3.0f)
         val safePtc = effPtc.coerceIn(0.25f, 3.0f)
         pSpeedBtn?.text = if (abs(curSpeed - 1.0f) < 0.02f) "normal speed" else String.format(Locale.US, "%.2fx", curSpeed)
@@ -2390,6 +2631,7 @@ class OnlineStreamManager(
             if (!wasPlaying && runCatching { mp?.isPlaying == true }.getOrDefault(false)) {
                 runCatching { mp?.pause() }
             }
+            runCatching { mp?.audioSessionId?.let { sid -> dsp.updateRateLoudnessMakeup(sid, safeSpd, safePtc) } }
         } else if (useWeb) {
             val keepPitch = abs(safePtc - 1.0f) < 0.02f
             val webRate = if (keepPitch) safeSpd else (safeSpd * safePtc).coerceIn(0.25f, 3.0f)
@@ -2399,10 +2641,12 @@ class OnlineStreamManager(
                     var list = document.querySelectorAll('video,audio');
                     for (var i=0;i<list.length;i++) {
                       var v = list[i];
-                      v.playbackRate = $webRate;
                       v.preservesPitch = $keepPitch;
                       if ('webkitPreservesPitch' in v) v.webkitPreservesPitch = $keepPitch;
                       if ('mozPreservesPitch' in v) v.mozPreservesPitch = $keepPitch;
+                      try { v.playbackRate = $webRate; } catch(e1) {
+                        try { v.playbackRate = Math.min(2.0, Math.max(0.5, $webRate)); } catch(e2){}
+                      }
                     }
                   } catch(e){}
                 })();
@@ -2547,6 +2791,8 @@ class OnlineStreamManager(
 
     fun closeOnlinePlayer() {
         isOnlineStreamActive = false
+        onlineScreenLocked = false
+        pUnlockBtn = null
         isPlaying = false
         curSpeed = 1.0f
         curPitch = 1.0f

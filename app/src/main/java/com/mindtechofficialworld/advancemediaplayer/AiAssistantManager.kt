@@ -184,6 +184,12 @@ class AiAssistantManager(
     private val uploadedFileCache = mutableMapOf<String, Pair<String, Long>>() // path -> (uri, ts)
     private val providerCooldownUntil = mutableMapOf<String, Long>()
     private val deadModels = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var cachedFoldersSummary: String = ""
+    @Volatile private var cachedFoldersSummaryAtMs: Long = 0L
+    @Volatile private var cachedAttachFolders: List<MediaFolderItem> = emptyList()
+    @Volatile private var cachedAttachFiles: List<File> = emptyList()
+    @Volatile private var cachedAttachAtMs: Long = 0L
+    private var activeStatusTv: TextView? = null
 
     // UI Refs
     private var aiDlg: android.app.Dialog? = null
@@ -990,40 +996,49 @@ class AiAssistantManager(
         val lastSel = sp.getString("last_selection", "AUTO") ?: "AUTO"
         val attempts = mutableListOf<Pair<AiProviderDef, String>>()
         val nowMs = System.currentTimeMillis()
+        fun isDead(pid: String, mod: String): Boolean {
+            if (deadModels.contains("$pid|$mod")) return true
+            val deadTs = sp.getLong("dead_${pid}_$mod", 0L)
+            return deadTs > 0L && (nowMs - deadTs) < 86_400_000L
+        }
         if (lastSel != "AUTO" && lastSel.contains("|")) {
             val pid = lastSel.substringBefore("|")
             val mod = lastSel.substringAfter("|")
             val p = eligibleProviders.firstOrNull { it.id == pid }
             val cooled = (providerCooldownUntil[pid] ?: 0L) > nowMs
             if (p != null && !cooled) {
-                if (!isNonChatModel(mod) && !deadModels.contains("${p.id}|$mod")) attempts.add(p to mod)
+                if (!isNonChatModel(mod) && !isDead(p.id, mod)) attempts.add(p to mod)
                 if (!hasMedia) {
                     for (m in getAvailableModelsForProvider(p)) {
-                        if (m != mod && !isNonChatModel(m) && !deadModels.contains("${p.id}|$m")) attempts.add(p to m)
+                        if (m != mod && !isNonChatModel(m) && !isDead(p.id, m)) attempts.add(p to m)
                     }
                 }
             }
         }
         val sorted = eligibleProviders.sortedByDescending { p ->
             val cd = providerCooldownUntil[p.id] ?: 0L
+            val lastFastTs = sp.getLong("fast_ts_${p.id}", 0L)
             when {
                 nowMs < cd -> -100
-                p.id == "gemini" -> 20
-                p.id == "groq" -> 12
+                p.id == "groq" && !hasMedia && lastFastTs > 0L -> 24
+                p.id == "gemini" -> 22
+                p.id == "groq" -> 16
                 else -> 5
             }
         }
         for (p in sorted) {
+            val fastMod = sp.getString("fast_model_${p.id}", null)
+                ?.takeIf { !isNonChatModel(it) && !isDead(p.id, it) }
             val pref = sp.getString("pref_${p.id}", null)
-                ?.takeIf { !isNonChatModel(it) && !deadModels.contains("${p.id}|$it") }
-            val avail = getAvailableModelsForProvider(p).filter { !deadModels.contains("${p.id}|$it") }
+                ?.takeIf { !isNonChatModel(it) && !isDead(p.id, it) }
+            val avail = getAvailableModelsForProvider(p).filter { !isDead(p.id, it) }
             val baseCands = if (hasMedia) {
-                (listOfNotNull(pref) + avail.filter { !it.contains("carbon", true) && !it.contains("pro", true) } + avail).distinct()
+                (listOfNotNull(fastMod, pref) + avail.filter { !it.contains("carbon", true) && !it.contains("pro", true) } + avail).distinct()
             } else {
-                (listOfNotNull(pref) + avail.take(3)).distinct()
+                (listOfNotNull(fastMod, pref) + avail.take(3)).distinct()
             }
             for (m in baseCands) {
-                if (!isNonChatModel(m) && !deadModels.contains("${p.id}|$m") && attempts.none { it.first.id == p.id && it.second == m }) {
+                if (!isNonChatModel(m) && !isDead(p.id, m) && attempts.none { it.first.id == p.id && it.second == m }) {
                     attempts.add(p to m)
                 }
             }
@@ -1043,9 +1058,13 @@ class AiAssistantManager(
             }
             if (reqToken != activeGenToken) return Triple(false, "Stopped", "")
             if (res.first) {
+                sp.edit()
+                    .putString("fast_model_${prov.id}", model)
+                    .putLong("fast_ts_${prov.id}", System.currentTimeMillis())
+                    .apply()
                 if (lastSel == "AUTO") {
                     val curPref = sp.getString("pref_${prov.id}", null)
-                    if (curPref == null || isNonChatModel(curPref) || deadModels.contains("${prov.id}|$curPref")) {
+                    if (curPref == null || isNonChatModel(curPref) || isDead(prov.id, curPref)) {
                         sp.edit().putString("pref_${prov.id}", model).apply()
                     }
                 }
@@ -1053,6 +1072,7 @@ class AiAssistantManager(
             }
             if (res.second == "HTTP 404") {
                 deadModels.add("${prov.id}|$model")
+                sp.edit().putLong("dead_${prov.id}_$model", System.currentTimeMillis()).apply()
             }
             if (res.second.startsWith("UPLOAD_FAIL:")) {
                 failedUploadKeys.add(key)
@@ -1254,10 +1274,11 @@ class AiAssistantManager(
                 val url = URL("${prov.baseUrl}/models/$model:generateContent?key=$apiKey")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 15_000
-                    readTimeout = if (hasMedia) 70_000 else 35_000
+                    connectTimeout = 7_000
+                    readTimeout = if (hasMedia) 65_000 else 16_000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
+                    setRequestProperty("Connection", "keep-alive")
                 }
                 activeConn = conn
 
@@ -1267,12 +1288,8 @@ class AiAssistantManager(
                     }
                     if (includeThinking && !isGemma) {
                         when {
-                            model.contains("gemini-4", true) || model.contains("helium", true) || model.contains("gemini-3", true) -> {
-                                val lvl = if (!hasMedia && (model.contains("3.5-flash-lite", true) || model.contains("3.1-flash-lite", true) || model.contains("3.6-flash", true) || model.contains("3-flash", true))) {
-                                    "MINIMAL"
-                                } else {
-                                    "LOW"
-                                }
+                            model.contains("gemini-4", true) || model.contains("helium", true) || model.contains("gemini-3", true) || model.contains("hydrogen", true) || model.contains("neon", true) -> {
+                                val lvl = if (!hasMedia) "MINIMAL" else "LOW"
                                 put("generationConfig", JSONObject().apply {
                                     put("thinkingConfig", JSONObject().put("thinkingLevel", lvl))
                                 })
@@ -1342,10 +1359,11 @@ class AiAssistantManager(
             val url = URL("${prov.baseUrl}/chat/completions")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 15_000
-                readTimeout = 40_000
+                connectTimeout = 7_000
+                readTimeout = 18_000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json")
+                setRequestProperty("Connection", "keep-alive")
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 if (prov.id == "openrouter") setRequestProperty("X-Title", "AI Assistant")
             }
@@ -1845,6 +1863,26 @@ class AiAssistantManager(
     ) {
         currentAiMode = mode
         if (mode != "home") chatMessages.clear()
+        executor.execute {
+            if (cachedFoldersSummary.isEmpty() || (System.currentTimeMillis() - cachedFoldersSummaryAtMs) > 90_000L) {
+                val summary = runCatching {
+                    config.scanAllDeviceMediaFolders("all", false).take(15).joinToString(", ") { "${it.name}(${it.count})" }
+                }.getOrDefault("")
+                if (summary.isNotEmpty()) {
+                    cachedFoldersSummary = summary
+                    cachedFoldersSummaryAtMs = System.currentTimeMillis()
+                }
+            }
+            for (p in providers) {
+                if (getActiveApiKey(p.id).isNotEmpty()) {
+                    val lastSync = sp.getLong("models_sync_${p.id}", 0L)
+                    if (lastSync == 0L || (System.currentTimeMillis() - lastSync) > 86_400_000L) {
+                        fetchLiveModelsForProvider(p)
+                        sp.edit().putLong("models_sync_${p.id}", System.currentTimeMillis()).apply()
+                    }
+                }
+            }
+        }
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -2274,12 +2312,14 @@ class AiAssistantManager(
                 }
             } else {
                 if (msg.providerInfo.isNotEmpty()) {
-                    card.addView(TextView(activity).apply {
+                    val pTv = TextView(activity).apply {
                         text = msg.providerInfo
                         setTextColor(Color.parseColor("#80CBC4"))
                         textSize = 11f
                         setPadding(0, 0, 0, 4)
-                    })
+                    }
+                    if (msg.isPlaceholder) activeStatusTv = pTv
+                    card.addView(pTv)
                 }
                 if (msg.text.isNotEmpty()) {
                     val codeRegex = Regex("```([a-zA-Z0-9_+-]*)\\n?([\\s\\S]*?)```")
@@ -2437,7 +2477,7 @@ class AiAssistantManager(
             }
             box.addView(card)
         }
-        chatScroll?.post { chatScroll?.fullScroll(View.FOCUS_DOWN) }
+        chatScroll?.post { chatScroll?.scrollTo(0, box.bottom) }
     }
 
     private fun runGenerationTask(
@@ -2506,10 +2546,13 @@ class AiAssistantManager(
                     uploadProgressTv?.text = ""
                     uploadProgressTv?.visibility = View.GONE
                     if (waitIdx in chatMessages.indices && chatMessages[waitIdx].isPlaceholder) {
-                        chatMessages[waitIdx] = chatMessages[waitIdx].copy(
-                            providerInfo = "Processing $activeProvName ($activeModelLbl)..."
-                        )
-                        renderChat()
+                        val txt = "Processing $activeProvName ($activeModelLbl)..."
+                        chatMessages[waitIdx] = chatMessages[waitIdx].copy(providerInfo = txt)
+                        if (activeStatusTv != null) {
+                            activeStatusTv?.text = txt
+                        } else {
+                            renderChat()
+                        }
                     }
                 }
             }
@@ -2617,9 +2660,19 @@ class AiAssistantManager(
         } else {
             "Track=none"
         }
-        val foldersSummary = runCatching {
-            config.scanAllDeviceMediaFolders("all", false).take(15).joinToString(", ") { "${it.name}(${it.count})" }
-        }.getOrDefault("")
+        val nowMs = System.currentTimeMillis()
+        if (cachedFoldersSummary.isEmpty() || (nowMs - cachedFoldersSummaryAtMs) > 90_000L) {
+            executor.execute {
+                val summary = runCatching {
+                    config.scanAllDeviceMediaFolders("all", false).take(15).joinToString(", ") { "${it.name}(${it.count})" }
+                }.getOrDefault("")
+                if (summary.isNotEmpty()) {
+                    cachedFoldersSummary = summary
+                    cachedFoldersSummaryAtMs = System.currentTimeMillis()
+                }
+            }
+        }
+        val foldersSummary = cachedFoldersSummary
         val activeFx = dsp.state.effects.joinToString(",").ifEmpty { "none" }
         val fxList = dsp.audioEffects.joinToString(", ") { it.label }
         val eqList = dsp.eqPresets.joinToString(", ") { it.name }
@@ -2695,7 +2748,12 @@ class AiAssistantManager(
     private fun openAudioVideoAttachmentPicker() {
         val folders = mutableListOf<MediaFolderItem>()
         val allFiles = mutableListOf<File>()
-        var isLoading = true
+        val nowMs = System.currentTimeMillis()
+        var isLoading = cachedAttachFiles.isEmpty()
+        if (!isLoading) {
+            folders.addAll(cachedAttachFolders)
+            allFiles.addAll(cachedAttachFiles)
+        }
         val maxBytes = 1024L * 1024L * 1024L // 1 GB max per file
         var filterType = "all" // "all" | "audio" | "video"
         var sortMode = "newest"
@@ -2736,11 +2794,19 @@ class AiAssistantManager(
         subRow.addView(btnSort); subRow.addView(btnFolder)
         root.addView(subRow)
 
-        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(ScrollView(activity).apply {
+        val statusTv = TextView(activity).apply {
+            text = "Loading media files..."
+            setTextColor(Color.LTGRAY)
+            setPadding(16, 24, 16, 24)
+            visibility = if (isLoading) View.VISIBLE else View.GONE
+        }
+        val attachListView = android.widget.ListView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            addView(listBox)
-        })
+            dividerHeight = 2
+            visibility = if (isLoading) View.GONE else View.VISIBLE
+        }
+        root.addView(statusTv)
+        root.addView(attachListView)
 
         val botBar = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val tvSel = TextView(activity).apply {
@@ -2762,17 +2828,91 @@ class AiAssistantManager(
         botBar.addView(tvSel); botBar.addView(btnDone)
         root.addView(botBar)
 
-        fun refresh() {
+        val displayedFiles = mutableListOf<File>()
+        fun updateHeaderCounts() {
             btnAll.text = if (filterType == "all") "ALL (SELECTED)" else "ALL"
             btnAud.text = if (filterType == "audio") "AUDIO (SELECTED)" else "AUDIO"
             btnVid.text = if (filterType == "video") "VIDEO (SELECTED)" else "VIDEO"
             tvSel.text = "Selected: ${pendingAttachments.size} / 3"
             btnDone.text = "Attach Selected Files"
             btnDone.visibility = if (pendingAttachments.isNotEmpty()) View.VISIBLE else View.GONE
+        }
 
-            listBox.removeAllViews()
+        val listAdapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = displayedFiles.size
+            override fun getItem(p: Int) = displayedFiles[p]
+            override fun getItemId(p: Int) = displayedFiles[p].absolutePath.hashCode().toLong()
+            override fun hasStableIds() = true
+            override fun getView(p: Int, cv: View?, parent: ViewGroup): View {
+                val f = displayedFiles[p]
+                val row = (cv as? LinearLayout) ?: LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 6, 0, 6)
+                    val selectBtn = Button(activity).apply {
+                        id = android.R.id.button1
+                        isAllCaps = false
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    }
+                    val playBtn = Button(activity).apply {
+                        id = android.R.id.button2
+                        isAllCaps = false
+                        minWidth = 0
+                        minimumWidth = 0
+                    }
+                    addView(selectBtn)
+                    addView(playBtn)
+                }
+                val selectBtn = row.findViewById<Button>(android.R.id.button1)
+                val playBtn = row.findViewById<Button>(android.R.id.button2)
+                val isSel = pendingAttachments.any { it.absolutePath == f.absolutePath }
+                val kind = if (config.getMediaTypeByExt(f.name) == "video") "VIDEO" else "AUDIO"
+                val mb = String.format(Locale.US, "%.1f MB", f.length() / (1024f * 1024f))
+                selectBtn.text = "${if (isSel) "[SELECTED] " else ""}[$kind] ${f.name} ($mb)"
+                val isThisPlaying = player.currentSoundFilePath == f.absolutePath && player.isPlaying
+                playBtn.text = if (isThisPlaying) "PAUSE" else "PLAY"
+
+                selectBtn.setOnClickListener { b ->
+                    val currentlySel = pendingAttachments.any { it.absolutePath == f.absolutePath }
+                    if (currentlySel) {
+                        pendingAttachments.removeAll { it.absolutePath == f.absolutePath }
+                        (b as Button).text = "[$kind] ${f.name} ($mb)"
+                        b.announceForAccessibility("Removed ${f.name}")
+                    } else {
+                        if (f.length() > maxBytes) {
+                            b.announceForAccessibility("File exceeds 1 GB limit")
+                            return@setOnClickListener
+                        }
+                        if (pendingAttachments.size >= 3) {
+                            b.announceForAccessibility("Maximum 3 attachments allowed")
+                            return@setOnClickListener
+                        }
+                        pendingAttachments.add(f)
+                        (b as Button).text = "[SELECTED] [$kind] ${f.name} ($mb)"
+                        b.announceForAccessibility("Selected ${f.name}")
+                    }
+                    updateHeaderCounts()
+                }
+                playBtn.setOnClickListener { b ->
+                    if (player.currentSoundFilePath == f.absolutePath && player.isPrepared) {
+                        player.stopPauseButtonClicked(true)
+                    } else {
+                        player.playSound(f.absolutePath, 0)
+                    }
+                    val playingNow = player.currentSoundFilePath == f.absolutePath && player.isPlaying
+                    (b as Button).text = if (playingNow) "PAUSE" else "PLAY"
+                }
+                return row
+            }
+        }
+        attachListView.adapter = listAdapter
+
+        fun refresh() {
+            updateHeaderCounts()
             if (isLoading) {
-                listBox.addView(TextView(activity).apply { text = "Loading media files..."; setTextColor(Color.LTGRAY); setPadding(16, 24, 16, 24) })
+                statusTv.text = "Loading media files..."
+                statusTv.visibility = View.VISIBLE
+                attachListView.visibility = View.GONE
                 return
             }
             var list = allFiles.filter { f ->
@@ -2787,53 +2927,17 @@ class AiAssistantManager(
                 "z_to_a" -> list.sortedByDescending { it.name.lowercase() }
                 else -> list.sortedByDescending { it.lastModified() }
             }
-            if (list.isEmpty()) {
-                listBox.addView(TextView(activity).apply { text = "No media files found"; setTextColor(Color.LTGRAY); setPadding(16, 24, 16, 24) })
-                return
+            displayedFiles.clear()
+            displayedFiles.addAll(list)
+            if (displayedFiles.isEmpty()) {
+                statusTv.text = "No media files found"
+                statusTv.visibility = View.VISIBLE
+                attachListView.visibility = View.GONE
+            } else {
+                statusTv.visibility = View.GONE
+                attachListView.visibility = View.VISIBLE
             }
-            for (f in list.take(80)) {
-                val isSel = pendingAttachments.any { it.absolutePath == f.absolutePath }
-                val kind = if (config.getMediaTypeByExt(f.name) == "video") "VIDEO" else "AUDIO"
-                val mb = String.format(Locale.US, "%.1f MB", f.length() / (1024f * 1024f))
-                val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, 4, 0, 4) }
-                row.addView(Button(activity).apply {
-                    text = "${if (isSel) "[SELECTED] " else ""}[$kind] ${f.name} ($mb)"
-                    isAllCaps = false
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    setOnClickListener {
-                        if (isSel) {
-                            pendingAttachments.removeAll { it.absolutePath == f.absolutePath }
-                        } else {
-                            if (f.length() > maxBytes) {
-                                speak("File exceeds 1 GB limit")
-                                return@setOnClickListener
-                            }
-                            if (pendingAttachments.size >= 3) {
-                                speak("Maximum 3 attachments allowed")
-                                return@setOnClickListener
-                            }
-                            pendingAttachments.add(f)
-                        }
-                        refresh()
-                    }
-                })
-                val isThisPlaying = player.currentSoundFilePath == f.absolutePath && player.isPlaying
-                row.addView(Button(activity).apply {
-                    text = if (isThisPlaying) "PAUSE" else "PLAY"
-                    isAllCaps = false
-                    minWidth = 0
-                    minimumWidth = 0
-                    setOnClickListener {
-                        if (player.currentSoundFilePath == f.absolutePath && player.isPrepared) {
-                            player.stopPauseButtonClicked(true)
-                        } else {
-                            player.playSound(f.absolutePath, 0)
-                        }
-                        refresh()
-                    }
-                })
-                listBox.addView(row)
-            }
+            listAdapter.notifyDataSetChanged()
         }
 
         btnAll.setOnClickListener { filterType = "all"; refresh() }
@@ -2881,19 +2985,26 @@ class AiAssistantManager(
         refresh()
         dlg.show()
         dlg.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        executor.execute {
-            val scannedFolders = config.scanAllDeviceMediaFolders("all", false)
-            val scannedFiles = mutableListOf<File>()
-            for (fld in scannedFolders) {
-                File(fld.path).listFiles()?.forEach { f ->
-                    if (f.isFile && config.getMediaTypeByExt(f.name) != null) scannedFiles.add(f)
+        if (isLoading || (nowMs - cachedAttachAtMs) > 45_000L) {
+            executor.execute {
+                val scannedFolders = config.scanAllDeviceMediaFolders("all", false)
+                val scannedFiles = mutableListOf<File>()
+                for (fld in scannedFolders) {
+                    File(fld.path).listFiles()?.forEach { f ->
+                        if (f.isFile && config.getMediaTypeByExt(f.name) != null) scannedFiles.add(f)
+                    }
                 }
-            }
-            handler.post {
-                folders.clear(); folders.addAll(scannedFolders)
-                allFiles.clear(); allFiles.addAll(scannedFiles)
-                isLoading = false
-                if (dlg.isShowing) refresh()
+                cachedAttachFolders = scannedFolders
+                cachedAttachFiles = scannedFiles
+                cachedAttachAtMs = System.currentTimeMillis()
+                handler.post {
+                    val countChanged = scannedFiles.size != allFiles.size
+                    folders.clear(); folders.addAll(scannedFolders)
+                    allFiles.clear(); allFiles.addAll(scannedFiles)
+                    val wasLoading = isLoading
+                    isLoading = false
+                    if (dlg.isShowing && (wasLoading || countChanged)) refresh()
+                }
             }
         }
     }
