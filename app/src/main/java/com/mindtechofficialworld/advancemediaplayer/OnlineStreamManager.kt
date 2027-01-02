@@ -3339,7 +3339,7 @@ class OnlineStreamManager(
                     chosen == "Repeat: ON" || chosen == "Repeat: OFF" -> repeatOn = !repeatOn
                     chosen == "Save Link" -> { upsertSavedLink(SavedStreamLink(r.originalUrl, r.title, r.site, r.thumb)); refreshSavedList() }
                     chosen == "Remove from Saved" -> { removeSavedLink(r.originalUrl); refreshSavedList() }
-                    chosen == "Download" -> openDownloadComingSoon()
+                    chosen == "Download" -> openDownloaderScreen(r.originalUrl)
                     chosen == "Copy Link" -> {
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("url", r.originalUrl))
