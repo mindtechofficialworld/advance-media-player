@@ -399,11 +399,7 @@ class PlayerController(
         isPlayerScreenLocked = locked
         if (locked) {
             handler.removeCallbacks(autoHideRunnable)
-            holdRunnable?.let { handler.removeCallbacks(it) }
-            if (holdActive) {
-                holdActive = false
-                applyImmediatePresetRate(baseSpeedBeforeHold, basePitchBeforeHold, forceApply = true)
-            }
+            activeHoldCancelFn?.invoke()
             controlsHidden = true
             playerTopControlsGroup?.visibility = View.GONE
             playerBottomControlsGroup?.visibility = View.GONE

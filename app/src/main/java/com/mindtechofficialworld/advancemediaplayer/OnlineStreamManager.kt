@@ -2438,7 +2438,7 @@ class OnlineStreamManager(
         }
         listView.setOnItemLongClickListener { _, _, pos, _ -> showActions(pos); true }
         btnAddSaved.setOnClickListener {
-            val saved = loadSavedLinksList()
+            val saved = loadSavedLinks()
             if (saved.isEmpty()) { player.safeSpeak("No saved links"); return@setOnClickListener }
             val sLabels = saved.map { it.title.ifBlank { it.url } }.toTypedArray()
             val sDlg = AlertDialog.Builder(activity).setTitle("Add Saved Link to Queue")
